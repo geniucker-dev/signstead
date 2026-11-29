@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16.16-bookworm
+    environment:
+      POSTGRES_USER: signstead
+      POSTGRES_DB: signstead
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, signstead, -d, signstead]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+  signstead:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      SIGNSTEAD_KEK_FILE: /run/secrets/signing_kek
+      SIGNSTEAD_ADMIN_HOST: ${SIGNSTEAD_ADMIN_HOST:?set the console host}
+      SIGNSTEAD_PROJECT_HOSTS: ${SIGNSTEAD_PROJECT_HOSTS:-}
+      SIGNSTEAD_ADMIN_LISTEN: 0.0.0.0:8080
+      SIGNSTEAD_AUTH_LISTEN: 0.0.0.0:8081
+    secrets: [database_url, signing_kek]
+    ports:
+      - "127.0.0.1:${SIGNSTEAD_ADMIN_PORT:-8080}:8080"
+      - "127.0.0.1:${SIGNSTEAD_AUTH_PORT:-8081}:8081"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  postgres:
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  database_url:
+    file: ./secrets/database_url
+  signing_kek:
+    file: ./secrets/signing_kek

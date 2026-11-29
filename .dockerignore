@@ -1,0 +1,15 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!src/**
+!migrations
+!migrations/**
+!frontend
+!frontend/package.json
+!frontend/bun.lock
+!frontend/*.html
+!frontend/*.ts
+!frontend/tsconfig.json
+!frontend/src
+!frontend/src/**
