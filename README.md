@@ -57,7 +57,7 @@ To return to the console, open the root of your admin host. Members can open the
 
 ### New API rc.52
 
-The tested build uses `client_secret_post` and sends no PKCE challenge. Register a dedicated first-party client and enable the legacy PKCE exception for that client. Set New API’s server address to its public HTTPS origin. Register `https://<new-api-host>/oauth/oidc` as the exact callback and `https://<new-api-host>/login` as the login URL. Configure New API with the project’s discovery URL and the client credentials. It requests `openid profile email` and reads the email address from UserInfo.
+The tested build uses `client_secret_post` and sends no PKCE challenge. Register a dedicated first-party client and enable the legacy PKCE exception for that client. Set New API’s server address to its public HTTPS origin. Register `https://<new-api-host>/oauth/oidc` as the exact callback and `https://<new-api-host>/login` as the login URL. Configure New API with the project’s discovery URL and the client credentials. It requests `openid profile email` and reads the email address from UserInfo. On this tested build, save the discovery URL and client credentials while OIDC is disabled, then enable OIDC and save again.
 
 Signstead marks invitation email addresses with `email_verified: false`. The tested New API build accepts that address for initial account creation and uses `sub` as its local OIDC binding. Keep its configured issuer stable. If changing providers, verify existing bindings before changing the issuer.
 
