@@ -7,15 +7,19 @@ type Project = { id: string; name: string; host: string; state: 'draft'|'active'
 type Member = { id: string; email: string };
 type Client = { id: string; name: string; redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
 type Grant = { client_id: string; user_id: string };
-type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; events: {action: string; target: string; at: string}[] };
+type Group = { id: string; name: string; member_ids: string[] };
+type GroupGrant = { client_id: string; group_id: string };
+type AccessSource = Grant & { group_id: string | null };
+type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string };
 type Credential = { url: string } | { id: string; secret: string };
 type PendingDelivery = {
   project: Project;
   target: string;
   credential?: Credential;
+  groups?: string[];
 };
-type Section = 'overview'|'members'|'websites'|'audit';
+type Section = 'overview'|'members'|'groups'|'websites'|'audit';
 const claimPage = location.pathname.endsWith('/claim');
 const base = '/api/console';
 
@@ -115,10 +119,10 @@ function Console() {
     setDelivery(undefined);
   }
 
-  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown) {
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown, groups?: string[]) {
     if (deliveryLocked.current) return;
     deliveryLocked.current = true;
-    const pending = {project, target};
+    const pending = {project, target, groups};
     const projectView = view.current;
     setDelivery(pending);
     try {
@@ -147,7 +151,7 @@ function Console() {
   const credential = delivery?.credential;
   const nav: [Section, string][] = [
     ['overview', t('Overview','总览')], ['members', t('Members & invites','成员与邀请')],
-    ['websites', t('Applications','应用')], ['audit', t('Audit','审计')]
+    ['groups', t('Groups','用户组')], ['websites', t('Applications','应用')], ['audit', t('Audit','审计')]
   ];
 
   return <>
@@ -252,13 +256,72 @@ function Console() {
           {section === 'members' && <>
             <section className="panel"><h2>{t('Members','成员')}</h2>
               {!details.members.length && <p>{t('No members yet.','尚无成员。')}</p>}
-              <ul className="rows">{details.members.map(member => <li key={member.id}>{member.email}</li>)}</ul>
+              <ul className="rows">{details.members.map(member => <li key={member.id}>
+                {member.email}
+                {details.groups.filter(group => group.member_ids.includes(member.id)).map(group => (
+                  <span className="member-group" key={group.id}> · {group.name}</span>
+                ))}
+              </li>)}</ul>
             </section>
             {project.state === 'active' && <section className="panel"><h2>{t('Invite a member','邀请成员')}</h2>
-              <Form zh={zh} submit={t('Create invitation','创建邀请')} action={fields => prepareDelivery(project, fields.email.trim().toLowerCase(), '/invite', fields)}>
+              <Form zh={zh} submit={t('Create invitation','创建邀请')} action={fields => {
+                const groups = details.groups.filter(group => fields['group-' + group.id] === 'on');
+                return prepareDelivery(project, fields.email.trim().toLowerCase(), '/invite',
+                  {email: fields.email, group_ids: groups.map(group => group.id)}, groups.map(group => group.name));
+              }}>
                 <Field name="email" label={t('Member email','成员邮箱')} type="email" initial={listing.email}/>
+                {details.groups.length > 0 && <fieldset>
+                  <legend>{t('Initial groups (optional)','初始用户组（可选）')}</legend>
+                  {details.groups.map(group => <label className="check" key={group.id}>
+                    <input type="checkbox" name={'group-' + group.id}/>{group.name}
+                  </label>)}
+                </fieldset>}
               </Form>
             </section>}
+          </>}
+          {section === 'groups' && <>
+            {project.state === 'active' && <section className="panel">
+              <h2>{t('Create a group','创建用户组')}</h2>
+              <Form zh={zh} submit={t('Create group','创建用户组')} action={fields => changeProject('/groups', {name:fields['group-name']})}>
+                <Field name="group-name" label={t('Group name','组名称')}/>
+              </Form>
+            </section>}
+            {!details.groups.length && <section className="panel"><p>{t('No groups yet.','尚无用户组。')}</p></section>}
+            {details.groups.map(group => {
+              const path = '/groups/' + group.id;
+              const available = details.members.filter(member => !group.member_ids.includes(member.id));
+              return <section className="panel" aria-label={group.name} key={group.id}>
+                <h2>{group.name}</h2>
+                {project.state === 'active' && <Form zh={zh} secondary submit={t('Rename group','重命名用户组')}
+                  action={fields => changeProject(path + '/rename', {name: fields['name-' + group.id]})}>
+                  <Field key={group.name} name={'name-' + group.id} label={t('Group name','组名称')} initial={group.name}/>
+                </Form>}
+                <h3>{t('Group members','组成员')}</h3>
+                {!group.member_ids.length && <p>{t('No members in this group.','此组暂无成员。')}</p>}
+                <ul className="rows">{details.members.filter(member => group.member_ids.includes(member.id))
+                  .map(member => <li className="assignment" key={member.id}>
+                    {member.email}
+                    {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove member','移除成员')}
+                      action={() => changeProject(path + '/membership', {user_id:member.id,allow:false})}/>}
+                  </li>)}</ul>
+                {project.state === 'active' && available.length > 0 && <Form zh={zh} submit={t('Add member','添加成员')}
+                  action={fields => changeProject(path + '/membership', {...fields,allow:true})}>
+                  <div className="field">
+                    <Label.Root htmlFor={'group-member-' + group.id}>{t('Member','成员')}</Label.Root>
+                    <select id={'group-member-' + group.id} name="user_id">{available.map(member => (
+                      <option value={member.id} key={member.id}>{member.email}</option>
+                    ))}</select>
+                  </div>
+                </Form>}
+                {project.state === 'active' && <Form zh={zh} secondary submit={t('Delete group','删除用户组')}
+                  action={() => changeProject(path + '/delete', {})}>
+                  <label className="check"><input type="checkbox" required/>
+                    {t('Delete this group, remove its website assignments, and cancel pending invitations that include it.',
+                      '删除此组，移除其网站分配，并取消包含此组的待接受邀请。')}
+                  </label>
+                </Form>}
+              </section>;
+            })}
           </>}
           {section === 'websites' && <>
             <section className="panel"><h2>{t('Registered websites','已登记的网站')}</h2>
@@ -274,7 +337,34 @@ function Console() {
                 <ul className="rows">{details.grants.filter(grant => grant.client_id === client.id).map(grant => <li className="assignment" key={grant.user_id}>
                   {details.members.find(member => member.id === grant.user_id)?.email}
                   {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove access','移除准入')} action={() => changeProject('/grant', {...grant, allow: false})}/>}
-                </li>)}</ul>
+                  {(details.groups.length > 0 || details.access.some(source => source.client_id === client.id)) && <>
+                  <h3>{t('Group assignments','用户组分配')}</h3>
+                  <ul className="rows">{details.group_grants.filter(grant => grant.client_id === client.id).map(grant => (
+                    <li className="assignment" key={grant.group_id}>
+                      {details.groups.find(group => group.id === grant.group_id)?.name}
+                      {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove group access','移除组准入')}
+                        action={() => changeProject('/groups/' + grant.group_id + '/grant', {client_id:client.id,allow:false})}/>}
+                    </li>
+                  ))}</ul>
+                  {project.state === 'active' && details.groups.some(group => !details.group_grants.some(grant => grant.client_id === client.id && grant.group_id === group.id)) &&
+                    <Form zh={zh} submit={t('Assign group','分配给用户组')}
+                      action={fields => changeProject('/groups/' + fields.group_id + '/grant', {client_id:client.id,allow:true})}>
+                      <div className="field">
+                        <Label.Root htmlFor={'website-group-' + client.id}>{t('Group','用户组')}</Label.Root>
+                        <select id={'website-group-' + client.id} name="group_id">{details.groups
+                          .filter(group => !details.group_grants.some(grant => grant.client_id === client.id && grant.group_id === group.id))
+                          .map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select>
+                      </div>
+                    </Form>}
+                  <h3>{t('Effective access','有效准入')}</h3>
+                  <ul className="rows">{details.members.map(member => {
+                    const sources = details.access.filter(source => source.client_id === client.id && source.user_id === member.id);
+                    return sources.length ? <li key={member.id}>{member.email} · {sources.map(source => source.group_id
+                      ? t('Group','用户组') + ' ' + details.groups.find(group => group.id === source.group_id)?.name
+                      : t('Direct','直接分配')).join(' · ')}</li> : null;
+                  })}</ul>
+                </>}
+              </li>)}</ul>
                 {project.state === 'active' && details.members.some(member => !details.grants.some(g => g.user_id === member.id && g.client_id === client.id)) &&
                   <Form zh={zh} submit={t('Assign website','分配网站')} action={fields => changeProject('/grant', {...fields, client_id:client.id, allow:true})}>
                     <div className="field"><Label.Root htmlFor={'member-' + client.id}>{t('Member','成员')}</Label.Root>
@@ -317,6 +407,7 @@ function Console() {
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
         <dt>{'url' in credential ? t('Recipient','收件人') : t('Website','网站')}</dt><dd>{delivery.target}</dd>
+        {delivery.groups && delivery.groups.length > 0 && <><dt>{t('Initial groups','初始用户组')}</dt><dd>{delivery.groups.join(' · ')}</dd></>}
       </dl>
       {'url' in credential ? <><p>{t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
         <CopyCredential zh={zh} label={t('Invitation link','邀请链接')} value={credential.url}/></>

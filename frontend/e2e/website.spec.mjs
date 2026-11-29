@@ -1,3 +1,4 @@
+import { exerciseGroupAccess } from './groups.mjs';
 import { expect, test } from '@playwright/test';
 import { randomBytes, createHash } from 'node:crypto';
 import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
@@ -481,12 +482,21 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await tokenExchange(primary,strictPost,strictCode,strict.verifier)).status).toBe(200);
 
 
+  await exerciseGroupAccess({
+    page,member,browser,issuer:primary,login,email,password:memberPassword,client:first,
+    authRequest,tokenExchange,userinfo,switchProject,
+  });
+
+  const freshGrant = await authRequest();
+  const freshCode = new URL(freshGrant.result.headers.get('location')).searchParams.get('code');
+  const beforeRevokeAccess = (await (await tokenExchange(primary,first,freshCode,freshGrant.verifier)).json()).access_token;
+  expect((await userinfo(primary,beforeRevokeAccess)).status).toBe(200);
   const beforeRevoke = await authRequest();
   const revokedCode = new URL(beforeRevoke.result.headers.get('location')).searchParams.get('code');
   const primaryApp = page.locator('li').filter({has:page.getByText('Test website',{exact:true})});
   await primaryApp.getByRole('button',{name:'Remove access'}).click();
   await expect(primaryApp.getByRole('button',{name:'Assign website'})).toBeVisible();
-  expect((await userinfo(primary,issued.access)).status).toBe(401);
+  expect((await userinfo(primary,beforeRevokeAccess)).status).toBe(401);
   expect((await tokenExchange(primary,first,revokedCode,beforeRevoke.verifier)).status).toBe(400);
   await member.goto(rp + '/');
   expect((await account(member)).id).toBe(original.id);

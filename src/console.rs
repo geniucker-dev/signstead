@@ -1,3 +1,6 @@
+#[path = "console_groups.rs"]
+mod groups;
+
 use crate::*;
 use axum::{
     extract::{Path, Request},
@@ -10,6 +13,7 @@ const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe FROM projects";
 
 pub fn router() -> Router<App> {
     Router::new()
+        .merge(groups::router())
         .route(
             "/api/console/csrf",
             get(async |headers: HeaderMap| csrf(&headers)),
@@ -280,12 +284,35 @@ async fn details(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let groups = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('id',g.id,'name',g.name,'member_ids',ARRAY(
+            SELECT m.user_id FROM group_members m
+            WHERE m.project_id=g.project_id AND m.group_id=g.id ORDER BY m.user_id))
+         FROM project_groups g WHERE g.project_id=$1 ORDER BY lower(g.name),g.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let group_grants = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('client_id',client_id,'group_id',group_id)
+         FROM website_group_grants WHERE project_id=$1 ORDER BY client_id,group_id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let access = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('client_id',client_id,'user_id',user_id,'group_id',group_id)
+         FROM website_access_sources WHERE project_id=$1 ORDER BY client_id,user_id,group_id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     let events = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('action',action,'target',target,
         'at',created_at) FROM audit_events WHERE project_id=$1 ORDER BY created_at DESC,id LIMIT 50")
         .bind(id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"project":project,"members":members,"clients":clients,"grants":grants,"events":events}),
+        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events}),
     ))
 }
 
@@ -445,6 +472,8 @@ async fn active_admin(
 #[derive(Deserialize)]
 struct Invite {
     email: String,
+    #[serde(default)]
+    group_ids: HashSet<Uuid>,
 }
 async fn invite(
     State(app): State<App>,
@@ -454,6 +483,17 @@ async fn invite(
 ) -> Result<Json<Value>> {
     let email = security::email(&input.email)?;
     let (mut tx, actor, project) = active_admin(&app, &headers, id, false).await?;
+    let groups: Vec<Uuid> = input.group_ids.into_iter().collect();
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_groups WHERE project_id=$1 AND id=ANY($2)",
+    )
+    .bind(id)
+    .bind(&groups)
+    .fetch_one(&mut *tx)
+    .await?;
+    if found as usize != groups.len() {
+        return Err(Error::missing());
+    }
     let exists = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND email=$2)",
     )
@@ -470,13 +510,33 @@ async fn invite(
         .execute(&mut *tx)
         .await?;
     let token = token();
+    let proof = digest(&token);
     sqlx::query("INSERT INTO invites (project_id,digest,email) VALUES ($1,$2,$3)")
         .bind(id)
-        .bind(digest(&token))
+        .bind(&proof)
         .bind(&email)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO invite_groups (project_id,invite_digest,group_id)
+         SELECT $1,$2,id FROM unnest($3::uuid[]) AS selected(id)",
+    )
+    .bind(id)
+    .bind(proof)
+    .bind(&groups)
+    .execute(&mut *tx)
+    .await?;
     audit(&mut tx, Some(id), Some(actor), "member.invited", &email).await?;
+    for group in groups {
+        audit(
+            &mut tx,
+            Some(id),
+            Some(actor),
+            "group.invite_selected",
+            &format!("{group}/{email}"),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Json(
         json!({"url":format!("{}/invite#token={token}",project.origin()?)}),
@@ -602,19 +662,18 @@ async fn grant(
             .execute(&mut *tx)
             .await?;
     } else {
-        for statement in [
+        sqlx::query(
             "DELETE FROM website_grants WHERE project_id=$1 AND client_id=$2 AND user_id=$3",
-            "DELETE FROM authorization_codes WHERE project_id=$1 AND client_id=$2 AND user_id=$3",
-            "DELETE FROM access_tokens WHERE project_id=$1 AND client_id=$2 AND user_id=$3",
-        ] {
-            sqlx::query(statement)
-                .bind(id)
-                .bind(input.client_id)
-                .bind(input.user_id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        )
+        .bind(id)
+        .bind(input.client_id)
+        .bind(input.user_id)
+        .execute(&mut *tx)
+        .await?;
+        website_access::revoke_lost(&mut tx, id, Some(input.client_id), Some(input.user_id))
+            .await?;
     }
+
     audit(
         &mut tx,
         Some(id),

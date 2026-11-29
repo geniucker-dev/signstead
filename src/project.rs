@@ -111,8 +111,20 @@ async fn preview(
     Extension(project): Extension<Project>,
     Json(input): Json<Invitation>,
 ) -> Result<Json<Value>> {
-    let email = pending_email(&app.0.db, project.id, &digest(&input.token)).await?;
-    Ok(Json(json!({"email":email})))
+    let (email, groups): (String, Vec<String>) = sqlx::query_as(
+        "SELECT i.email, ARRAY(
+            SELECT g.name FROM invite_groups ig JOIN project_groups g
+              ON (g.project_id,g.id)=(ig.project_id,ig.group_id)
+            WHERE ig.project_id=i.project_id AND ig.invite_digest=i.digest ORDER BY lower(g.name))
+         FROM invites i WHERE i.project_id=$1 AND i.digest=$2 AND i.consumed_at IS NULL
+         AND i.expires_at>clock_timestamp()",
+    )
+    .bind(project.id)
+    .bind(digest(&input.token))
+    .fetch_optional(&app.0.db)
+    .await?
+    .ok_or_else(|| Error::bad("invalid_invite"))?;
+    Ok(Json(json!({"email":email,"groups":groups})))
 }
 async fn accept(
     State(app): State<App>,
@@ -126,7 +138,7 @@ async fn accept(
     let mut tx = changing_session(&app, &project).await?;
     let email: String = sqlx::query_scalar("UPDATE invites SET consumed_at=clock_timestamp()
         WHERE project_id=$1 AND digest=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING email")
-        .bind(project.id).bind(proof).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::bad("invalid_invite"))?;
+        .bind(project.id).bind(&proof).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::bad("invalid_invite"))?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO project_users VALUES ($1,$2,$3,$4)")
         .bind(project.id)
@@ -135,6 +147,26 @@ async fn accept(
         .bind(hash)
         .execute(&mut *tx)
         .await?;
+    let groups: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO group_members (project_id,group_id,user_id)
+         SELECT project_id,group_id,$3 FROM invite_groups WHERE project_id=$1 AND invite_digest=$2
+         RETURNING group_id",
+    )
+    .bind(project.id)
+    .bind(proof)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for group in groups {
+        audit(
+            &mut tx,
+            Some(project.id),
+            Some(id),
+            "group.invite_membership_added",
+            &format!("{group}/{id}"),
+        )
+        .await?;
+    }
     audit(
         &mut tx,
         Some(project.id),
@@ -255,8 +287,9 @@ async fn account(
             .await?;
     let apps = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('id',c.id,'name',c.name,'login_uri',c.login_uri)
-        FROM clients c JOIN website_grants g ON g.project_id=c.project_id AND g.client_id=c.id
-        WHERE c.project_id=$1 AND g.user_id=$2 ORDER BY c.name,c.id",
+        FROM clients c WHERE c.project_id=$1 AND EXISTS (
+            SELECT 1 FROM website_access_sources w
+            WHERE w.project_id=c.project_id AND w.client_id=c.id AND w.user_id=$2) ORDER BY c.name,c.id",
     )
     .bind(project.id)
     .bind(id)

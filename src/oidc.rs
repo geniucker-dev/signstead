@@ -189,11 +189,6 @@ async fn matches_client(
     .fetch_one(&mut **tx)
     .await?)
 }
-async fn assigned(tx: &mut Tx<'_>, project: Uuid, client: Uuid, user: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM website_grants WHERE project_id=$1 AND client_id=$2 AND user_id=$3)")
-        .bind(project).bind(client).bind(user).fetch_one(&mut **tx).await?)
-}
-
 async fn authorize(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -258,7 +253,7 @@ async fn authorize(
     if input.prompt.as_deref() != Some("login")
         && let Some((user, session)) = project::session(&mut tx, &headers, project.id).await?
     {
-        if assigned(&mut tx, project.id, input.client_id, user).await? {
+        if website_access::assigned(&mut tx, project.id, input.client_id, user).await? {
             return issue_code(tx, &project, input, user, session).await;
         }
         if input.prompt.as_deref() == Some("none") {
@@ -411,7 +406,7 @@ async fn authorization_context(
     let session =
         authorized_session(&mut tx, &headers, project.id, &input.transaction, &request).await?;
     let (status, email) = if let Some((user, _)) = session {
-        if assigned(&mut tx, project.id, request.client_id, user).await? {
+        if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
             ("ready", None)
         } else {
             let email: String =
@@ -503,7 +498,7 @@ async fn continue_authorization(
     else {
         return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
     };
-    if !assigned(&mut tx, project.id, request.client_id, user).await? {
+    if !website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
         return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
     }
     consume_authorization(&mut tx, project.id, transaction).await?;
@@ -659,7 +654,7 @@ async fn exchange(
     };
     if input.redirect_uri != request.redirect_uri
         || !valid_verifier
-        || !assigned(&mut tx, project.id, client, user).await?
+        || !website_access::assigned(&mut tx, project.id, client, user).await?
     {
         return Err(invalid());
     }
@@ -729,13 +724,20 @@ async fn userinfo(
         return Ok(invalid());
     };
     let mut tx = project::active(&app, &project).await?;
-    let row: Option<(Uuid,String,String)> = sqlx::query_as("SELECT t.user_id,t.scope,u.email FROM access_tokens t
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT t.user_id,t.scope,u.email FROM access_tokens t
         JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
         JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
-        JOIN website_grants g ON g.project_id=t.project_id AND g.user_id=t.user_id AND g.client_id=t.client_id
+
         WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp()
-        AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'")
-        .bind(project.id).bind(digest(bearer)).fetch_optional(&mut *tx).await?;
+        AND EXISTS (SELECT 1 FROM website_access_sources w
+            WHERE (w.project_id,w.client_id,w.user_id)=(t.project_id,t.client_id,t.user_id))
+        AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'",
+    )
+    .bind(project.id)
+    .bind(digest(bearer))
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     let Some((user, scope, email)) = row else {
         return Ok(invalid());

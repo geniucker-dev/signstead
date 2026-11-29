@@ -2,6 +2,7 @@ mod console;
 mod oidc;
 mod project;
 mod security;
+mod website_access;
 
 use axum::{
     Json, Router,
@@ -97,7 +98,11 @@ impl From<sqlx::Error> for Error {
         if let sqlx::Error::Database(db) = &err
             && db.is_unique_violation()
         {
-            return Self::conflict("already_exists");
+            return Self::conflict(if db.constraint() == Some("project_groups_name") {
+                "group_name_taken"
+            } else {
+                "already_exists"
+            });
         }
         eprintln!(
             "Database operation failed (SQLSTATE {})",

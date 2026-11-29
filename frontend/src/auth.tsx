@@ -17,6 +17,7 @@ function Auth() {
   const [project, setProject] = useState('');
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
+  const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
   const [authorization, setAuthorization] = useState<Authorization>();
   const [member, setMember] = useState<Account>();
@@ -28,9 +29,10 @@ function Auth() {
       if (!current) return;
       setProject(name);
       if (invite) {
-        const {email} = await api<{email:string}>(base + '/invite', {token});
+        const {email,groups} = await api<{email:string;groups:string[]}>(base + '/invite', {token});
         if (!current) return;
         setEmail(email);
+        setInviteGroups(groups);
       }
       if (account) {
         try { setMember(await api<Account>(base + '/account')); }
@@ -63,6 +65,7 @@ function Auth() {
       {!ready && !error && !failed && <p role="status">{t('Loading…','加载中…')}</p>}
       {ready && invite && <>
         <p>{t('Invitation for','邀请对象')} <strong>{email}</strong></p>
+        {inviteGroups.length > 0 && <p>{t('Initial groups','初始用户组')}{' · '}{inviteGroups.join(' · ')}</p>}
         <Form zh={zh} submit={t('Accept invitation','接受邀请')} action={async fields => {
           await api(base + '/invite/accept', { ...fields, token }); location.assign('/account');
         }}>
