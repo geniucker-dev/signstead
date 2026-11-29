@@ -55,6 +55,8 @@ Invite yourself from Members & invites and accept the link on the project host. 
 
 To return to the console, open the root of your admin host. Members can open the root of their project's login host to see their account and assigned websites.
 
+From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more active projects to a console account. Existing console accounts sign in and confirm their password before accepting. If instance administrators lose access, run `docker compose exec signstead signstead recovery reset-console <email>` in an interactive terminal. Open the private 30-minute link to reset the named administrator’s password. The account keeps its identity and the recovery revokes its previous console sessions.
+
 ### New API rc.52
 
 The tested build uses `client_secret_post` and sends no PKCE challenge. Register a dedicated first-party client and enable the legacy PKCE exception for that client. Set New API’s server address to its public HTTPS origin. Register `https://<new-api-host>/oauth/oidc` as the exact callback and `https://<new-api-host>/login` as the login URL. Configure New API with the project’s discovery URL and the client credentials. It requests `openid profile email` and reads the email address from UserInfo. On this tested build, save the discovery URL and client credentials while OIDC is disabled, then enable OIDC and save again.

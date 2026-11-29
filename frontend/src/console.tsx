@@ -1,3 +1,4 @@
+import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
@@ -10,8 +11,8 @@ type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
-type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {action: string; target: string; at: string}[] };
-type Listing = { projects: Project[]; hosts: string[]; email: string };
+type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
+type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
 type Credential = { url: string } | { id: string; secret: string };
 type PendingDelivery = {
   project: Project;
@@ -38,10 +39,12 @@ function Console() {
   const [section, setSection] = useState<Section>('overview');
   const [delivery, setDelivery] = useState<PendingDelivery>();
   const deliveryLocked = useRef(false);
+  const [adminDelivery, setAdminDelivery] = useState(false);
   const view = useRef(0);
   const detailsRequest = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [selected, setSelected] = useState('');
+  const [showAdministrators, setShowAdministrators] = useState(false);
   const path = `${base}/projects/${selected}`;
 
   async function refreshList() { setListing(await api<Listing>(base + '/projects')); }
@@ -66,6 +69,9 @@ function Console() {
         setDetails(undefined);
         setRefreshing(false);
         setListing(undefined);
+        setShowAdministrators(false);
+        setAdminDelivery(false);
+        deliveryLocked.current = false;
         setReauthenticate(false);
         setReauthenticated(false);
         setError(new ApiError(401, code));
@@ -75,6 +81,11 @@ function Console() {
     return () => window.removeEventListener('signstead-console-auth', authRequired);
   }, [listing]);
 
+  useEffect(() => {
+    const reload = () => void refreshList().catch(setError);
+    window.addEventListener('signstead-console-scope-changed',reload);
+    return () => window.removeEventListener('signstead-console-scope-changed',reload);
+  }, []);
   function selectProject(id: string) {
     if (deliveryLocked.current || id === selected) return;
     view.current++;
@@ -83,6 +94,8 @@ function Console() {
     setTokenAuthMethod('client_secret_basic');
     setSection('overview');
     setSelected(id);
+    setShowAdministrators(false);
+    setRefreshing(false);
   }
 
   async function refreshDetails(projectPath: string, projectView: number) {
@@ -101,8 +114,13 @@ function Console() {
     const projectView = view.current;
     setRefreshing(true);
     setDetails(undefined);
-    void refreshDetails(path, projectView).catch(error => {
-      if (view.current === projectView) setError(error);
+    void refreshDetails(path, projectView).catch(async error => {
+      if (view.current !== projectView) return;
+      if (error instanceof ApiError && error.status === 404) {
+        selectProject('');
+        try { await refreshList(); } catch (error) { setError(error); }
+      }
+      setError(error);
     }).finally(() => {
       if (view.current === projectView) setRefreshing(false);
     });
@@ -113,6 +131,11 @@ function Console() {
     await api(path + action, body);
     await refreshList();
     await refreshDetails(path, projectView);
+  }
+
+  function lockAdminDelivery(locked: boolean) {
+    deliveryLocked.current = locked;
+    setAdminDelivery(locked);
   }
 
   function closeDelivery() {
@@ -159,7 +182,7 @@ function Console() {
 
   return <>
     <header className="top"><Brand/><div className="top-actions">{listing?.email && <span>{listing.email}</span>}{switcher}
-      {listing && <Form zh={zh} secondary disabled={Boolean(delivery)} submit={t('Sign out','退出')} action={async () => {
+      {listing && <Form zh={zh} secondary disabled={Boolean(delivery) || adminDelivery} submit={t('Sign out','退出')} action={async () => {
         if (deliveryLocked.current) return;
         await api(base + '/logout', {}); location.assign('/console');
       }}/>}</div>
@@ -194,18 +217,29 @@ function Console() {
     {listing && <div className="workspace">
       <aside>
         <nav aria-label={t('Console navigation','控制台导航')}>
-          <button className="nav-button" aria-current={!selected ? 'page' : undefined} disabled={Boolean(delivery)} onClick={() => selectProject('')}>{t('Projects','项目')}</button>
+          <button className="nav-button" aria-current={!selected && !showAdministrators ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => {
+            if (deliveryLocked.current) return;
+            setShowAdministrators(false);
+            selectProject('');
+            void refreshList().catch(setError);
+          }}>{t('Projects','项目')}</button>
+          {listing.instance_admin && <button className="nav-button" aria-current={showAdministrators ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => {
+            if (deliveryLocked.current) return;
+            selectProject('');
+            setShowAdministrators(true);
+          }}>{t('Administrators','管理员')}</button>}
           {selected && <>
             <Label.Root htmlFor="project-switch" className="nav-heading">{t('Current project','当前项目')}</Label.Root>
-            <select id="project-switch" value={selected} disabled={Boolean(delivery)} onChange={e => selectProject(e.target.value)}>
+            <select id="project-switch" value={selected} disabled={Boolean(delivery) || adminDelivery} onChange={e => selectProject(e.target.value)}>
               {listing.projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
             </select>
-            {nav.map(([key, label]) => <button className="nav-button" key={key} aria-current={section === key ? 'page' : undefined} disabled={Boolean(delivery)} onClick={() => { if (!deliveryLocked.current) setSection(key); }}>{label}</button>)}
+            {nav.map(([key, label]) => <button className="nav-button" key={key} aria-current={section === key ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => { if (!deliveryLocked.current) setSection(key); }}>{label}</button>)}
           </>}
         </nav>
       </aside>
       <main className="content">
-        {!selected && <>
+        {showAdministrators && listing.instance_admin && <Administrators projects={listing.projects} zh={zh} lockNavigation={lockAdminDelivery}/>}
+        {!selected && (!showAdministrators || !listing.instance_admin) && <>
           <h1>{t('Projects','项目')}</h1>
           <section className="panel">
             {listing.projects.length ? <table><thead><tr><th>{t('Project','项目')}</th><th>{t('Login host','登录域名')}</th><th>{t('Status','状态')}</th></tr></thead>
@@ -214,7 +248,7 @@ function Console() {
                 <td>{item.host}</td><td>{stateLabel(item.state)}</td>
               </tr>)}</tbody></table> : <p>{t('No projects yet.','尚无项目。')}</p>}
           </section>
-          <section className="panel">
+          {listing.instance_admin && <section className="panel">
             <h2>{t('Create a personal project','创建个人项目')}</h2>
             {options?.length ? <Form zh={zh} submit={t('Create project','创建项目')} action={async fields => {
               const {id} = await api<{id:string}>(base + '/projects', fields);
@@ -225,7 +259,7 @@ function Console() {
                 <select name="host" id="host">{options.map(host => <option key={host}>{host}</option>)}</select>
               </div>
             </Form> : <p>{t('No operator-reserved hosts are available.','暂无可用的操作者预留域名。')}</p>}
-          </section>
+          </section>}
         </>}
         {selected && refreshing && <p role="status">{t('Loading…','加载中…')}</p>}
         {details && project?.id === selected && <>
@@ -235,7 +269,7 @@ function Console() {
             <section className="panel"><h2>{t('Login domain','登录域名')}</h2>
               <dl><dt>{t('Host','域名')}</dt><dd>{project.host}</dd>
               {project.issuer && <><dt>{t('Issuer','签发方')}</dt><dd>{project.issuer}</dd></>}</dl>
-              {project.state === 'draft' && <>
+              {project.state === 'draft' && listing.instance_admin && <>
                 <p>{t('From the public access path, open the probe in a browser with certificate validation enabled. Copy its response after confirming the certificate is trusted for this host.', '请沿用户公网访问链路，在启用证书验证的浏览器中打开探测地址。确认该域名证书受信后，复制响应内容。')}</p>
                 <a href={`https://${project.host}/.well-known/signstead-domain-verify`} target="_blank" rel="noreferrer">{t('Open HTTPS probe','打开 HTTPS 探测')}</a>
                 <Form zh={zh} submit={t('Confirm and activate','确认并激活')} action={fields => changeProject('/activate', fields)}>
@@ -244,7 +278,7 @@ function Console() {
               </>}
               {project.state === 'active' && <a href={project.issuer + '/.well-known/openid-configuration'}>{t('OIDC discovery','OIDC 发现文档')}</a>}
             </section>
-            {project.state !== 'retired' && <section className="panel">
+            {project.state !== 'retired' && listing.instance_admin && <section className="panel">
               <h2>{project.state === 'draft' ? t('Release draft','取消草稿') : t('Retire login domain','退役登录域名')}</h2>
               {project.state === 'active' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
               <Form zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')} action={async () => {
@@ -399,8 +433,8 @@ function Console() {
             </section>}
           </>}
           {section === 'audit' && <section className="panel"><table><thead><tr>
-            <th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
-          </tr></thead><tbody>{details.events.map((event, i) => <tr key={i}><td>{event.action}</td><td>{event.target}</td><td>{new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}</td></tr>)}</tbody></table></section>}
+            <th>{t('Actor','操作者')}</th><th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
+          </tr></thead><tbody>{details.events.map((event, i) => <tr key={i}><td>{event.actor ?? '—'}</td><td>{event.action}</td><td>{event.target}</td><td>{new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}</td></tr>)}</tbody></table></section>}
         </>}
       </main>
     </div>}
@@ -421,4 +455,9 @@ function Console() {
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<Console/>);
+const entry = location.pathname;
+createRoot(document.getElementById('root')!).render(
+  entry === '/console/invite' || entry === '/console/recovery'
+    ? <AdministratorLink recovery={entry === '/console/recovery'}/>
+    : <Console/>
+);

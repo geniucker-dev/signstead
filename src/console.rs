@@ -1,3 +1,7 @@
+#[path = "console_admins.rs"]
+mod admins;
+pub use admins::issue_recovery;
+
 #[path = "console_groups.rs"]
 mod groups;
 
@@ -14,6 +18,7 @@ const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe FROM projects";
 pub fn router() -> Router<App> {
     Router::new()
         .merge(groups::router())
+        .merge(admins::router())
         .route(
             "/api/console/csrf",
             get(async |headers: HeaderMap| csrf(&headers)),
@@ -101,12 +106,14 @@ async fn claim(
         return Err(Error::bad("invalid_claim"));
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO console_users VALUES ($1,$2,$3)")
-        .bind(id)
-        .bind(email)
-        .bind(password)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO console_users (id,email,password_hash,instance_admin) VALUES ($1,$2,$3,true)",
+    )
+    .bind(id)
+    .bind(email)
+    .bind(password)
+    .execute(&mut *tx)
+    .await?;
     audit(&mut tx, None, Some(id), "console.claimed", &id.to_string()).await?;
     issue_session(tx, &headers, id).await
 }
@@ -119,7 +126,7 @@ async fn login(
     let email = security::email(&input.email)?;
     app.limit(None, "console.login", &email)?;
     let row = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id,password_hash FROM console_users WHERE email=$1",
+        "SELECT id,password_hash FROM console_users WHERE email=$1 AND disabled_at IS NULL",
     )
     .bind(email)
     .fetch_optional(&app.0.db)
@@ -127,8 +134,15 @@ async fn login(
     if !password(&app, input.password, row.as_ref().map(|(_, h)| h.clone())).await? {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    let id = row.ok_or_else(Error::unauthorized)?.0;
+    let (id, verified_hash) = row.ok_or_else(Error::unauthorized)?;
     let mut tx = app.0.db.begin().await?;
+    admins::authority_lock(&mut tx, false).await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM console_users WHERE id=$1 AND password_hash=$2 AND disabled_at IS NULL)",
+    ).bind(id).bind(verified_hash).fetch_one(&mut *tx).await?;
+    if !current {
+        return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
     audit(&mut tx, None, Some(id), "console.login", &id.to_string()).await?;
     issue_session(tx, &headers, id).await
 }
@@ -216,10 +230,11 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
 }
 
 async fn actor(tx: &mut Tx<'_>, headers: &HeaderMap, recent: bool) -> Result<(Uuid, String)> {
+    admins::authority_lock(tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
     let (id, email, fresh): (Uuid, String, bool) = sqlx::query_as(
         "UPDATE console_sessions AS s SET last_seen=clock_timestamp() FROM console_users u
-         WHERE s.user_id=u.id AND digest=$1 AND expires_at>clock_timestamp()
+         WHERE s.user_id=u.id AND u.disabled_at IS NULL AND digest=$1 AND expires_at>clock_timestamp()
          AND last_seen>clock_timestamp()-interval '12 hours'
          RETURNING u.id,u.email,s.authenticated_at>clock_timestamp()-interval '10 minutes'",
     )
@@ -233,6 +248,38 @@ async fn actor(tx: &mut Tx<'_>, headers: &HeaderMap, recent: bool) -> Result<(Uu
     Ok((id, email))
 }
 
+async fn instance_actor(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    recent: bool,
+) -> Result<(Uuid, String)> {
+    let (id, email) = actor(tx, headers, recent).await?;
+    if !is_instance(tx, id).await? {
+        return Err(Error::forbidden());
+    }
+    Ok((id, email))
+}
+
+async fn is_instance(tx: &mut Tx<'_>, user: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT instance_admin FROM console_users WHERE id=$1")
+            .bind(user)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
+async fn require_project(tx: &mut Tx<'_>, user: Uuid, project: Uuid) -> Result<()> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT instance_admin OR EXISTS(SELECT 1 FROM project_admins WHERE user_id=$1 AND project_id=$2)
+         FROM console_users WHERE id=$1",
+    ).bind(user).bind(project).fetch_one(&mut **tx).await?;
+    if !allowed {
+        return Err(Error::missing());
+    }
+    Ok(())
+}
+
 async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
     sqlx::query_as(&format!("{PROJECTS} WHERE id=$1 FOR UPDATE"))
         .bind(id)
@@ -243,15 +290,26 @@ async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    let (_, email) = actor(&mut tx, &headers, false).await?;
-    let projects = sqlx::query_as::<_, Project>(&format!("{PROJECTS} ORDER BY name,id"))
-        .fetch_all(&mut *tx)
-        .await?;
+    let (user, email) = actor(&mut tx, &headers, false).await?;
+    let instance_admin = is_instance(&mut tx, user).await?;
+    let projects = sqlx::query_as::<_, Project>(&format!(
+        "{PROJECTS} WHERE $1 OR EXISTS(
+            SELECT 1 FROM project_admins a WHERE a.project_id=projects.id AND a.user_id=$2)
+            ORDER BY name,id"
+    ))
+    .bind(instance_admin)
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
-    let mut hosts: Vec<_> = app.0.reserved.iter().collect();
+    let mut hosts: Vec<_> = if instance_admin {
+        app.0.reserved.iter().collect()
+    } else {
+        Vec::new()
+    };
     hosts.sort();
     Ok(Json(
-        json!({"projects":projects,"hosts":hosts,"email":email}),
+        json!({"projects":projects,"hosts":hosts,"email":email,"instance_admin":instance_admin}),
     ))
 }
 
@@ -261,7 +319,8 @@ async fn details(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    actor(&mut tx, &headers, false).await?;
+    let (user, _) = actor(&mut tx, &headers, false).await?;
+    require_project(&mut tx, user, id).await?;
     let project: Project = sqlx::query_as(&format!("{PROJECTS} WHERE id=$1 FOR SHARE"))
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -307,9 +366,15 @@ async fn details(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    let events = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('action',action,'target',target,
-        'at',created_at) FROM audit_events WHERE project_id=$1 ORDER BY created_at DESC,id LIMIT 50")
-        .bind(id).fetch_all(&mut *tx).await?;
+    let events = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('action',a.action,'target',a.target,'at',a.created_at,
+        'actor',COALESCE(u.email,a.actor_id::text))
+        FROM audit_events a LEFT JOIN console_users u ON u.id=a.actor_id
+        WHERE a.project_id=$1 ORDER BY a.created_at DESC,a.id LIMIT 50",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events}),
@@ -340,7 +405,7 @@ async fn create(
         return Err(Error::bad("host_unavailable"));
     }
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = actor(&mut tx, &headers, true).await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO projects (id,name,host,probe) VALUES ($1,$2,$3,$4)")
         .bind(id)
@@ -372,7 +437,7 @@ async fn activate(
     Json(input): Json<Proof>,
 ) -> Result<StatusCode> {
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = actor(&mut tx, &headers, true).await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state == "active" {
         tx.commit().await?;
@@ -413,7 +478,7 @@ async fn retire(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = actor(&mut tx, &headers, true).await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state == "draft" {
         sqlx::query("UPDATE audit_events SET project_id=NULL WHERE project_id=$1")
@@ -462,6 +527,7 @@ async fn active_admin(
 ) -> Result<(Tx<'static>, Uuid, Project)> {
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = actor(&mut tx, headers, recent).await?;
+    require_project(&mut tx, actor, id).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state != "active" {
         return Err(Error::bad("project_not_active"));

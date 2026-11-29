@@ -79,10 +79,12 @@ pub fn set_cookie(name: &str, value: &str, max_age: i64) -> String {
 pub fn guard(headers: &HeaderMap, origin: &str) -> Result<()> {
     let csrf = cookie(headers, "__Host-signstead-csrf");
     let supplied = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin)
-        || !matches!((csrf.as_deref(), supplied), (Some(a), Some(b)) if a.len() == 43 && equal(a.as_bytes(), b.as_bytes()))
-    {
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin) {
         return Err(Error::forbidden());
+    }
+    if !matches!((csrf.as_deref(), supplied), (Some(a), Some(b)) if a.len() == 43 && equal(a.as_bytes(), b.as_bytes()))
+    {
+        return Err(Error(axum::http::StatusCode::FORBIDDEN, "csrf_expired"));
     }
     Ok(())
 }

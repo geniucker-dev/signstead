@@ -5,6 +5,9 @@ import './style.css';
 
 let csrf = '';
 export async function api<T>(path: string, body?: unknown): Promise<T> {
+  return send<T>(path, body, true);
+}
+async function send<T>(path:string, body:unknown, refresh:boolean): Promise<T> {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
@@ -13,6 +16,11 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';
+    if (refresh && code === 'csrf_expired' && path.startsWith('/api/console/')) {
+      await init('/api/console/csrf');
+      if (path === '/api/console/login' || path === '/api/console/admin-invite' || path === '/api/console/recovery/preview') return send<T>(path, body, false);
+      throw new ApiError(response.status, 'csrf_refreshed');
+    }
     if (path.startsWith('/api/console/') && ['authentication_required','recent_login_required'].includes(code)) {
       window.dispatchEvent(new CustomEvent('signstead-console-auth',{ detail:code }));
     }
@@ -32,6 +40,15 @@ export class ApiError extends Error {
   constructor(public status: number, code: string) { super(code); }
 }
 export const errorText: Record<string, [string, string]> = {
+  csrf_expired: ['This form expired. Reopen the page and try again.', '表单已过期，请重新打开页面后再试。'],
+  csrf_refreshed: ['This form was refreshed. Review the change and submit again.', '表单已刷新，请核对变更后再次提交。'],
+  invalid_admin_scope: ['Choose instance access or one or more active projects.', '请选择实例管理权限，或选择一个或多个活动项目。'],
+  invalid_admin_invite: ['This administrator invitation expired, was revoked, or was already used.', '此管理员邀请已过期、已撤销或已使用。'],
+  invalid_admin_recovery: ['This recovery link expired or was already used.', '此恢复链接已过期或已使用。'],
+  admin_sign_in_to_accept: ['Sign in to your existing console account to accept this invitation.', '请登录现有控制台账号以接受邀请。'],
+  admin_invite_wrong_account: ['Switch to the console account named on this invitation.', '请切换至此邀请指定的控制台账号。'],
+  administrator_disabled: ['This console account is disabled.', '此控制台账号已禁用。'],
+  last_instance_admin: ['The last active instance administrator must keep instance access.', '必须保留最后一位有效实例管理员的实例管理权限。'],
   access_denied: ['Access denied.', '访问被拒绝。'],
   authentication_required: ['Your session expired. Sign in again.', '会话已过期，请重新登录。'],
   invalid_credentials: ['Check your email and password.', '请检查邮箱和密码。'],

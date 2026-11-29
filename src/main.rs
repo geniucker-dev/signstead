@@ -219,9 +219,15 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
-    let action = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
-    if !matches!(action.as_str(), "serve" | "migrate" | "bootstrap-token") {
-        return Err("Usage: signstead [serve|migrate|bootstrap-token]".into());
+    let mut args = std::env::args().skip(1);
+    let action = args.next().unwrap_or_else(|| "serve".into());
+    if !matches!(
+        action.as_str(),
+        "serve" | "migrate" | "bootstrap-token" | "recovery"
+    ) {
+        return Err(
+            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL]".into(),
+        );
     }
     let database_url = match std::env::var_os("DATABASE_URL_FILE") {
         Some(path) => std::fs::read_to_string(path)?,
@@ -247,6 +253,24 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|_| "Bootstrap unavailable")?;
         println!("https://{admin}/console/claim#token={token}");
+        return Ok(());
+    }
+    if action == "recovery" {
+        if !std::io::stdout().is_terminal() || args.next().as_deref() != Some("reset-console") {
+            return Err(
+                "Run signstead recovery reset-console EMAIL in an interactive terminal".into(),
+            );
+        }
+        let email = args
+            .next()
+            .ok_or("Recovery requires the existing instance administrator email")?;
+        if args.next().is_some() {
+            return Err("Unexpected recovery arguments".into());
+        }
+        let token = console::issue_recovery(&db, &email)
+            .await
+            .map_err(|_| "Recovery unavailable for this administrator")?;
+        println!("https://{admin}/console/recovery#token={token}");
         return Ok(());
     }
     let reserved = std::env::var("SIGNSTEAD_PROJECT_HOSTS")
@@ -285,7 +309,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let admin = static_files(
         console::router(),
         "console",
-        &["/console", "/console/claim"],
+        &[
+            "/console",
+            "/console/claim",
+            "/console/invite",
+            "/console/recovery",
+        ],
     )
     .route("/", get(async || Redirect::to("/console")))
     .route_layer(middleware::from_fn_with_state(

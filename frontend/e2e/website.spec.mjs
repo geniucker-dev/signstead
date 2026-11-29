@@ -1,3 +1,4 @@
+import { exerciseDelegation } from './delegation.mjs';
 import { exerciseGroupAccess } from './groups.mjs';
 import { expect, test } from '@playwright/test';
 import { randomBytes, createHash } from 'node:crypto';
@@ -177,6 +178,7 @@ async function userinfo(issuer, token) {
 }
 
 test('claim, activate two projects, invite, assign, sign in and preserve RP data', async ({browser,page}) => {
+  test.setTimeout(240_000);
   const memberContext = await browser.newContext();
   const member = await memberContext.newPage();
   await member.setViewportSize({width:390,height:844});
@@ -222,7 +224,6 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await activate(page,'Personal',primary);
   ageRecords("UPDATE console_sessions SET last_seen=clock_timestamp()-interval '13 hours'");
   await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByRole('button',{name:'Personal',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
   await expect(page.getByRole('alert')).toHaveText('Your session expired. Sign in again.');
   await page.getByLabel('Email').fill(email);
@@ -516,6 +517,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   }
   expect(throttled).toBeDefined();
   expectCallbackError(throttled,'temporarily_unavailable');
+
+  await exerciseDelegation({page,browser,email,memberPassword,ageRecords});
 
   await switchProject(page,'Second');
   const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];
