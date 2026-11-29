@@ -27,6 +27,7 @@ function Console() {
   const { t, zh, switcher } = useLanguage();
   const claimToken = useLinkToken();
   const [listing, setListing] = useState<Listing>();
+  const [inviteFormVersion, setInviteFormVersion] = useState(0);
   const [websiteFormVersion, setWebsiteFormVersion] = useState(0);
   const [tokenAuthMethod, setTokenAuthMethod] = useState('client_secret_basic');
   const [reauthenticate, setReauthenticate] = useState(false);
@@ -131,6 +132,8 @@ function Console() {
       if (action === '/clients') {
         setTokenAuthMethod('client_secret_basic');
         setWebsiteFormVersion(version => version + 1);
+      } else {
+        setInviteFormVersion(version => version + 1);
       }
     } catch (error) {
       closeDelivery();
@@ -264,7 +267,7 @@ function Console() {
               </li>)}</ul>
             </section>
             {project.state === 'active' && <section className="panel"><h2>{t('Invite a member','邀请成员')}</h2>
-              <Form zh={zh} submit={t('Create invitation','创建邀请')} action={fields => {
+              <Form key={inviteFormVersion} zh={zh} submit={t('Create invitation','创建邀请')} action={fields => {
                 const groups = details.groups.filter(group => fields['group-' + group.id] === 'on');
                 return prepareDelivery(project, fields.email.trim().toLowerCase(), '/invite',
                   {email: fields.email, group_ids: groups.map(group => group.id)}, groups.map(group => group.name));
@@ -337,7 +340,8 @@ function Console() {
                 <ul className="rows">{details.grants.filter(grant => grant.client_id === client.id).map(grant => <li className="assignment" key={grant.user_id}>
                   {details.members.find(member => member.id === grant.user_id)?.email}
                   {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove access','移除准入')} action={() => changeProject('/grant', {...grant, allow: false})}/>}
-                  {(details.groups.length > 0 || details.access.some(source => source.client_id === client.id)) && <>
+                </li>)}</ul>
+                {(details.groups.length > 0 || details.access.some(source => source.client_id === client.id)) && <>
                   <h3>{t('Group assignments','用户组分配')}</h3>
                   <ul className="rows">{details.group_grants.filter(grant => grant.client_id === client.id).map(grant => (
                     <li className="assignment" key={grant.group_id}>
@@ -364,7 +368,6 @@ function Console() {
                       : t('Direct','直接分配')).join(' · ')}</li> : null;
                   })}</ul>
                 </>}
-              </li>)}</ul>
                 {project.state === 'active' && details.members.some(member => !details.grants.some(g => g.user_id === member.id && g.client_id === client.id)) &&
                   <Form zh={zh} submit={t('Assign website','分配网站')} action={fields => changeProject('/grant', {...fields, client_id:client.id, allow:true})}>
                     <div className="field"><Label.Root htmlFor={'member-' + client.id}>{t('Member','成员')}</Label.Root>

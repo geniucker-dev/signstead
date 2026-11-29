@@ -44,13 +44,21 @@ export async function exerciseGroupAccess({
   await update('/groups/'+reviewers+'/membership',{user_id,allow:true});
   await page.getByRole('button',{name:'Applications'}).click();
   const app = page.locator('li').filter({has:page.getByText('Test website',{exact:true})});
+  await app.getByRole('button',{name:'Remove access',exact:true}).click();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(0);
+  await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
+  await app.getByLabel('Group',{exact:true}).selectOption(readers);
+  await app.getByRole('button',{name:'Assign group'}).click();
+  await expect(app).toContainText('Group Readers');
+  await app.getByRole('button',{name:'Remove group access'}).click();
+  await expect(app.getByRole('button',{name:'Remove group access'})).toHaveCount(0);
   await app.getByLabel('Group',{exact:true}).selectOption(readers);
   await app.getByRole('button',{name:'Assign group'}).click();
   await expect(app).toContainText('Group Readers');
   await app.getByLabel('Group',{exact:true}).selectOption(reviewers);
   await app.getByRole('button',{name:'Assign group'}).click();
   await expect(app).toContainText('Group Reviewers');
-  await expect(app).toContainText('Direct');
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(0);
 
   const groupOnlyEmail = 'group-only@example.test';
   await page.getByRole('button',{name:'Members & invites'}).click();
@@ -61,6 +69,21 @@ export async function exerciseGroupAccess({
   await expect(dialog).toContainText('Readers');
   const invitation = await dialog.getByLabel('Invitation link').inputValue();
   await dialog.getByRole('button',{name:'Done'}).click();
+  const noGroupEmail = 'no-group@example.test';
+  await expect(page.getByRole('checkbox',{name:'Readers',exact:true})).not.toBeChecked();
+  await page.getByLabel('Member email').fill(noGroupEmail);
+  await page.getByRole('button',{name:'Create invitation'}).click();
+  await expect(dialog.getByText('Initial groups', {exact:true})).toHaveCount(0);
+  const noGroupInvitation = await dialog.getByLabel('Invitation link').inputValue();
+  await dialog.getByRole('button',{name:'Done'}).click();
+  const noGroup = await browser.newPage();
+  await noGroup.goto(noGroupInvitation);
+  await expect(noGroup.getByText(noGroupEmail)).toBeVisible();
+  await expect(noGroup.getByText(/Initial groups/)).toHaveCount(0);
+  await noGroup.getByLabel('New password').fill(password);
+  await noGroup.getByRole('button',{name:'Accept invitation'}).click();
+  await expect(noGroup.getByText('There are no websites assigned to your account yet.')).toBeVisible();
+  await noGroup.context().close();
   const groupOnly = await browser.newPage();
   await groupOnly.goto(invitation);
   await expect(groupOnly.getByText(/Initial groups.*Readers/)).toBeVisible();
@@ -69,6 +92,32 @@ export async function exerciseGroupAccess({
   await groupOnly.getByRole('link',{name:'Test website'}).click();
   await expect(groupOnly).toHaveURL(new URL(login).origin + '/');
   await groupOnly.context().close();
+
+  const roster = await details(project);
+  const grouped = roster.members.find(member => member.email === groupOnlyEmail).id;
+  expect(roster.groups.filter(group => group.member_ids.includes(grouped)).map(group => group.id)).toEqual([readers]);
+  await switchProject(page,'Second');
+  await switchProject(page,'Personal');
+  await page.getByRole('button',{name:'Applications'}).click();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(0);
+  await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
+  await expect(app.getByText(groupOnlyEmail+' · Group Readers',{exact:true})).toBeVisible();
+  await app.getByLabel('Member',{exact:true}).selectOption(user_id);
+  await app.getByRole('button',{name:'Assign website',exact:true}).click();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(1);
+  await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
+  await expect(app).toContainText('Direct');
+  const ungrouped = (await details(project)).members.find(m => m.email === noGroupEmail).id;
+  expect((await details(project)).groups.every(g => !g.member_ids.includes(ungrouped))).toBe(true);
+  await update('/grant',{client_id:client.client,user_id:ungrouped,allow:true});
+  await switchProject(page,'Second');
+  await switchProject(page,'Personal');
+  await page.getByRole('button',{name:'Applications'}).click();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(2);
+  await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
+  await expect(app.getByRole('heading',{name:'Effective access'})).toHaveCount(1);
+  await expect(app.getByRole('button',{name:'Remove group access'})).toHaveCount(2);
+  await update('/grant',{client_id:client.client,user_id:ungrouped,allow:false});
 
   const pending = (await consoleRequest(base+'/'+project+'/invite',{
     email:'group-pending@example.test',group_ids:[reviewers],
@@ -135,7 +184,8 @@ export async function exerciseGroupAccess({
   await cancelled.context().close();
   const sameName = (await details(second)).groups.find(g => g.id === secondReaders);
   expect(sameName.name).toBe('Readers');
-  await page.getByRole('button',{name:'Groups',exact:true}).click();
+  await switchProject(page,'Second');
+  await switchProject(page,'Personal');
   await page.getByRole('button',{name:'Applications'}).click();
-  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toBeVisible();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(1);
 }
