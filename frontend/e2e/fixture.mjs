@@ -1,10 +1,11 @@
+import { createServer as createDnsServer } from 'node:net';
 import { createServer } from 'node:https';
 import { request as upstream } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import * as oidc from 'openid-client';
-import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
+import { admin, primary, secondary, external, rp, fixtureFetch } from './network.mjs';
 
 const ports = {
   admin: Number(process.env.SIGNSTEAD_TEST_ADMIN_PORT ?? '17880'),
@@ -18,6 +19,7 @@ db.exec(`
 `);
 const configs = new Map();
 const pending = new Map();
+const txtRecords = new Map();
 const redeem = new Map();
 const cookie = (req, name) => req.headers.cookie?.split('; ').find(pair => pair.startsWith(name + '='))?.split('=')[1];
 const setCookie = (res, name, token, maxAge) => res.setHeader('Set-Cookie', `${name}=${token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`);
@@ -30,12 +32,21 @@ async function website(req, res) {
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Referrer-Policy','no-referrer');
   const url = new URL(req.url, rp);
+  if (url.pathname === '/fixture/dns' && req.method === 'POST') {
+    if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { name, value } = JSON.parse(body);
+    if (value === null) txtRecords.delete(name);
+    else txtRecords.set(name,value);
+    return send(res,200,{});
+  }
   if (url.pathname === '/fixture/config' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
     let body = '';
     for await (const chunk of req) body += chunk;
     const {issuer, client, secret} = JSON.parse(body);
-    if (![primary,secondary].includes(issuer)) return send(res,400,{});
+    if (![primary,secondary,external].includes(issuer)) return send(res,400,{});
     const config = await oidc.discovery(new URL(issuer), client, secret, oidc.ClientSecretBasic(secret),
       { [oidc.customFetch]: fixtureFetch, execute: [oidc.enableNonRepudiationChecks] });
     configs.set(issuer, config);
@@ -47,7 +58,8 @@ async function website(req, res) {
     return send(res,tokens ? 200 : 404,tokens ?? {});
   }
   if (url.pathname === '/auth/login') {
-    const issuer = url.searchParams.get('project') === 'b' ? secondary : primary;
+    const site = url.searchParams.get('project');
+    const issuer = site === 'b' ? secondary : site === 'external' ? external : primary;
     const config = configs.get(issuer);
     if (!config) return send(res,503,{});
     const state = oidc.randomState();
@@ -127,3 +139,36 @@ const server = createServer({
   req.pipe(forwarded);
 });
 server.listen(ports.tls,'127.0.0.1');
+
+// Private TCP recursive-resolver fixture. The production parser receives a
+// normal DNS question echo and a compressed answer owner.
+createDnsServer(socket => {
+  let buffered = Buffer.alloc(0);
+  socket.on('error',()=>socket.destroy());
+  socket.on('data',chunk => {
+    buffered = Buffer.concat([buffered,chunk]);
+    if (buffered.length < 2) return;
+    const size = buffered.readUInt16BE(0);
+    if (buffered.length < size + 2) return;
+    const query = buffered.subarray(2, size + 2);
+    const labels = [];
+    let pos = 12;
+    while (pos < query.length && query[pos] !== 0) {
+      const end = pos + query[pos] + 1;
+      labels.push(query.subarray(pos+1,end).toString());
+      pos = end;
+    }
+    const value = txtRecords.get(labels.join('.'));
+    const header = Buffer.from(query.subarray(0,12));
+    header.writeUInt16BE(0x8180,2);
+    header.writeUInt16BE(value ? 1 : 0,6);
+    const answer = value ? Buffer.concat([
+      Buffer.from([0xc0,12,0,16,0,1,0,0,0,0,0,Buffer.byteLength(value)+1,Buffer.byteLength(value)]),
+      Buffer.from(value),
+    ]) : Buffer.alloc(0);
+    const response = Buffer.concat([header,query.subarray(12,pos+5),answer]);
+    const length = Buffer.alloc(2);
+    length.writeUInt16BE(response.length);
+    socket.end(Buffer.concat([length,response]));
+  });
+}).listen(Number(process.env.SIGNSTEAD_TEST_DNS_PORT ?? 17553),'127.0.0.1');

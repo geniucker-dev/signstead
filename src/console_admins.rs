@@ -83,7 +83,7 @@ async fn invite(
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let found: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM projects WHERE id=ANY($1) AND state = 'active'")
+        sqlx::query_scalar("SELECT count(*) FROM projects WHERE id=ANY($1) AND state <> 'retired'")
             .bind(&projects)
             .fetch_one(&mut *tx)
             .await?;
@@ -157,7 +157,7 @@ async fn pending(tx: &mut Tx<'_>, proof: &[u8]) -> Result<(Pending, Vec<Uuid>)> 
     ).bind(proof).fetch_optional(&mut **tx).await?.ok_or_else(bad)?;
     let scope: Vec<Uuid> = sqlx::query_scalar(
         "SELECT p.id FROM console_invite_projects x JOIN projects p ON p.id=x.project_id
-         WHERE x.invite_id=$1 AND p.state='active' ORDER BY p.id",
+         WHERE x.invite_id=$1 AND p.state<>'retired' ORDER BY p.id",
     )
     .bind(invite.id)
     .fetch_all(&mut **tx)
@@ -183,7 +183,7 @@ async fn preview(State(app): State<App>, Json(input): Json<Link>) -> Result<Json
             .fetch_one(&mut *tx)
             .await?;
     let names: Vec<String> = sqlx::query_scalar(
-        "SELECT name || ' (' || host || ')' FROM projects WHERE id=ANY($1) ORDER BY name,id",
+        "SELECT name || COALESCE(' (' || host || ')','') FROM projects WHERE id=ANY($1) ORDER BY name,id",
     )
     .bind(projects)
     .fetch_all(&mut *tx)

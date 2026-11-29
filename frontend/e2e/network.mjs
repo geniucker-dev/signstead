@@ -4,10 +4,12 @@ import { request } from 'node:https';
 export const admin = 'https://admin.signstead.test';
 export const primary = 'https://login-a.signstead.test';
 export const secondary = 'https://login-b.signstead.test';
+export const external = 'https://login.independent.test';
+export const externalAlternate = 'https://signin.research.test';
 export const rp = 'https://website.signstead.test';
 
 const port = Number(process.env.SIGNSTEAD_TEST_TLS_PORT ?? '17443');
-const fixtureOrigins = new Set([admin, primary, secondary, rp]);
+const fixtureOrigins = new Set([admin, primary, secondary, external, externalAlternate, rp]);
 const ca = readFileSync(process.env.SIGNSTEAD_TEST_CERT);
 
 export async function fixtureFetch(input, options = {}) {

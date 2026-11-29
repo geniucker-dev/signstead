@@ -24,6 +24,7 @@ services:
       SIGNSTEAD_KEK_FILE: /run/secrets/signing_kek
       SIGNSTEAD_ADMIN_HOST: ${SIGNSTEAD_ADMIN_HOST:?set the console host}
       SIGNSTEAD_PROJECT_HOSTS: ${SIGNSTEAD_PROJECT_HOSTS:-}
+      SIGNSTEAD_DOMAIN_DNS: ${SIGNSTEAD_DOMAIN_DNS:-}
       SIGNSTEAD_ADMIN_LISTEN: 0.0.0.0:8080
       SIGNSTEAD_AUTH_LISTEN: 0.0.0.0:8081
     secrets: [database_url, signing_kek]

@@ -25,15 +25,19 @@ pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> R
     if host == app.0.admin {
         return Err(Error::missing());
     }
-    let project = sqlx::query_as::<_, Project>(
-        "SELECT id,name,host,state,issuer,probe FROM projects WHERE host=$1",
-    )
-    .bind(host)
-    .fetch_optional(&app.0.db)
-    .await?
-    .ok_or_else(Error::missing)?;
+    let project =
+        sqlx::query_as::<_, Project>(&format!("{} WHERE host=$1", crate::console::PROJECTS))
+            .bind(host)
+            .fetch_optional(&app.0.db)
+            .await?
+            .ok_or_else(Error::missing)?;
     if req.uri().path() == PROBE {
-        if project.state != "draft" || !app.0.reserved.contains(host) {
+        if !matches!(project.state.as_str(), "draft" | "suspended")
+            || !project.domain_live
+            || !project.domain_verified
+            || project.probe.is_empty()
+            || (!project.domain_external && !app.0.reserved.contains(host))
+        {
             return Err(Error::missing());
         }
     } else if project.state != "active" {

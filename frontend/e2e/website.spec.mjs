@@ -1,3 +1,4 @@
+import { exerciseDomains } from './domains.mjs';
 import { exerciseDelegation } from './delegation.mjs';
 import { exerciseGroupAccess } from './groups.mjs';
 import { expect, test } from '@playwright/test';
@@ -22,7 +23,8 @@ async function activate(page, name, issuer) {
   await page.getByLabel('Project name').fill(name);
   await page.getByLabel('Reserved login host').selectOption(new URL(issuer).hostname);
   await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.getByRole('heading',{name:'Overview'})).toBeVisible();
+  await expect(page.locator('.page-heading')).toContainText(name);
+  await expect(page.getByLabel('Probe response')).toBeVisible();
   expect((await fixtureFetch(issuer + '/.well-known/openid-configuration')).status).toBe(404);
   const probe = await fixtureFetch(issuer + '/.well-known/signstead-domain-verify');
   expect(probe.headers.get('cache-control')).toBe('no-store');
@@ -179,7 +181,7 @@ async function userinfo(issuer, token) {
 }
 
 test('claim, activate two projects, invite, assign, sign in and preserve RP data', async ({browser,page}) => {
-  test.setTimeout(240_000);
+  test.setTimeout(300_000);
   const memberContext = await browser.newContext();
   const member = await memberContext.newPage();
   await member.setViewportSize({width:390,height:844});
@@ -520,6 +522,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expectCallbackError(throttled,'temporarily_unavailable');
 
   await exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse});
+  await exerciseDomains({page,browser,email,password:memberPassword,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo});
+
 
   await switchProject(page,'Second');
   const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];

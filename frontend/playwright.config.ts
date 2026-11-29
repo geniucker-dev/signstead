@@ -1,5 +1,9 @@
 import { defineConfig } from '@playwright/test';
 
+const tlsPort = process.env.SIGNSTEAD_TEST_TLS_PORT ?? 17443;
+const domains = ['*.signstead.test','*.independent.test','*.research.test'];
+const hostRules = domains.map(domain => `MAP ${domain} 127.0.0.1:${tlsPort}`).join(',');
+
 export default defineConfig({
   testDir: './e2e',
   workers: 1,
@@ -7,7 +11,7 @@ export default defineConfig({
   use: {
     launchOptions: {
       args: [
-        `--host-resolver-rules=MAP *.signstead.test 127.0.0.1:${process.env.SIGNSTEAD_TEST_TLS_PORT ?? 17443}`,
+        `--host-resolver-rules=${hostRules}`,
         `--ignore-certificate-errors-spki-list=${process.env.SIGNSTEAD_TEST_SPKI}`,
         '--no-proxy-server'
       ]

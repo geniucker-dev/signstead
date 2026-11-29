@@ -1,4 +1,5 @@
 mod console;
+mod domain_dns;
 mod oidc;
 mod project;
 mod security;
@@ -34,6 +35,7 @@ struct Config {
     rates: Mutex<HashMap<RateKey, (Instant, u32)>>,
     admin: String,
     reserved: HashSet<String>,
+    domain_dns: Option<std::net::SocketAddr>,
     kek: [u8; 32],
     dummy_hash: String,
     password_slots: tokio::sync::Semaphore,
@@ -119,7 +121,12 @@ impl From<sqlx::Error> for Error {
 struct Project {
     id: Uuid,
     name: String,
-    host: String,
+    host: Option<String>,
+    candidate_host: Option<String>,
+    domain_external: bool,
+    domain_verified: bool,
+    domain_live: bool,
+    domain_deadline: Option<String>,
     state: String,
     issuer: Option<String>,
     #[serde(skip_serializing)]
@@ -287,7 +294,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .try_into()
         .map_err(|_| "KEK file must contain exactly 32 raw bytes")?;
     let keys = sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>)>(
-        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE state = 'active'")
+        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE state IN ('active','suspended')")
         .fetch_all(&db).await?;
     for (project, kid, envelope) in keys {
         security::decrypt(&kek, project, kid, &envelope)
@@ -296,11 +303,18 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dummy_hash = security::hash(security::token())
         .await
         .map_err(|_| "Could not initialize password checks")?;
+    let domain_dns = std::env::var("SIGNSTEAD_DOMAIN_DNS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.parse::<std::net::SocketAddr>())
+        .transpose()
+        .map_err(|_| "SIGNSTEAD_DOMAIN_DNS must be an IP address and TCP port")?;
     let app = App(Arc::new(Config {
         db,
         rates: Mutex::default(),
         admin,
         reserved,
+        domain_dns,
         kek,
         dummy_hash,
         password_slots: tokio::sync::Semaphore::new(4),
@@ -365,6 +379,11 @@ async fn prune(db: PgPool) {
     loop {
         interval.tick().await;
         for statement in [
+            "WITH claims AS (
+                SELECT id FROM projects WHERE state='draft' AND domain_expires_at<=clock_timestamp()
+                FOR UPDATE SKIP LOCKED
+             ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,
+               domain_verified=false,domain_external=false,probe='' FROM claims WHERE p.id=claims.id",
             "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorization_codes WHERE expires_at <= clock_timestamp()",
             "DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()",

@@ -1,3 +1,6 @@
+#[path = "console_domains.rs"]
+mod domains;
+
 #[path = "console_admins.rs"]
 mod admins;
 pub use admins::issue_recovery;
@@ -13,12 +16,15 @@ use axum::{
 use security::{digest, token};
 
 const COOKIE: &str = "__Host-signstead-console";
-const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe FROM projects";
+pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candidate_host,
+    domain_external,domain_verified,COALESCE(domain_expires_at>clock_timestamp(),false) AS domain_live,
+    domain_expires_at::text AS domain_deadline FROM projects";
 
 pub fn router() -> Router<App> {
     Router::new()
         .merge(groups::router())
         .merge(admins::router())
+        .merge(domains::router())
         .route(
             "/api/console/csrf",
             get(async |headers: HeaderMap| csrf(&headers)),
@@ -27,10 +33,8 @@ pub fn router() -> Router<App> {
         .route("/api/console/login", post(login))
         .route("/api/console/reauthenticate", post(reauthenticate))
         .route("/api/console/logout", post(logout))
-        .route("/api/console/projects", get(list).post(create))
+        .route("/api/console/projects", get(list).post(domains::create))
         .route("/api/console/projects/{id}", get(details))
-        .route("/api/console/projects/{id}/activate", post(activate))
-        .route("/api/console/projects/{id}/retire", post(retire))
         .route("/api/console/projects/{id}/invite", post(invite))
         .route("/api/console/projects/{id}/clients", post(client))
         .route("/api/console/projects/{id}/grant", post(grant))
@@ -389,136 +393,6 @@ fn label(raw: &str) -> Result<&str> {
     Ok(value)
 }
 
-#[derive(Deserialize)]
-struct NewProject {
-    name: String,
-    host: String,
-}
-async fn create(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(input): Json<NewProject>,
-) -> Result<Json<Value>> {
-    let name = label(&input.name)?;
-    let host = security::host(&input.host)?;
-    let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
-    if !app.0.reserved.contains(&host) {
-        return Err(Error::bad("host_unavailable"));
-    }
-    let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO projects (id,name,host,probe) VALUES ($1,$2,$3,$4)")
-        .bind(id)
-        .bind(name)
-        .bind(&host)
-        .bind(token())
-        .execute(&mut *tx)
-        .await?;
-    audit(
-        &mut tx,
-        Some(id),
-        Some(actor),
-        "domain.reserved_by_operator",
-        &host,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({"id":id})))
-}
-
-#[derive(Deserialize)]
-struct Proof {
-    probe: String,
-}
-async fn activate(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(input): Json<Proof>,
-) -> Result<StatusCode> {
-    let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
-    let project = locked_project(&mut tx, id).await?;
-    if project.state == "active" {
-        tx.commit().await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if project.state != "draft" || !app.0.reserved.contains(&project.host) {
-        return Err(Error::bad("host_unavailable"));
-    }
-    if !security::equal(project.probe.as_bytes(), input.probe.trim().as_bytes()) {
-        return Err(Error::bad("invalid_probe"));
-    }
-    let _permit = app.0.key_slots.try_acquire().map_err(|_| Error::busy())?;
-    let (kid, envelope, jwk) = security::signing_key(app.0.kek, id).await?;
-    sqlx::query("INSERT INTO signing_keys VALUES ($1,$2,1,$3,$4)")
-        .bind(id)
-        .bind(kid)
-        .bind(envelope)
-        .bind(jwk)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE projects SET state='active',issuer='https://' || host,activated_at=clock_timestamp(),probe='' WHERE id=$1")
-        .bind(id).execute(&mut *tx).await?;
-    audit(
-        &mut tx,
-        Some(id),
-        Some(actor),
-        "domain.activated_after_operator_probe",
-        &project.host,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn retire(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode> {
-    let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
-    let project = locked_project(&mut tx, id).await?;
-    if project.state == "draft" {
-        sqlx::query("UPDATE audit_events SET project_id=NULL WHERE project_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM projects WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        audit(
-            &mut tx,
-            None,
-            Some(actor),
-            "domain.draft_released",
-            &project.host,
-        )
-        .await?;
-    } else if project.state == "active" {
-        for statement in [
-            "DELETE FROM project_sessions WHERE project_id=$1",
-            "DELETE FROM authorizations WHERE project_id=$1",
-            "DELETE FROM invites WHERE project_id=$1 AND consumed_at IS NULL",
-            "UPDATE projects SET state='retired' WHERE id=$1",
-        ] {
-            sqlx::query(statement).bind(id).execute(&mut *tx).await?;
-        }
-        audit(
-            &mut tx,
-            Some(id),
-            Some(actor),
-            "domain.retired",
-            &project.host,
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn active_admin(
     app: &App,
     headers: &HeaderMap,
@@ -667,7 +541,7 @@ async fn client(
                 .iter()
                 .any(|name| Some(name.as_str()) == host)
     };
-    if reserved(redirect.host_str()) || redirect.host_str() == Some(&project.host) {
+    if reserved(redirect.host_str()) || redirect.host_str() == project.host.as_deref() {
         return Err(Error::bad("invalid_client"));
     }
     let client = Uuid::new_v4();

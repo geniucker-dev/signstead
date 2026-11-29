@@ -21,6 +21,8 @@ trap cleanup EXIT
 export SIGNSTEAD_TEST_ADMIN_PORT=${SIGNSTEAD_TEST_ADMIN_PORT:-17880}
 export SIGNSTEAD_TEST_AUTH_PORT=${SIGNSTEAD_TEST_AUTH_PORT:-17881}
 export SIGNSTEAD_TEST_OPS_PORT=${SIGNSTEAD_TEST_OPS_PORT:-17882}
+export SIGNSTEAD_TEST_DNS_PORT=${SIGNSTEAD_TEST_DNS_PORT:-17553}
+export SIGNSTEAD_DOMAIN_DNS="127.0.0.1:$SIGNSTEAD_TEST_DNS_PORT"
 export SIGNSTEAD_TEST_TLS_PORT=${SIGNSTEAD_TEST_TLS_PORT:-17443}
 export SIGNSTEAD_ADMIN_HOST=admin.signstead.test
 export SIGNSTEAD_PROJECT_HOSTS=login-a.signstead.test,login-b.signstead.test
@@ -40,7 +42,7 @@ export DATABASE_URL="postgres://signstead@localhost/signstead?host=$work"
 
 openssl rand -out "$SIGNSTEAD_KEK_FILE" 32
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=signstead.test \
-  -addext 'subjectAltName=DNS:*.signstead.test' -keyout "$SIGNSTEAD_TEST_TLS_KEY" -out "$SIGNSTEAD_TEST_CERT" \
+  -addext 'subjectAltName=DNS:*.signstead.test,DNS:*.independent.test,DNS:*.research.test' -keyout "$SIGNSTEAD_TEST_TLS_KEY" -out "$SIGNSTEAD_TEST_CERT" \
   >"$work/openssl.log" 2>&1
 export SIGNSTEAD_TEST_SPKI=$(openssl x509 -in "$SIGNSTEAD_TEST_CERT" -pubkey -noout |
   openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)

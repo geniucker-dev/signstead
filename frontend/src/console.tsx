@@ -1,10 +1,11 @@
+import { DomainPanel, type DomainProject } from './console_domains';
 import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
 import * as Label from '@radix-ui/react-label';
 
-type Project = { id: string; name: string; host: string; state: 'draft'|'active'|'retired'; issuer: string | null };
+type Project = DomainProject;
 type Member = { id: string; email: string };
 type Client = { id: string; name: string; redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
 type Grant = { client_id: string; user_id: string };
@@ -251,9 +252,9 @@ function Console() {
   }
 
   const stateLabel = (state: Project['state']) => ({
-    draft: t('Draft','草稿'), active: t('Active','已激活'), retired: t('Retired','已退役')
+    draft: t('Draft','草稿'), active: t('Active','已激活'), suspended: t('Paused','已暂停'), retired: t('Retired','已退役')
   })[state];
-  const options = listing?.hosts.filter(host => !listing.projects.some(project => project.host === host));
+  const options = listing?.hosts.filter(host => !listing.projects.some(project => project.host === host && (project.state !== 'draft' || project.domain_live)));
   const project = details?.project;
   const credential = delivery?.credential;
   const nav: [Section, string][] = [
@@ -326,20 +327,26 @@ function Console() {
             {listing.projects.length ? <table><thead><tr><th>{t('Project','项目')}</th><th>{t('Login host','登录域名')}</th><th>{t('Status','状态')}</th></tr></thead>
               <tbody>{listing.projects.map(item => <tr key={item.id}>
                 <td><button className="text-button" onClick={() => selectProject(item.id)}>{item.name}</button></td>
-                <td>{item.host}</td><td>{stateLabel(item.state)}</td>
+                <td>{item.host ?? item.candidate_host ?? '—'}</td><td>{stateLabel(item.state)}</td>
               </tr>)}</tbody></table> : <p>{t('No projects yet.','尚无项目。')}</p>}
           </section>
           {listing.instance_admin && <section className="panel">
             <h2>{t('Create a personal project','创建个人项目')}</h2>
-            {options?.length ? <Form zh={zh} submit={t('Create project','创建项目')} action={async fields => {
-              const {id} = await api<{id:string}>(base + '/projects', fields);
+            <Form zh={zh} submit={t('Create project','创建项目')} action={async fields => {
+              const {id} = await api<{id:string}>(base + '/projects', {name:fields.name,host:fields.custom_host.trim() || fields.host});
               await refreshList(); selectProject(id);
             }}>
               <Field name="name" label={t('Project name','项目名称')}/>
               <div className="field"><Label.Root htmlFor="host">{t('Reserved login host','预留登录域名')}</Label.Root>
-                <select name="host" id="host">{options.map(host => <option key={host}>{host}</option>)}</select>
+                <select name="host" id="host" defaultValue={options?.[0] ?? ''}>
+                  <option value="">{t('Choose later or enter your own host','稍后选择或填写自有域名')}</option>
+                  {options?.map(host => <option key={host}>{host}</option>)}
+                </select>
               </div>
-            </Form> : <p>{t('No operator-reserved hosts are available.','暂无可用的操作者预留域名。')}</p>}
+              <div className="field"><Label.Root htmlFor="custom_host">{t('Custom login host (optional)','自有登录域名（可选）')}</Label.Root>
+                <input id="custom_host" name="custom_host" placeholder="login.example.org"/>
+              </div>
+            </Form>
           </section>}
         </>}
         {selected && refreshing && <p role="status">{t('Loading…','加载中…')}</p>}
@@ -347,21 +354,11 @@ function Console() {
           <div className="page-heading"><div><p className="context">{project.name}</p><h1>{nav.find(([key]) => key === section)?.[1]}</h1></div>
             <span className="state">{stateLabel(project.state)}</span></div>
           {section === 'overview' && <>
-            <section className="panel"><h2>{t('Login domain','登录域名')}</h2>
-              <dl><dt>{t('Host','域名')}</dt><dd>{project.host}</dd>
-              {project.issuer && <><dt>{t('Issuer','签发方')}</dt><dd>{project.issuer}</dd></>}</dl>
-              {project.state === 'draft' && listing.instance_admin && <>
-                <p>{t('From the public access path, open the probe in a browser with certificate validation enabled. Copy its response after confirming the certificate is trusted for this host.', '请沿用户公网访问链路，在启用证书验证的浏览器中打开探测地址。确认该域名证书受信后，复制响应内容。')}</p>
-                <a href={`https://${project.host}/.well-known/signstead-domain-verify`} target="_blank" rel="noreferrer">{t('Open HTTPS probe','打开 HTTPS 探测')}</a>
-                <Form zh={zh} submit={t('Confirm and activate','确认并激活')} action={fields => changeProject('/activate', fields)}>
-                  <Field name="probe" label={t('Probe response','探测响应')} autocomplete="off"/>
-                </Form>
-              </>}
-              {project.state === 'active' && <a href={project.issuer + '/.well-known/openid-configuration'}>{t('OIDC discovery','OIDC 发现文档')}</a>}
-            </section>
+            <DomainPanel key={project.id} project={project} instance={listing.instance_admin} zh={zh} change={changeProject}
+              websites={details.clients.map(client => client.name)}/>
             {project.state !== 'retired' && listing.instance_admin && <section className="panel">
               <h2>{project.state === 'draft' ? t('Release draft','取消草稿') : t('Retire login domain','退役登录域名')}</h2>
-              {project.state === 'active' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
+              {project.state !== 'draft' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
               <Form zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')} action={async () => {
                 const projectView = view.current;
                 await api(path + '/retire', {});

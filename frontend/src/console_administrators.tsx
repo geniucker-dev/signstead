@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, message, useLanguage, useLinkToken } from './shared';
 
 const base = '/api/console';
-type Project = { id: string; name: string; host: string; state: string };
+type Project = { id: string; name: string; host: string | null; state: string };
 type Scope = { instance_admin: boolean; projects: string[] };
 type Administrator = Scope & { id: string; email: string; disabled: boolean };
 type Invitation = Scope & { id: string; email: string; expires_at: string };
@@ -38,7 +38,7 @@ export function Administrators({ projects, zh, lockNavigation, account, refreshS
   useEffect(() => { void refresh().catch(setError); }, []);
   const projectName = (id: string) => {
     const project = projects.find(project => project.id === id);
-    return project ? `${project.name} (${project.host})` : id;
+    return project ? (project.host ? `${project.name} (${project.host})` : project.name) : id;
   };
   const scopeLabel = (scope: Scope) => scope.instance_admin
     ? t('Instance administrator','实例管理员')
@@ -85,7 +85,7 @@ export function Administrators({ projects, zh, lockNavigation, account, refreshS
           {t('Grant instance administrator access','授予实例管理员权限')}
         </label>
         {!instance && <fieldset><legend>{t('Projects to delegate','委派项目')}</legend>
-          {projects.filter(project => project.state==='active').map(project => (
+          {projects.filter(project => project.state!=='retired').map(project => (
             <label className="check" key={project.id}><input name={'delegate-'+project.id} type="checkbox"/>{projectName(project.id)}</label>
           ))}
         </fieldset>}

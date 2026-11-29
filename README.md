@@ -1,6 +1,6 @@
 # Signstead
 
-Signstead provides project-scoped website sign-in. This increment supports console claiming, operator-reserved HTTPS project domains, member invitations, and explicitly assigned first-party OIDC websites.
+Signstead provides project-scoped website sign-in. This increment supports console claiming, operator-reserved and DNS-verified HTTPS project domains, member invitations, and explicitly assigned first-party OIDC websites.
 
 ## Install
 
@@ -51,11 +51,15 @@ login.personal.example.org {
 
 Run `docker compose exec signstead signstead bootstrap-token` in a terminal. Open the one-time URL and set the console password. Create a project with a reserved host. Open its probe through the public HTTPS route and copy the expected response after verifying the certificate and the exact host in the address bar. Submit it in the console to activate the issuer.
 
+For a custom login host, create a draft with the full DNS name or delegate the draft to a project administrator who can propose it. An instance administrator reserves the proposed name for 24 hours. Configure `SIGNSTEAD_DOMAIN_DNS` with the IP address and TCP port of a trusted recursive resolver reachable from Signstead (IPv6 uses brackets). Publish the exact TXT name and value shown in the console. Use a resolver that sees the public view of the zone. After the TXT check succeeds, configure the exact HTTPS site and confirm the probe through the public route with normal certificate validation. For a command-line check, use `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://login.example.org/.well-known/signstead-domain-verify'`. Confirm HTTP 200 and copy the probe value. Remove the TXT record after activation. The instance administrator can release a draft reservation to change its candidate. A candidate alone does not reserve the name.
+
+Pause a project in its overview to stop sign-in and revoke its Signstead sessions, pending member invitations, codes and access tokens. To resume, start a fresh review and repeat its ownership and HTTPS checks. Resume keeps the frozen issuer, members, website grants and signing keys. Existing relying-party sessions are managed by each website. Permanent retirement retains the host reservation.
+
 Invite yourself from Members & invites and accept the link on the project host. Register your website under Applications, record its one-time client secret, and assign the website to your project member. Configure the website for its exact callback, authorization code, S256, `client_secret_basic` and project discovery. Start sign-in at the website's login endpoint.
 
 To return to the console, open the root of your admin host. Members can open the root of their project's login host to see their account and assigned websites.
 
-From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more active projects to a console account. Existing console accounts sign in and confirm their password before accepting. If instance administrators lose access, run `docker compose exec signstead signstead recovery reset-console <email>` in an interactive terminal. Open the private 30-minute link to reset the named administrator’s password. The account keeps its identity and the recovery revokes its previous console sessions.
+From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more projects that have not been retired to a console account. Existing console accounts sign in and confirm their password before accepting. If instance administrators lose access, run `docker compose exec signstead signstead recovery reset-console <email>` in an interactive terminal. Open the private 30-minute link to reset the named administrator’s password. The account keeps its identity and the recovery revokes its previous console sessions.
 
 ### New API rc.52
 
