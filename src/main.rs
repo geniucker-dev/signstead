@@ -1,0 +1,351 @@
+mod console;
+mod oidc;
+mod project;
+mod security;
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use std::{
+    collections::{HashMap, HashSet},
+    io::IsTerminal,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, Error>;
+type Tx<'a> = Transaction<'a, Postgres>;
+
+#[derive(Clone)]
+struct App(Arc<Config>);
+type RateKey = (Option<Uuid>, &'static str, Vec<u8>);
+struct Config {
+    db: PgPool,
+    rates: Mutex<HashMap<RateKey, (Instant, u32)>>,
+    admin: String,
+    reserved: HashSet<String>,
+    kek: [u8; 32],
+    dummy_hash: String,
+    password_slots: tokio::sync::Semaphore,
+    key_slots: tokio::sync::Semaphore,
+}
+
+struct Error(StatusCode, &'static str);
+impl App {
+    fn limit(&self, project: Option<Uuid>, purpose: &'static str, subject: &str) -> Result<()> {
+        let mut rates = self.0.rates.lock().map_err(|_| Error::internal())?;
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let key = (project, purpose, security::digest(subject));
+        if rates.len() >= 8192 && !rates.contains_key(&key) {
+            rates.retain(|_, (start, _)| now.duration_since(*start) < window);
+            if rates.len() >= 8192 {
+                return Err(Error::busy());
+            }
+        }
+        let entry = rates.entry(key).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 0);
+        }
+        let limit = if purpose == "oidc.authorize" { 120 } else { 12 };
+        if entry.1 >= limit {
+            return Err(Error::busy());
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+}
+impl Error {
+    fn internal() -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    }
+    fn bad(code: &'static str) -> Self {
+        Self(StatusCode::BAD_REQUEST, code)
+    }
+    fn unauthorized() -> Self {
+        Self(StatusCode::UNAUTHORIZED, "authentication_required")
+    }
+    fn forbidden() -> Self {
+        Self(StatusCode::FORBIDDEN, "access_denied")
+    }
+    fn missing() -> Self {
+        Self(StatusCode::NOT_FOUND, "not_found")
+    }
+    fn conflict(code: &'static str) -> Self {
+        Self(StatusCode::CONFLICT, code)
+    }
+    fn busy() -> Self {
+        Self(StatusCode::TOO_MANY_REQUESTS, "try_again_later")
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(db) = &err
+            && db.is_unique_violation()
+        {
+            return Self::conflict("already_exists");
+        }
+        eprintln!(
+            "Database operation failed (SQLSTATE {})",
+            err.as_database_error()
+                .and_then(|e| e.code())
+                .as_deref()
+                .unwrap_or("unavailable")
+        );
+        Self::internal()
+    }
+}
+
+#[derive(Clone, Serialize, sqlx::FromRow)]
+struct Project {
+    id: Uuid,
+    name: String,
+    host: String,
+    state: String,
+    issuer: Option<String>,
+    #[serde(skip_serializing)]
+    probe: String,
+}
+impl Project {
+    fn origin(&self) -> Result<&str> {
+        self.issuer.as_deref().ok_or_else(Error::missing)
+    }
+}
+async fn audit(
+    tx: &mut Tx<'_>,
+    project: Option<Uuid>,
+    actor: Option<Uuid>,
+    action: &str,
+    target: &str,
+) -> Result<()> {
+    sqlx::query("INSERT INTO audit_events (id, project_id, actor_id, action, target) VALUES ($1,$2,$3,$4,$5)")
+        .bind(Uuid::new_v4()).bind(project).bind(actor).bind(action).bind(target)
+        .execute(&mut **tx).await?;
+    Ok(())
+}
+fn authority(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::HOST).iter();
+    let first = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(first)
+}
+
+async fn protect(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
+    response
+}
+
+fn csrf(headers: &HeaderMap) -> Response {
+    let value = security::cookie(headers, "__Host-signstead-csrf")
+        .filter(|v| v.len() == 43)
+        .unwrap_or_else(security::token);
+    (
+        [(
+            header::SET_COOKIE,
+            security::set_cookie("__Host-signstead-csrf", &value, 86400),
+        )],
+        Json(json!({"csrf":value})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    email: String,
+    password: String,
+}
+
+async fn password(app: &App, input: String, hash: Option<String>) -> Result<bool> {
+    let _permit = app
+        .0
+        .password_slots
+        .try_acquire()
+        .map_err(|_| Error::busy())?;
+    let exists = hash.is_some();
+    let valid = security::verify(input, hash.unwrap_or_else(|| app.0.dummy_hash.clone())).await?;
+    Ok(exists && valid)
+}
+async fn new_password(app: &App, input: String) -> Result<String> {
+    let _permit = app
+        .0
+        .password_slots
+        .try_acquire()
+        .map_err(|_| Error::busy())?;
+    security::hash(input).await
+}
+
+fn static_files(router: Router<App>, area: &str, paths: &[&str]) -> Router<App> {
+    use tower_http::services::{ServeDir, ServeFile};
+    let root = std::env::var("SIGNSTEAD_UI_DIR").unwrap_or_else(|_| "frontend/dist".into());
+    let mut router = router.nest_service("/assets", ServeDir::new(format!("{root}/{area}/assets")));
+    for path in paths {
+        router = router.route_service(path, ServeFile::new(format!("{root}/{area}/{area}.html")));
+    }
+    router
+}
+
+async fn ready(State(app): State<App>) -> Result<StatusCode> {
+    sqlx::query("SELECT 1 FROM signing_keys LIMIT 1")
+        .execute(&app.0.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    dotenvy::dotenv().ok();
+    let action = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
+    if !matches!(action.as_str(), "serve" | "migrate" | "bootstrap-token") {
+        return Err("Usage: signstead [serve|migrate|bootstrap-token]".into());
+    }
+    let database_url = match std::env::var_os("DATABASE_URL_FILE") {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => std::env::var("DATABASE_URL")?,
+    };
+    let db = PgPoolOptions::new()
+        .max_connections(20)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url.trim())
+        .await
+        .map_err(|_| "Database connection failed")?;
+    sqlx::migrate!().run(&db).await?;
+    if action == "migrate" {
+        return Ok(());
+    }
+    let admin = security::host(&std::env::var("SIGNSTEAD_ADMIN_HOST")?)
+        .map_err(|_| "Invalid SIGNSTEAD_ADMIN_HOST")?;
+    if action == "bootstrap-token" {
+        if !std::io::stdout().is_terminal() {
+            return Err("Bootstrap requires an interactive terminal".into());
+        }
+        let token = console::bootstrap(&db)
+            .await
+            .map_err(|_| "Bootstrap unavailable")?;
+        println!("https://{admin}/console/claim#token={token}");
+        return Ok(());
+    }
+    let reserved = std::env::var("SIGNSTEAD_PROJECT_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|value| !value.trim().is_empty())
+        .map(security::host)
+        .collect::<Result<HashSet<_>>>()
+        .map_err(|_| "Invalid SIGNSTEAD_PROJECT_HOSTS")?;
+    if reserved.contains(&admin) {
+        return Err("The admin host cannot be allocated to projects".into());
+    }
+    let kek: [u8; 32] = std::fs::read(std::env::var("SIGNSTEAD_KEK_FILE")?)?
+        .try_into()
+        .map_err(|_| "KEK file must contain exactly 32 raw bytes")?;
+    let keys = sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>)>(
+        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE state = 'active'")
+        .fetch_all(&db).await?;
+    for (project, kid, envelope) in keys {
+        security::decrypt(&kek, project, kid, &envelope)
+            .map_err(|_| "Could not open an active project signing key")?;
+    }
+    let dummy_hash = security::hash(security::token())
+        .await
+        .map_err(|_| "Could not initialize password checks")?;
+    let app = App(Arc::new(Config {
+        db,
+        rates: Mutex::default(),
+        admin,
+        reserved,
+        kek,
+        dummy_hash,
+        password_slots: tokio::sync::Semaphore::new(4),
+        key_slots: tokio::sync::Semaphore::new(1),
+    }));
+    let admin = static_files(
+        console::router(),
+        "console",
+        &["/console", "/console/claim"],
+    )
+    .route("/", get(async || Redirect::to("/console")))
+    .route_layer(middleware::from_fn_with_state(
+        app.clone(),
+        console::boundary,
+    ))
+    .layer(middleware::from_fn(protect))
+    .with_state(app.clone());
+    let auth = static_files(
+        project::router().merge(oidc::router()),
+        "auth",
+        &["/login", "/invite", "/account"],
+    )
+    .route("/", get(async || Redirect::to("/account")))
+    .route_layer(middleware::from_fn_with_state(
+        app.clone(),
+        project::boundary,
+    ))
+    .layer(middleware::from_fn(protect))
+    .with_state(app.clone());
+    let ops = Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/readyz", get(ready))
+        .with_state(app.clone());
+    let admin_listener = tokio::net::TcpListener::bind(
+        std::env::var("SIGNSTEAD_ADMIN_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into()),
+    )
+    .await?;
+    let auth_listener = tokio::net::TcpListener::bind(
+        std::env::var("SIGNSTEAD_AUTH_LISTEN").unwrap_or_else(|_| "127.0.0.1:8081".into()),
+    )
+    .await?;
+    let ops_listener = tokio::net::TcpListener::bind(
+        std::env::var("SIGNSTEAD_OPS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8082".into()),
+    )
+    .await?;
+    tokio::spawn(prune(app.0.db.clone()));
+    tokio::try_join!(
+        axum::serve(admin_listener, admin).into_future(),
+        axum::serve(auth_listener, auth).into_future(),
+        axum::serve(ops_listener, ops).into_future()
+    )?;
+    Ok(())
+}
+
+async fn prune(db: PgPool) {
+    let mut interval = tokio::time::interval(Duration::from_secs(300));
+    loop {
+        interval.tick().await;
+        for statement in [
+            "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",
+            "DELETE FROM authorization_codes WHERE expires_at <= clock_timestamp()",
+            "DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()",
+            "DELETE FROM console_sessions WHERE expires_at <= clock_timestamp() OR last_seen <= clock_timestamp()-interval '12 hours'",
+            "WITH locked_projects AS (
+                SELECT p.id FROM projects p WHERE EXISTS (
+                    SELECT 1 FROM project_sessions s WHERE s.project_id=p.id
+                    AND (s.expires_at <= clock_timestamp() OR s.last_seen <= clock_timestamp()-interval '7 days'))
+                ORDER BY p.id FOR UPDATE OF p SKIP LOCKED
+             ) DELETE FROM project_sessions s USING locked_projects p WHERE s.project_id=p.id
+             AND (s.expires_at <= clock_timestamp() OR s.last_seen <= clock_timestamp()-interval '7 days')",
+        ] {
+            if sqlx::query(statement).execute(&db).await.is_err() {
+                eprintln!("Could not prune expired state");
+            }
+        }
+    }
+}

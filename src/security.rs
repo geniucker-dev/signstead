@@ -1,0 +1,213 @@
+use crate::{Error, Result};
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, Payload},
+};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use axum::http::{HeaderMap, header};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use cookie::Cookie;
+use rand::{RngCore, rngs::OsRng};
+use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use url::{Host, Url};
+use uuid::Uuid;
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+pub fn encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+pub fn token() -> String {
+    encode(&random::<32>())
+}
+pub fn digest(value: &str) -> Vec<u8> {
+    Sha256::digest(value.as_bytes()).to_vec()
+}
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    a.ct_eq(b).into()
+}
+
+pub async fn hash(password: String) -> Result<String> {
+    if password.chars().count() < 12 || password.len() > 1024 {
+        return Err(Error::bad("invalid_password"));
+    }
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .map(|hash| hash.to_string())
+            .map_err(|_| Error::internal())
+    })
+    .await
+    .map_err(|_| Error::internal())?
+}
+
+pub async fn verify(password: String, hash: String) -> Result<bool> {
+    if password.len() > 1024 {
+        return Ok(false);
+    }
+    tokio::task::spawn_blocking(move || {
+        let hash = PasswordHash::new(&hash).map_err(|_| Error::internal())?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok())
+    })
+    .await
+    .map_err(|_| Error::internal())?
+}
+
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .filter_map(std::result::Result::ok)
+        .find(|v| v.name() == name)
+        .map(|v| v.value().into())
+}
+pub fn set_cookie(name: &str, value: &str, max_age: i64) -> String {
+    format!("{name}={value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
+}
+
+pub fn guard(headers: &HeaderMap, origin: &str) -> Result<()> {
+    let csrf = cookie(headers, "__Host-signstead-csrf");
+    let supplied = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin)
+        || !matches!((csrf.as_deref(), supplied), (Some(a), Some(b)) if a.len() == 43 && equal(a.as_bytes(), b.as_bytes()))
+    {
+        return Err(Error::forbidden());
+    }
+    Ok(())
+}
+
+pub fn host(raw: &str) -> Result<String> {
+    let invalid = || Error::bad("invalid_host");
+    if raw.contains('%') {
+        return Err(invalid());
+    }
+    let Host::Domain(host) = Host::parse(raw.trim()).map_err(|_| invalid())? else {
+        return Err(invalid());
+    };
+    if host.len() > 253
+        || !host.contains('.')
+        || host.split('.').any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || l.starts_with('-')
+                || l.ends_with('-')
+                || !l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+        || psl::domain_str(&host).is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(host)
+}
+
+pub fn website_url(raw: &str) -> Result<Url> {
+    let invalid = || Error::bad("invalid_website_url");
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    if raw.len() > 2048
+        || url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.as_str() != raw
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+pub fn email(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_lowercase();
+    if normalized.len() > 254
+        || normalized.chars().any(char::is_whitespace)
+        || !matches!(normalized.split_once('@'), Some((a,b)) if !a.is_empty() && !b.is_empty() && !b.contains('@'))
+    {
+        return Err(Error::bad("invalid_email"));
+    }
+    Ok(normalized)
+}
+
+fn key_aad(project: Uuid, kid: Uuid) -> String {
+    format!("signstead:v1:{project}:{kid}")
+}
+
+pub async fn signing_key(kek: [u8; 32], project: Uuid) -> Result<(Uuid, Vec<u8>, Value)> {
+    tokio::task::spawn_blocking(move || {
+        let failure = |_| Error::internal();
+        let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(failure)?;
+        let kid = Uuid::new_v4();
+        let der = key.to_pkcs1_der().map_err(|_| Error::internal())?;
+        let nonce = random::<12>();
+        let mut envelope = nonce.to_vec();
+        let aad = key_aad(project, kid);
+        let cipher = Aes256Gcm::new((&kek).into());
+        envelope.extend(
+            cipher
+                .encrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: der.as_bytes(),
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .map_err(|_| Error::internal())?,
+        );
+        let jwk = json!({"kty":"RSA","use":"sig","alg":"RS256","kid":kid,
+            "n":encode(&key.n().to_bytes_be()),"e":encode(&key.e().to_bytes_be())});
+        Ok((kid, envelope, jwk))
+    })
+    .await
+    .map_err(|_| Error::internal())?
+}
+
+pub fn decrypt(kek: &[u8; 32], project: Uuid, kid: Uuid, envelope: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, ciphertext) = envelope.split_at_checked(12).ok_or_else(Error::internal)?;
+    let aad = key_aad(project, kid);
+    Aes256Gcm::new(kek.into())
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::internal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_dns_hosts_and_rejects_url_components() {
+        assert_eq!(
+            host(" BÜCHER.example.org ").ok().as_deref(),
+            Some("xn--bcher-kva.example.org")
+        );
+        for invalid in [
+            "co.uk",
+            "127.0.0.1",
+            "0x7f000001",
+            "[::1]",
+            "*.example.org",
+            "login.example.org:443",
+            "login.example.org/path",
+            "login.example.org.",
+            "login%2Eexample.org",
+            "-login.example.org",
+        ] {
+            assert!(host(invalid).is_err(), "{invalid}");
+        }
+    }
+}

@@ -1,0 +1,739 @@
+use crate::*;
+use axum::{
+    Extension, Form,
+    extract::{Query, RawQuery},
+    response::Redirect,
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use security::{digest, encode, token};
+use sqlx::types::Json as SqlJson;
+use url::Url;
+
+const BROWSER_COOKIE: &str = "__Host-signstead-authorization";
+
+pub fn router() -> Router<App> {
+    Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/.well-known/oauth-authorization-server", get(discovery))
+        .route("/oauth/jwks", get(jwks))
+        .route("/oauth/authorize", get(authorize))
+        .route("/oauth/continue", get(continue_authorization))
+        .route("/api/project/authorization", get(authorization_context))
+        .route(
+            "/api/project/authorization/cancel",
+            post(cancel_authorization),
+        )
+        .route("/oauth/token", post(exchange))
+        .route("/oauth/userinfo", get(userinfo).post(userinfo))
+}
+
+fn public(body: Value) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "public, max-age=60"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+async fn discovery(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+) -> Result<Response> {
+    let tx = project::active(&app, &project).await?;
+    tx.commit().await?;
+    let iss = project.origin()?;
+    Ok(public(json!({
+        "issuer":iss,
+        "authorization_endpoint":format!("{iss}/oauth/authorize"),
+        "token_endpoint":format!("{iss}/oauth/token"),
+        "userinfo_endpoint":format!("{iss}/oauth/userinfo"),
+        "jwks_uri":format!("{iss}/oauth/jwks"),
+        "response_types_supported":["code"],
+        "response_modes_supported":["query"],
+        "grant_types_supported":["authorization_code"],
+        "token_endpoint_auth_methods_supported":["client_secret_basic"],
+        "subject_types_supported":["public"],
+        "id_token_signing_alg_values_supported":["RS256"],
+        "scopes_supported":["openid","profile","email"],
+        "claims_supported":["iss","aud","sub","iat","exp","nonce","name","preferred_username","email","email_verified"],
+        "code_challenge_methods_supported":["S256"],
+        "request_uri_parameter_supported":false,
+        "authorization_response_iss_parameter_supported":true
+    })))
+}
+
+async fn jwks(State(app): State<App>, Extension(project): Extension<Project>) -> Result<Response> {
+    let mut tx = project::active(&app, &project).await?;
+    let key: Value = sqlx::query_scalar("SELECT jwk FROM signing_keys WHERE project_id=$1")
+        .bind(project.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(public(json!({"keys":[key]})))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Authorization {
+    client_id: Uuid,
+    redirect_uri: String,
+    response_type: Option<String>,
+    scope: Option<String>,
+    code_challenge_method: Option<String>,
+    code_challenge: Option<String>,
+    state: Option<String>,
+    nonce: Option<String>,
+    prompt: Option<String>,
+    ui_locales: Option<String>,
+    response_mode: Option<String>,
+    resource: Option<String>,
+    request: Option<String>,
+    request_uri: Option<String>,
+    max_age: Option<String>,
+    claims: Option<String>,
+    id_token_hint: Option<String>,
+}
+
+impl Authorization {
+    fn validation_error(&self) -> Option<&'static str> {
+        if self.response_type.as_deref() != Some("code") {
+            return Some("unsupported_response_type");
+        }
+        if self.scope.as_deref().is_none_or(|scope| {
+            !scope.split(' ').any(|s| s == "openid")
+                || scope
+                    .split(' ')
+                    .any(|s| !matches!(s, "openid" | "profile" | "email"))
+        }) {
+            return Some("invalid_scope");
+        }
+        if self.code_challenge_method.as_deref() != Some("S256")
+            || !self
+                .code_challenge
+                .as_deref()
+                .is_some_and(|s| s.len() == 43 && pkce(s))
+            || self.state.as_ref().is_some_and(|s| s.len() > 1024)
+            || self
+                .nonce
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 512)
+            || !matches!(self.prompt.as_deref(), None | Some("none" | "login"))
+            || self
+                .response_mode
+                .as_deref()
+                .is_some_and(|mode| mode != "query")
+            || self.resource.is_some()
+            || self.request.is_some()
+            || self.request_uri.is_some()
+            || self.max_age.is_some()
+            || self.claims.is_some()
+            || self.id_token_hint.is_some()
+        {
+            return Some("invalid_request");
+        }
+        None
+    }
+    fn redirect(&self, project: &Project, key: &str, value: &str) -> Result<Response> {
+        authorization_redirect(
+            &self.redirect_uri,
+            self.state.as_deref(),
+            project,
+            key,
+            value,
+        )
+    }
+}
+
+fn authorization_redirect(
+    redirect_uri: &str,
+    state: Option<&str>,
+    project: &Project,
+    key: &str,
+    value: &str,
+) -> Result<Response> {
+    let mut url = Url::parse(redirect_uri).map_err(|_| Error::internal())?;
+    url.query_pairs_mut()
+        .append_pair(key, value)
+        .append_pair("iss", project.origin()?);
+    if let Some(state) = state.filter(|state| state.len() <= 1024) {
+        url.query_pairs_mut().append_pair("state", state);
+    }
+    Ok(Redirect::to(url.as_str()).into_response())
+}
+
+fn pkce(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+}
+
+async fn matches_client(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    redirect_uri: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3)",
+    )
+    .bind(project)
+    .bind(client)
+    .bind(redirect_uri)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+async fn assigned(tx: &mut Tx<'_>, project: Uuid, client: Uuid, user: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM website_grants WHERE project_id=$1 AND client_id=$2 AND user_id=$3)")
+        .bind(project).bind(client).bind(user).fetch_one(&mut **tx).await?)
+}
+
+async fn authorize(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Result<Response> {
+    let params: Vec<_> =
+        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes()).collect();
+    let unique = |name: &str| {
+        let mut values = params
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_ref());
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    };
+    let invalid_route = || local_problem(&headers, "invalid_client_or_redirect", "invalid-request");
+    let (Some(client), Some(redirect_uri)) = (
+        unique("client_id").and_then(|value| value.parse().ok()),
+        unique("redirect_uri"),
+    ) else {
+        return Ok(invalid_route());
+    };
+    let mut tx = project::active(&app, &project).await?;
+    if !matches_client(&mut tx, project.id, client, redirect_uri).await? {
+        return Ok(invalid_route());
+    }
+    let mut names = HashSet::new();
+    if params.iter().any(|(key, _)| !names.insert(key.as_ref())) {
+        return authorization_redirect(
+            redirect_uri,
+            unique("state"),
+            &project,
+            "error",
+            "invalid_request",
+        );
+    }
+    let fields: serde_json::Map<String, Value> = params
+        .iter()
+        .map(|(key, value)| (key.to_string(), json!(value)))
+        .collect();
+    let Ok(input) = serde_json::from_value::<Authorization>(Value::Object(fields)) else {
+        return authorization_redirect(
+            redirect_uri,
+            unique("state"),
+            &project,
+            "error",
+            "invalid_request",
+        );
+    };
+    if let Some(error) = input.validation_error() {
+        return input.redirect(&project, "error", error);
+    }
+    if input.prompt.as_deref() != Some("login")
+        && let Some((user, session)) = project::session(&mut tx, &headers, project.id).await?
+    {
+        if assigned(&mut tx, project.id, input.client_id, user).await? {
+            return issue_code(tx, &project, input, user, session).await;
+        }
+        if input.prompt.as_deref() == Some("none") {
+            return input.redirect(&project, "error", "access_denied");
+        }
+    }
+    if input.prompt.as_deref() == Some("none") {
+        return input.redirect(&project, "error", "login_required");
+    }
+    if app
+        .limit(
+            Some(project.id),
+            "oidc.authorize",
+            &input.client_id.to_string(),
+        )
+        .is_err()
+    {
+        return input.redirect(&project, "error", "temporarily_unavailable");
+    }
+    let browser = token();
+    let transaction = token();
+    sqlx::query("INSERT INTO authorizations (project_id,digest,client_id,browser_digest,request) VALUES ($1,$2,$3,$4,$5)")
+        .bind(project.id).bind(digest(&transaction)).bind(input.client_id).bind(digest(&browser)).bind(SqlJson(&input))
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok((
+        [(
+            header::SET_COOKIE,
+            security::set_cookie(&transaction_cookie(&transaction), &browser, 300),
+        )],
+        Redirect::to(&login_location(&transaction, &input)),
+    )
+        .into_response())
+}
+
+fn transaction_cookie(transaction: &str) -> String {
+    format!("{BROWSER_COOKIE}-{transaction}")
+}
+
+fn login_location(transaction: &str, request: &Authorization) -> String {
+    let lang = request.ui_locales.as_deref().and_then(|locales| {
+        locales.split_ascii_whitespace().find_map(|locale| {
+            match locale.to_ascii_lowercase().as_str() {
+                "zh" | "zh-cn" | "zh-hans" => Some("zh-CN"),
+                "en" | "en-us" | "en-gb" => Some("en"),
+                _ => None,
+            }
+        })
+    });
+    let mut location = format!("/login?transaction={transaction}");
+    if let Some(lang) = lang {
+        location.push_str(&format!("&lang={lang}"));
+    }
+    location
+}
+
+fn local_problem(headers: &HeaderMap, code: &'static str, page: &str) -> Response {
+    let navigation = headers
+        .get("sec-fetch-mode")
+        .is_some_and(|v| v == "navigate")
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/html"));
+    if navigation {
+        Redirect::to(&format!("/login?problem={page}")).into_response()
+    } else {
+        Error::bad(code).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct Continuation {
+    transaction: String,
+}
+async fn authorization_request(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    headers: &HeaderMap,
+    transaction: &str,
+) -> Result<Authorization> {
+    let invalid = || Error::bad("invalid_authorization");
+    if transaction.len() != 43 || !pkce(transaction) {
+        return Err(invalid());
+    }
+    let browser =
+        security::cookie(headers, &transaction_cookie(transaction)).ok_or_else(invalid)?;
+    let SqlJson(request) = sqlx::query_scalar(
+        "SELECT request FROM authorizations
+         WHERE project_id=$1 AND digest=$2 AND browser_digest=$3 AND expires_at>clock_timestamp()
+         FOR UPDATE",
+    )
+    .bind(project)
+    .bind(digest(transaction))
+    .bind(digest(&browser))
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(invalid)?;
+    Ok(request)
+}
+
+async fn consume_authorization(tx: &mut Tx<'_>, project: Uuid, transaction: &str) -> Result<()> {
+    sqlx::query("DELETE FROM authorizations WHERE project_id=$1 AND digest=$2")
+        .bind(project)
+        .bind(digest(transaction))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn authorized_session(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+    transaction: &str,
+    request: &Authorization,
+) -> Result<Option<(Uuid, Vec<u8>)>> {
+    let Some((user, session)) = project::session(tx, headers, project).await? else {
+        return Ok(None);
+    };
+    if request.prompt.as_deref() == Some("login") {
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT s.authenticated_at >= a.created_at FROM project_sessions s JOIN authorizations a USING (project_id)
+             WHERE s.project_id=$1 AND s.digest=$2 AND a.digest=$3",
+        ).bind(project).bind(&session).bind(digest(transaction)).fetch_one(&mut **tx).await?;
+        if !fresh {
+            return Ok(None);
+        }
+    }
+    Ok(Some((user, session)))
+}
+
+async fn authorization_context(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Query(input): Query<Continuation>,
+) -> Result<Json<Value>> {
+    let mut tx = project::active(&app, &project).await?;
+    let request = authorization_request(&mut tx, project.id, &headers, &input.transaction).await?;
+    let client: String = sqlx::query_scalar(
+        "SELECT name FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3",
+    )
+    .bind(project.id)
+    .bind(request.client_id)
+    .bind(&request.redirect_uri)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::bad("invalid_authorization"))?;
+    let session =
+        authorized_session(&mut tx, &headers, project.id, &input.transaction, &request).await?;
+    let (status, email) = if let Some((user, _)) = session {
+        if assigned(&mut tx, project.id, request.client_id, user).await? {
+            ("ready", None)
+        } else {
+            let email: String =
+                sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
+                    .bind(project.id)
+                    .bind(user)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            ("denied", Some(email))
+        }
+    } else {
+        ("login", None)
+    };
+    tx.commit().await?;
+    Ok(Json(json!({"status":status,"email":email,"client":client})))
+}
+
+async fn cancel_authorization(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Json(input): Json<Continuation>,
+) -> Result<Response> {
+    let mut tx = project::active(&app, &project).await?;
+    let request = authorization_request(&mut tx, project.id, &headers, &input.transaction).await?;
+    if !matches_client(
+        &mut tx,
+        project.id,
+        request.client_id,
+        &request.redirect_uri,
+    )
+    .await?
+    {
+        return Err(Error::bad("invalid_authorization"));
+    }
+    consume_authorization(&mut tx, project.id, &input.transaction).await?;
+    tx.commit().await?;
+    let redirect = request.redirect(&project, "error", "access_denied")?;
+    let location = redirect.headers()[header::LOCATION]
+        .to_str()
+        .map_err(|_| Error::internal())?;
+    Ok((
+        [(
+            header::SET_COOKIE,
+            clear_transaction_cookie(&input.transaction),
+        )],
+        Json(json!({"location":location})),
+    )
+        .into_response())
+}
+
+fn clear_transaction_cookie(transaction: &str) -> String {
+    security::set_cookie(&transaction_cookie(transaction), "", 0)
+}
+
+async fn continue_authorization(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Result<Response> {
+    let invalid = || local_problem(&headers, "invalid_authorization", "expired");
+    let params: Vec<_> =
+        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes()).collect();
+    let [(key, transaction)] = params.as_slice() else {
+        return Ok(invalid());
+    };
+    if key != "transaction" {
+        return Ok(invalid());
+    }
+    let mut tx = project::active(&app, &project).await?;
+    let request = match authorization_request(&mut tx, project.id, &headers, transaction).await {
+        Ok(request) => request,
+        Err(Error(StatusCode::BAD_REQUEST, _)) => return Ok(invalid()),
+        Err(error) => return Err(error),
+    };
+    if !matches_client(
+        &mut tx,
+        project.id,
+        request.client_id,
+        &request.redirect_uri,
+    )
+    .await?
+    {
+        return Ok(invalid());
+    }
+    let Some((user, session)) =
+        authorized_session(&mut tx, &headers, project.id, transaction, &request).await?
+    else {
+        return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
+    };
+    if !assigned(&mut tx, project.id, request.client_id, user).await? {
+        return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
+    }
+    consume_authorization(&mut tx, project.id, transaction).await?;
+    let mut response = issue_code(tx, &project, request, user, session).await?;
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        clear_transaction_cookie(transaction)
+            .parse()
+            .map_err(|_| Error::internal())?,
+    );
+    Ok(response)
+}
+
+async fn issue_code(
+    mut tx: Tx<'_>,
+    project: &Project,
+    input: Authorization,
+    user: Uuid,
+    session: Vec<u8>,
+) -> Result<Response> {
+    let code = token();
+    sqlx::query("INSERT INTO authorization_codes (project_id,digest,client_id,user_id,session_digest,request) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(project.id).bind(digest(&code)).bind(input.client_id).bind(user).bind(session).bind(SqlJson(&input))
+        .execute(&mut *tx).await?;
+    audit(
+        &mut tx,
+        Some(project.id),
+        Some(user),
+        "oidc.code_issued",
+        &input.client_id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    input.redirect(project, "code", &code)
+}
+
+#[derive(Deserialize)]
+struct Exchange {
+    grant_type: String,
+    code: String,
+    redirect_uri: String,
+    code_verifier: String,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    resource: Option<String>,
+}
+
+fn client_credential(headers: &HeaderMap) -> Option<(Uuid, String)> {
+    let (scheme, value) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(STANDARD.decode(value).ok()?).ok()?;
+    let (id, secret) = decoded.split_once(':')?;
+    // OAuth applies form encoding to each credential before HTTP Basic.
+    let id = percent_encoding::percent_decode_str(id)
+        .decode_utf8()
+        .ok()?;
+    let secret = percent_encoding::percent_decode_str(secret)
+        .decode_utf8()
+        .ok()?;
+    if secret.len() != 43 || !pkce(&secret) {
+        return None;
+    }
+    Some((id.parse().ok()?, secret.into_owned()))
+}
+
+fn invalid_client() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"Signstead\"")],
+        Json(json!({"error":"invalid_client"})),
+    )
+        .into_response()
+}
+
+async fn exchange(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    form: std::result::Result<Form<Exchange>, axum::extract::rejection::FormRejection>,
+) -> Result<Response> {
+    let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
+    let Some((client, secret)) = client_credential(&headers) else {
+        return Ok(invalid_client());
+    };
+    if input.client_id.is_some() || input.client_secret.is_some() || input.resource.is_some() {
+        return Err(Error::bad("invalid_request"));
+    }
+    let mut tx = project::active(&app, &project).await?;
+    let expected: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT secret_digest FROM clients WHERE project_id=$1 AND id=$2")
+            .bind(project.id)
+            .bind(client)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !expected.is_some_and(|expected| security::equal(&expected, &digest(&secret))) {
+        return Ok(invalid_client());
+    }
+    if input.grant_type != "authorization_code" {
+        return Err(Error::bad("unsupported_grant_type"));
+    }
+    let invalid = || Error::bad("invalid_grant");
+    if !(43..=128).contains(&input.code_verifier.len()) || !pkce(&input.code_verifier) {
+        return Err(invalid());
+    }
+    let proof = digest(&input.code);
+    let (user, session, SqlJson(request)): (Uuid, Vec<u8>, SqlJson<Authorization>) =
+        sqlx::query_as(
+            "SELECT c.user_id,c.session_digest,c.request FROM authorization_codes c
+         JOIN project_sessions s ON s.project_id=c.project_id AND s.digest=c.session_digest
+         WHERE c.project_id=$1 AND c.digest=$2 AND c.client_id=$3 AND c.expires_at>clock_timestamp()
+         AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'
+         FOR UPDATE OF c,s",
+        )
+        .bind(project.id)
+        .bind(&proof)
+        .bind(client)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    if input.redirect_uri != request.redirect_uri
+        || request.code_challenge.as_deref() != Some(&encode(&digest(&input.code_verifier)))
+        || !assigned(&mut tx, project.id, client, user).await?
+    {
+        return Err(invalid());
+    }
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (kid, envelope): (Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT kid,encrypted_key FROM signing_keys WHERE project_id=$1")
+            .bind(project.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let der = security::decrypt(&app.0.kek, project.id, kid, &envelope)?;
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(kid.to_string());
+    let mut claims =
+        json!({"iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":now+300});
+    if let Some(nonce) = request.nonce {
+        claims["nonce"] = json!(nonce);
+    }
+    let id_token = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_der(&der),
+    )
+    .map_err(|_| Error::internal())?;
+    let access = token();
+    let scope = request.scope.ok_or_else(Error::internal)?;
+    sqlx::query("DELETE FROM authorization_codes WHERE project_id=$1 AND digest=$2")
+        .bind(project.id)
+        .bind(proof)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO access_tokens (project_id,digest,client_id,user_id,session_digest,scope) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(project.id).bind(digest(&access)).bind(client).bind(user).bind(session).bind(&scope).execute(&mut *tx).await?;
+    audit(
+        &mut tx,
+        Some(project.id),
+        Some(user),
+        "oidc.tokens_issued",
+        &client.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"token_type":"Bearer","expires_in":300,"access_token":access,"id_token":id_token,"scope":scope})).into_response())
+}
+
+async fn userinfo(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let invalid = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+        )
+            .into_response()
+    };
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '));
+    let Some((_, bearer)) =
+        value.filter(|(scheme, t)| scheme.eq_ignore_ascii_case("Bearer") && t.len() == 43)
+    else {
+        return Ok(invalid());
+    };
+    let mut tx = project::active(&app, &project).await?;
+    let row: Option<(Uuid,String,String)> = sqlx::query_as("SELECT t.user_id,t.scope,u.email FROM access_tokens t
+        JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
+        JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
+        JOIN website_grants g ON g.project_id=t.project_id AND g.user_id=t.user_id AND g.client_id=t.client_id
+        WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp()
+        AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'")
+        .bind(project.id).bind(digest(bearer)).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    let Some((user, scope, email)) = row else {
+        return Ok(invalid());
+    };
+    let mut claims = json!({"sub":user});
+    if scope.split(' ').any(|s| s == "profile") {
+        let username = format!("member-{user}");
+        claims["preferred_username"] = json!(username);
+        claims["name"] = json!(username);
+    }
+    if scope.split(' ').any(|s| s == "email") {
+        claims["email"] = json!(email);
+        claims["email_verified"] = json!(false);
+    }
+    Ok(Json(claims).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_form_encoded_basic_credentials() {
+        let id = "8e7e89d6-8d66-488d-8892-72179bf833f1";
+        let secret = "a_-".repeat(14) + "z";
+        let form = format!(
+            "{}:{}",
+            id.replace('-', "%2D"),
+            secret.replace('_', "%5F").replace('-', "%2D")
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode(form)).parse().unwrap(),
+        );
+        assert_eq!(
+            client_credential(&headers),
+            Some((id.parse().unwrap(), secret))
+        );
+    }
+}
