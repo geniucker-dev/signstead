@@ -1,0 +1,493 @@
+import { expect, test } from '@playwright/test';
+import { randomBytes, createHash } from 'node:crypto';
+import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
+
+const email = 'owner@example.test';
+const consolePassword = 'private console password';
+const memberPassword = 'private project password';
+const callback = rp + '/auth/callback';
+const login = rp + '/auth/login';
+const fixtureHeaders = {'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
+const account = async page => JSON.parse(await page.locator('body').innerText());
+
+function ageRecords(sql) {
+  const pg = process.env.PG_BIN ?? Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
+  const result = Bun.spawnSync([pg + '/psql',process.env.DATABASE_URL,'-v','ON_ERROR_STOP=1','-c',sql]);
+  expect(result.exitCode).toBe(0);
+}
+
+async function activate(page, name, issuer) {
+  await page.getByLabel('Project name').fill(name);
+  await page.getByLabel('Reserved login host').selectOption(new URL(issuer).hostname);
+  await page.getByRole('button',{name:'Create project'}).click();
+  await expect(page.getByRole('heading',{name:'Overview'})).toBeVisible();
+  expect((await fixtureFetch(issuer + '/.well-known/openid-configuration')).status).toBe(404);
+  const probe = await fixtureFetch(issuer + '/.well-known/signstead-domain-verify');
+  expect(probe.headers.get('cache-control')).toBe('no-store');
+  const expected = await probe.text();
+  expect(expected).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  await page.getByLabel('Probe response').fill('wrong');
+  await page.getByRole('button',{name:'Confirm and activate'}).click();
+  await expect(page.getByRole('alert')).toContainText('expected value');
+  await page.getByLabel('Probe response').fill(expected);
+  await page.getByRole('button',{name:'Confirm and activate'}).click();
+  await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible({timeout:30000});
+  expect((await fixtureFetch(issuer + '/.well-known/signstead-domain-verify')).status).toBe(404);
+  for (const wellKnown of ['openid-configuration','oauth-authorization-server']) {
+    const discovery = await fixtureFetch(issuer + '/.well-known/' + wellKnown);
+    expect(await discovery.json()).toMatchObject({issuer,request_uri_parameter_supported:false});
+  }
+}
+
+async function holdConsoleResponse(page, endpoint, method) {
+  const pattern = new RegExp('/api/console/projects/[^/]+(?:' + endpoint + ')$');
+  const arrived = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  let pending = false;
+  const handler = async route => {
+    const request = route.request();
+    if (request.method() !== method || pending) return route.fallback();
+    pending = true;
+    try {
+      const response = await fixtureFetch(request.url(), {
+        method, headers:await request.allHeaders(), body:request.postData() ?? undefined
+      });
+      arrived.resolve();
+      await gate.promise;
+      await route.fulfill({status:response.status,contentType:'application/json',body:await response.text()});
+    } catch (error) {
+      arrived.reject(error);
+      throw error;
+    } finally { sent.resolve(); }
+  };
+  await page.route(pattern,handler);
+  return {seen:arrived.promise, release:async () => {
+    gate.resolve();
+    await sent.promise;
+    await page.unroute(pattern,handler);
+  }};
+}
+
+async function switchProject(page, project) {
+  await page.getByLabel('Current project').selectOption(project);
+  await expect(page.locator('.page-heading')).toContainText(project);
+}
+
+async function invite(page, delayedProject) {
+  await page.getByRole('button',{name:'Members & invites'}).click();
+  await expect(page.getByLabel('Member email')).toHaveValue(email);
+  const delayed = delayedProject && await holdConsoleResponse(page,'/invite','POST');
+  await page.getByRole('button',{name:'Create invitation'}).click();
+  if (delayed) {
+    await delayed.seen;
+    await expect(page.getByLabel('Current project')).toBeDisabled();
+    await expect(page.getByRole('button',{name:'Projects',exact:true})).toBeDisabled();
+    await delayed.release();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText(delayedProject.name);
+    await expect(dialog).toContainText(new URL(delayedProject.issuer).host);
+    await expect(dialog).toContainText(email);
+    await page.keyboard.press('Escape');
+    await page.mouse.click(4,4);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button',{name:'Copy'})).toBeVisible();
+  }
+  const url = await page.getByLabel('Invitation link').inputValue();
+  await page.getByRole('button',{name:'Done'}).click();
+  return url;
+}
+async function accept(page, url, password) {
+  await page.goto(url);
+  await expect(page.getByText(email)).toBeVisible();
+  await page.getByLabel('New password').fill(password);
+  await page.getByRole('button',{name:'Accept invitation'}).click();
+  await expect(page.getByRole('heading',{name:'Your account'})).toBeVisible();
+}
+async function register(page, issuer, loginUri, {
+  name = 'Test website', configure = true, delayedProject
+} = {}) {
+  await page.getByRole('button',{name:'Applications'}).click();
+  await page.getByLabel('Website name').fill(name);
+  await page.getByLabel('Exact HTTPS callback URL').fill(callback);
+  await page.getByLabel('Website login URL').fill(loginUri);
+  await page.getByRole('checkbox').check();
+  const delayed = delayedProject && await holdConsoleResponse(page,'/clients','POST');
+  await page.getByRole('button',{name:'Register website',exact:true}).click();
+  if (delayed) {
+    await delayed.seen;
+    await expect(page.getByLabel('Current project')).toBeDisabled();
+    await delayed.release();
+  }
+  const dialog = page.getByRole('dialog');
+  if (delayedProject) {
+    await expect(dialog).toContainText(delayedProject);
+    await expect(dialog).toContainText(new URL(issuer).host);
+    await expect(dialog).toContainText(name);
+    await page.keyboard.press('Escape');
+    await page.mouse.click(4,4);
+    await expect(dialog).toBeVisible();
+  }
+  const client = await dialog.locator('code').innerText();
+  const secret = await dialog.getByLabel('Client secret').inputValue();
+  expect(secret.length).toBe(43);
+  await dialog.getByRole('button',{name:'Done'}).click();
+  if (configure) {
+    const configured = await fixtureFetch(rp + '/fixture/config', {
+      method:'POST',headers:fixtureHeaders,body:JSON.stringify({issuer,client,secret})
+    });
+    expect(configured.status).toBe(200);
+  }
+  return {client, secret};
+}
+async function signIn(page, expectedIssuer, password) {
+  await expect(page).toHaveURL(new RegExp('^' + expectedIssuer + '/login'));
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button',{name:'Sign in'}).click();
+}
+async function tokenExchange(issuer, credentials, code, verifier, redirect = callback) {
+  return fixtureFetch(issuer + '/oauth/token',{
+    method:'POST',
+    headers:{authorization:'Basic '+Buffer.from(credentials.client+':'+credentials.secret).toString('base64'),
+      'content-type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams({grant_type:'authorization_code', code, redirect_uri:redirect, code_verifier:verifier})
+  });
+}
+async function userinfo(issuer, token) {
+  return fixtureFetch(issuer + '/oauth/userinfo',{headers:{authorization:'Bearer '+token}});
+}
+
+test('claim, activate two projects, invite, assign, sign in and preserve RP data', async ({browser,page}) => {
+  const memberContext = await browser.newContext();
+  const member = await memberContext.newPage();
+  await member.setViewportSize({width:390,height:844});
+  const otherContext = await browser.newContext();
+  const other = await otherContext.newPage();
+  // The browser resolver and certificate settings apply to browser pages, while
+  // direct HTTP assertions use Bun's HTTPS transport.
+  await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
+  await page.getByLabel('Language').selectOption('zh-CN');
+  await expect(page.getByRole('heading',{name:'认领 Signstead'})).toBeVisible();
+  await page.getByLabel('语言').selectOption('en');
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password').fill(consolePassword);
+  await page.getByRole('button',{name:'Create administrator'}).click();
+  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+
+  await page.goto(admin + '/');
+  await expect(page).toHaveURL(admin + '/console');
+  await page.getByRole('button',{name:'Sign out',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password').fill('wrong password');
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  await expect(page.getByRole('alert')).toHaveText('Check your email and password.');
+  await page.getByLabel('Password').fill(consolePassword);
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  ageRecords("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'");
+  await page.getByLabel('Project name').fill('Personal');
+  await page.getByRole('button',{name:'Create project'}).click();
+  await expect(page.getByRole('heading',{name:'Confirm your password'})).toBeVisible();
+  await page.getByLabel('Current password').fill(consolePassword);
+  await page.getByRole('button',{name:'Confirm password'}).click();
+  await expect(page.getByRole('status')).toHaveText('Password confirmed. Retry the change.');
+  await expect(page.getByLabel('Project name')).toHaveValue('Personal');
+  await page.getByLabel('Project name').fill('Temporary draft');
+  await page.getByLabel('Reserved login host').selectOption(new URL(primary).host);
+  await page.getByRole('button',{name:'Create project'}).click();
+  await expect(page.locator('.page-heading')).toContainText('Temporary draft');
+  await page.getByLabel('Confirm this change').check();
+  await page.getByRole('button',{name:'Release draft'}).click();
+  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await activate(page,'Personal',primary);
+  ageRecords("UPDATE console_sessions SET last_seen=clock_timestamp()-interval '13 hours'");
+  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name:'Personal',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveText('Your session expired. Sign in again.');
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password').fill(consolePassword);
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await activate(page,'Second',secondary);
+  const inviteB = await invite(page);
+  await accept(other,inviteB,memberPassword + ' second');
+  const second = await register(page,secondary,login + '?project=b');
+  await page.getByRole('button',{name:'Assign website'}).click();
+  await expect(page.getByRole('button',{name:'Remove access'})).toBeVisible();
+  await other.goto(secondary + '/');
+  await expect(other).toHaveURL(secondary + '/account');
+  await other.getByRole('link',{name:'Test website'}).click();
+  await expect(other).toHaveURL(rp + '/');
+  const separate = await account(other);
+
+  await switchProject(page,'Personal');
+  const replacedInvitation = await invite(page);
+  const invitation = await invite(page,{name:'Personal',issuer:primary});
+  await member.goto(replacedInvitation);
+  await expect(member.getByRole('alert')).toContainText('was used');
+  await member.goto(invitation);
+  await expect(member.getByText(email)).toBeVisible();
+  const parsedInvitation = new URL(invitation);
+  await other.goto(secondary + parsedInvitation.pathname + parsedInvitation.hash);
+  await expect(other.getByRole('alert')).toContainText('was used');
+  // The pending invitation still works on A after presenting it to B.
+  await member.getByLabel('New password').fill(memberPassword);
+  await member.getByRole('button',{name:'Accept invitation'}).click();
+  await expect(member.getByRole('heading',{name:'Your account'})).toBeVisible();
+  await other.goto(invitation);
+  await expect(other.getByRole('alert')).toContainText('was used');
+
+  const delayedDetails = await holdConsoleResponse(page,'','GET');
+  const first = await register(page,primary,login,{delayedProject:'Personal'});
+  await delayedDetails.seen;
+  // Let B's details render before sending the earlier response for A.
+  const bOption = await page.getByLabel('Current project').getByRole('option',{name:'Second'}).getAttribute('value');
+  const bDetails = page.waitForResponse(response => response.url().endsWith('/projects/'+bOption));
+  await switchProject(page,'Second');
+  await bDetails;
+  const lateResponse = page.waitForResponse(response => response.url().includes('/api/console/projects/'));
+  await delayedDetails.release();
+  await (await lateResponse).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.locator('.page-heading')).toContainText('Second');
+  await switchProject(page,'Personal');
+  await page.getByRole('button',{name:'Applications'}).click();
+  await member.goto(login);
+  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
+  await expect(member.locator('main')).toContainText(email);
+  await expect(member.locator('main')).toContainText('Test website');
+  await member.getByLabel('Language').selectOption('zh-CN');
+  await expect(member.getByRole('heading',{name:'需要网站访问权限'})).toBeVisible();
+  await member.getByLabel('语言').selectOption('en');
+  await member.getByRole('button',{name:'Switch account'}).click();
+  await expect(member.getByLabel('Email')).toBeVisible();
+  await signIn(member,primary,memberPassword);
+  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
+  await member.getByRole('button',{name:'Return to website'}).click();
+  await expect(member.locator('body')).toContainText('access_denied');
+  await page.getByRole('button',{name:'Assign website'}).click();
+  await expect(page.getByRole('button',{name:'Remove access'})).toBeVisible();
+
+  await member.goto(primary + '/account');
+  await member.getByRole('button',{name:'Sign out of this project'}).click();
+  await expect(member).toHaveURL(primary + '/login');
+  await member.goto(login);
+  await signIn(member,primary,memberPassword);
+  await expect(member).toHaveURL(rp + '/');
+  const original = await account(member);
+  expect(original.issuer).toBe(primary);
+  expect(original.subject).toMatch(/^[a-f0-9-]{36}$/);
+  expect(await member.evaluate(async () => (await fetch('/note',{method:'POST',body:'saved market observation'})).status)).toBe(200);
+  await member.evaluate(() => fetch('/auth/logout',{method:'POST'}).then(response => response.status));
+  await member.goto(login);
+  await expect(member).toHaveURL(rp + '/');
+  expect(await account(member)).toEqual({...original,note:'saved market observation'});
+  await member.evaluate(() => fetch('/auth/logout',{method:'POST'}).then(response => response.status));
+  await member.goto(primary + '/');
+  await expect(member).toHaveURL(primary + '/account');
+  await member.getByRole('button',{name:'Sign out of this project'}).click();
+  await expect(member).toHaveURL(primary + '/login');
+  await member.goto(login);
+  await signIn(member,primary,memberPassword);
+  await expect(member).toHaveURL(rp + '/');
+  expect(await account(member)).toEqual({...original,note:'saved market observation'});
+
+  const issued = await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(primary),{headers:fixtureHeaders})).json();
+  const profile = await userinfo(primary,issued.access);
+  expect(profile.headers.get('cache-control')).toBe('no-store');
+  expect(await profile.json()).toMatchObject({sub:original.subject,preferred_username:expect.any(String)});
+  expect((await userinfo(primary,issued.id)).status).toBe(401);
+  const postProfile = await fixtureFetch(primary + '/oauth/userinfo',{
+    method:'POST',headers:{authorization:'Bearer '+issued.access}
+  });
+  expect(postProfile.status).toBe(200);
+  expect((await postProfile.json()).sub).toBe(original.subject);
+  expect((await tokenExchange(primary,first,issued.code,issued.verifier)).status).toBe(400);
+
+  const tryAuth = async overrides => {
+    // Same-browser requests go through Chromium so they carry the IdP session.
+    const verifier = randomBytes(32).toString('base64url');
+    const state = 'roundtrip+opaque-state';
+    const query = new URLSearchParams({client_id:first.client,redirect_uri:callback,response_type:'code',
+      scope:'openid email',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',state,...overrides});
+    return member.evaluate(async ({url,verifier,state}) => {
+      const response = await fetch(url,{redirect:'manual'});
+      return {status:response.status,type:response.type,verifier,state};
+    },{url:primary + '/oauth/authorize?' + query,verifier,state});
+  };
+  await member.goto(primary + '/account');
+  expect((await tryAuth({redirect_uri:callback+'-other'})).status).toBe(400);
+  // Read non-followed authorization redirects without injecting headers into Chromium.
+  const projectCookie = (await memberContext.cookies(primary)).find(c => c.name === '__Host-signstead-project');
+  expect(projectCookie).toMatchObject({domain:new URL(primary).hostname, secure:true,httpOnly:true,sameSite:'Lax',path:'/'});
+  const authRequest = async (overrides = {}, append, authenticated = true) => {
+    const verifier = randomBytes(32).toString('base64url');
+    const state = 'roundtrip+opaque-state';
+    const query = new URLSearchParams({client_id:first.client,redirect_uri:callback,response_type:'code',
+      scope:'openid email',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',state,...overrides});
+    if (append) query.append(...append);
+    const headers = authenticated ? {cookie:`${projectCookie.name}=${projectCookie.value}`} : {};
+    const result = await fixtureFetch(primary + '/oauth/authorize?' + query,{redirect:'manual',headers});
+    return {result,verifier,state};
+  };
+  function expectCallbackError({result,state}, error) {
+    expect(result.status).toBe(303);
+    const target = new URL(result.headers.get('location'));
+    expect(target.origin + target.pathname).toBe(callback);
+    expect(target.searchParams.get('error')).toBe(error);
+    expect(target.searchParams.get('iss')).toBe(primary);
+    expect(target.searchParams.get('state')).toBe(state);
+    expect(target.searchParams.has('code')).toBe(false);
+  }
+  expectCallbackError(await authRequest({code_challenge_method:'plain'}),'invalid_request');
+  expectCallbackError(await authRequest({},['scope','profile']),'invalid_request');
+  expectCallbackError(await authRequest({request_uri:rp+'/unsupported'}),'invalid_request');
+  expectCallbackError(await authRequest({prompt:'none'},undefined,false),'login_required');
+  const silentSuccess = await authRequest({prompt:'none'});
+  expect(new URL(silentSuccess.result.headers.get('location')).searchParams.has('code')).toBe(true);
+  await member.goto(primary + '/oauth/authorize?client_id=invalid');
+  await expect(member.getByRole('heading',{name:'Website sign-in unavailable'})).toBeVisible();
+  await expect(member.getByRole('link',{name:'Go to your account'})).toHaveAttribute('href','/account');
+
+  await member.evaluate(() => localStorage.removeItem('signstead-language'));
+  const expiredTab = await memberContext.newPage();
+  await expiredTab.goto(primary + '/account');
+  await expiredTab.evaluate(async url => {
+    // The fixture transport does not store browser cookies, so start this flow in Chromium.
+    location.assign(url);
+  }, primary + '/oauth/authorize?' + new URLSearchParams({
+    client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',
+    code_challenge:'x'.repeat(43),code_challenge_method:'S256',prompt:'login',ui_locales:'zh-CN'
+  }));
+  await expect(expiredTab.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
+  const expiredTransaction = new URL(expiredTab.url()).searchParams.get('transaction');
+  ageRecords("UPDATE authorizations SET expires_at=clock_timestamp()-interval '1 second'");
+  await expiredTab.goto(primary + '/oauth/continue?transaction=' + expiredTransaction);
+  await expect(expiredTab.getByText(/expired or was already used/)).toBeVisible();
+  await expiredTab.close();
+  for (const duplicate of [['client_id',first.client],['redirect_uri',callback]]) {
+    const {result} = await authRequest({},duplicate);
+    expect(result.status).toBe(400);
+    expect(result.headers.has('location')).toBe(false);
+  }
+  const tabs = await browser.newContext();
+  const attempts = await Promise.all(['tab-one','tab-two'].map(async state => {
+    const tab = await tabs.newPage();
+    const verifier = randomBytes(32).toString('base64url');
+    await tab.goto(primary + '/oauth/authorize?' + new URLSearchParams({
+      client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',state,
+      code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'
+    }));
+    await expect(tab.getByLabel('Email')).toBeVisible();
+    return {tab,state,verifier};
+  }));
+  await signIn(attempts[0].tab,primary,memberPassword);
+  await expect(attempts[0].tab).toHaveURL(url => url.origin + url.pathname === callback);
+  await attempts[1].tab.reload();
+  await attempts[1].tab.getByRole('button',{name:'Continue to website'}).click();
+  await expect(attempts[1].tab).toHaveURL(url => url.origin + url.pathname === callback);
+  for (const {tab,state,verifier} of attempts) {
+    const result = new URL(tab.url()).searchParams;
+    expect(result.get('state')).toBe(state);
+    expect((await tokenExchange(primary,first,result.get('code'),verifier)).status).toBe(200);
+  }
+  await tabs.close();
+  const alternate = await register(page,primary,login,{name:'Second client in Personal',configure:false});
+  const alternateApp = page.locator('li').filter({has:page.getByText('Second client in Personal',{exact:true})});
+  await alternateApp.getByRole('button',{name:'Assign website'}).click();
+  await expect(alternateApp.getByRole('button',{name:'Remove access'})).toBeVisible();
+  const alternateAuth = await authRequest({client_id:alternate.client});
+  const alternateCode = new URL(alternateAuth.result.headers.get('location')).searchParams.get('code');
+  expect((await tokenExchange(primary,alternate,alternateCode,alternateAuth.verifier)).status).toBe(200);
+
+  const inFlight = await authRequest();
+  const code = new URL(inFlight.result.headers.get('location')).searchParams.get('code');
+  expect(code.length).toBe(43);
+  expect((await tokenExchange(primary,first,code,randomBytes(32).toString('base64url'))).status).toBe(400);
+  expect((await tokenExchange(primary,first,code,inFlight.verifier, callback + '?x=1')).status).toBe(400);
+  expect((await tokenExchange(primary,{...first,secret:'x'.repeat(43)},code,inFlight.verifier)).status).toBe(401);
+  expect(await (await tokenExchange(secondary,second,code,inFlight.verifier)).json()).toEqual({error:'invalid_grant'});
+  expect(await (await tokenExchange(primary,alternate,code,inFlight.verifier)).json()).toEqual({error:'invalid_grant'});
+  expect((await userinfo(primary,issued.access)).status).toBe(200);
+  expect((await userinfo(secondary,issued.access)).status).toBe(401);
+  expect((await userinfo(primary,issued.access)).status).toBe(200);
+  const race = await Promise.all([tokenExchange(primary,first,code,inFlight.verifier),tokenExchange(primary,first,code,inFlight.verifier)]);
+  expect(race.map(response => response.status).sort()).toEqual([200,400]);
+  const mailToken = (await race.find(response => response.ok).json()).access_token;
+  expect(await (await userinfo(primary,mailToken)).json()).toEqual({sub:original.subject,email,email_verified:false});
+
+  const beforeRevoke = await authRequest();
+  const revokedCode = new URL(beforeRevoke.result.headers.get('location')).searchParams.get('code');
+  const primaryApp = page.locator('li').filter({has:page.getByText('Test website',{exact:true})});
+  await primaryApp.getByRole('button',{name:'Remove access'}).click();
+  await expect(primaryApp.getByRole('button',{name:'Assign website'})).toBeVisible();
+  expect((await userinfo(primary,issued.access)).status).toBe(401);
+  expect((await tokenExchange(primary,first,revokedCode,beforeRevoke.verifier)).status).toBe(400);
+  await member.goto(rp + '/');
+  expect((await account(member)).id).toBe(original.id);
+  expectCallbackError(await authRequest({prompt:'none'}),'access_denied');
+  await member.goto(login);
+  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
+  await member.getByRole('button',{name:'Return to website'}).click();
+  await expect(member.locator('body')).toContainText('access_denied');
+  let throttled;
+  for (let i = 0; i <= 120; i++) {
+    const attempt = await authRequest({},undefined,false);
+    if (attempt.result.headers.get('location')?.startsWith(callback)) {
+      throttled = attempt;
+      break;
+    }
+    expect(attempt.result.headers.get('location')).toMatch(/^\/login\?transaction=/);
+  }
+  expect(throttled).toBeDefined();
+  expectCallbackError(throttled,'temporarily_unavailable');
+
+  await switchProject(page,'Second');
+  const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];
+  expect((await key(secondary)).n).not.toBe((await key(primary)).n);
+  const wrongSession = await fixtureFetch(secondary+'/api/project/account',{headers:{cookie:`${projectCookie.name}=${projectCookie.value}`}});
+  expect(wrongSession.status).toBe(401);
+  expect((await fixtureFetch(primary+'/api/project/account',{headers:{cookie:`${projectCookie.name}=${projectCookie.value}`}})).status).toBe(200);
+  expect(separate.issuer).toBe(secondary);
+  expect(separate.subject).not.toBe(original.subject);
+  expect(separate.id).not.toBe(original.id);
+  expect(separate.note).toBe('');
+
+  expect((await fixtureFetch(admin+'/.well-known/openid-configuration')).status).toBe(404);
+  expect((await fixtureFetch(primary+'/console')).status).toBe(404);
+  const local = path => `http://127.0.0.1:${process.env.SIGNSTEAD_TEST_AUTH_PORT}${path}`;
+  expect((await fetch(local('/.well-known/openid-configuration'),{headers:{host:'unknown.signstead.test','x-forwarded-host':new URL(primary).host}})).status).toBe(404);
+  expect((await fetch(local('/.well-known/openid-configuration'),{headers:{host:new URL(admin).host,'x-forwarded-host':new URL(primary).host}})).status).toBe(404);
+  const csrf = await fixtureFetch(secondary+'/api/project/csrf');
+  const csrfToken = (await csrf.json()).csrf;
+  expect((await fixtureFetch(secondary+'/api/project/logout',{
+    method:'POST',headers:{origin:primary,cookie:`__Host-signstead-csrf=${csrfToken}`,'x-csrf-token':csrfToken}
+  })).status).toBe(403);
+
+  const bCookie = (await otherContext.cookies(secondary)).find(c => c.name === '__Host-signstead-project');
+  const bHeaders = {cookie:`${bCookie.name}=${bCookie.value}`};
+  const activeB = await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(secondary),{headers:fixtureHeaders})).json();
+  expect((await userinfo(secondary,activeB.access)).status).toBe(200);
+  expect((await fixtureFetch(secondary+'/api/project/account',{headers:bHeaders})).status).toBe(200);
+  const beforeRetire = await fixtureFetch(secondary+'/oauth/authorize?'+new URLSearchParams({
+    client_id:second.client,redirect_uri:callback,response_type:'code',scope:'openid',
+    code_challenge:createHash('sha256').update(activeB.verifier).digest('base64url'),code_challenge_method:'S256'
+  }),{headers:bHeaders,redirect:'manual'});
+  const bCode = new URL(beforeRetire.headers.get('location')).searchParams.get('code');
+  expect(bCode).toBeTruthy();
+
+  await page.getByRole('button',{name:'Overview'}).click();
+  await page.getByLabel('Confirm this change').check();
+  await page.getByRole('button',{name:'Permanently retire project'}).click();
+  await expect(page.getByText('Retired',{exact:true})).toBeVisible();
+  expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(404);
+  expect((await fixtureFetch(secondary+'/api/project/account',{headers:bHeaders})).status).toBe(404);
+  expect((await userinfo(secondary,activeB.access)).status).toBe(404);
+  expect((await tokenExchange(secondary,second,bCode,activeB.verifier)).status).toBe(404);
+  expect((await fixtureFetch(primary+'/.well-known/openid-configuration')).status).toBe(200);
+  await memberContext.close();
+  await otherContext.close();
+});

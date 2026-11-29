@@ -1,0 +1,109 @@
+import { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { api, ApiError, Brand, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
+
+const base = '/api/project';
+const invite = location.pathname === '/invite';
+const account = location.pathname === '/account';
+const params = new URLSearchParams(location.search);
+const transaction = params.get('transaction');
+const problem = params.get('problem');
+type Authorization = {status:'login'|'ready'|'denied'; email?:string; client:string};
+type Account = { email: string; apps: { id: string; name: string; login_uri: string }[] };
+
+function Auth() {
+  const { t, zh, switcher } = useLanguage();
+  const token = useLinkToken();
+  const [project, setProject] = useState('');
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const [email, setEmail] = useState('');
+  const [authorization, setAuthorization] = useState<Authorization>();
+  const [member, setMember] = useState<Account>();
+  useEffect(() => {
+    let current = true;
+    setReady(false);
+    setError(undefined);
+    void init(base + '/csrf').then(async name => {
+      if (!current) return;
+      setProject(name);
+      if (invite) {
+        const {email} = await api<{email:string}>(base + '/invite', {token});
+        if (!current) return;
+        setEmail(email);
+      }
+      if (account) {
+        try { setMember(await api<Account>(base + '/account')); }
+        catch (e) { if (e instanceof ApiError && e.status === 401) { location.replace('/login'); return; } throw e; }
+      }
+      if (transaction) {
+        const request = await api<Authorization>(base + '/authorization?transaction=' + encodeURIComponent(transaction));
+        if (!current) return;
+        setAuthorization(request);
+      }
+      setReady(true);
+    }).catch(error => { if (current) setError(error); });
+    return () => { current = false; };
+  }, [token]);
+  const complete = () => location.assign(transaction
+    ? '/oauth/continue?transaction=' + encodeURIComponent(transaction)
+    : '/account');
+  const failed = Boolean(problem) || (error instanceof ApiError && error.message === 'invalid_authorization');
+  const denied = authorization?.status === 'denied';
+  return <>
+    <header className="top"><Brand/>{switcher}</header>
+    <main className="center"><section className="panel auth-panel">
+      {project && <p className="context">{project}</p>}
+      <h1>{failed ? t('Website sign-in unavailable','无法登录网站') : denied ? t('Website access required','需要网站访问权限') : invite ? t('Join this project','加入此项目') : account ? t('Your account','你的账号') : t('Sign in','登录')}</h1>
+      {Boolean(error) && <p className="error" role="alert">{message(error, zh)}</p>}
+      {problem && <p role="alert">{problem === 'invalid-request'
+        ? t('This website sign-in request is invalid. Return to the website and start again.', '此网站登录请求无效，请返回网站重新发起登录。')
+        : t('This website sign-in request expired or was already used. Start again from the website.', '此网站登录请求已过期或已使用，请从网站重新发起登录。')}</p>}
+      {failed && <a href="/account">{t('Go to your account','前往账号页')}</a>}
+      {!ready && !error && !failed && <p role="status">{t('Loading…','加载中…')}</p>}
+      {ready && invite && <>
+        <p>{t('Invitation for','邀请对象')} <strong>{email}</strong></p>
+        <Form zh={zh} submit={t('Accept invitation','接受邀请')} action={async fields => {
+          await api(base + '/invite/accept', { ...fields, token }); location.assign('/account');
+        }}>
+          <Field name="password" label={t('New password','新密码')} type="password" autocomplete="new-password" minLength={12}/>
+        </Form>
+      </>}
+      {ready && !account && !invite && !failed && (!authorization || authorization.status === 'login') && <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
+        await api(base + '/login', fields); complete();
+      }}>
+        <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
+        <Field name="password" type="password" label={t('Password','密码')} autocomplete="current-password"/>
+      </Form>}
+      {ready && !failed && authorization && <>
+        {denied && <p>{t('The account', '账号')} <strong>{authorization.email}</strong> {t('does not have access to', '没有权限访问')} <strong>{authorization.client}</strong>{t('. Ask your project administrator for access.', '。请联系项目管理员开通权限。')}</p>}
+        {authorization.status === 'ready' && <p>{t('Continue to', '继续前往')} <strong>{authorization.client}</strong></p>}
+        {authorization.status === 'ready' && <button type="button" onClick={complete}>{t('Continue to website','继续前往网站')}</button>}
+        {authorization.status !== 'login' && <Form zh={zh} secondary submit={t('Switch account','切换账号')} action={async () => {
+          await api(base + '/logout', {});
+          setAuthorization({...authorization,status:'login',email:undefined});
+        }}/>}
+        <Form zh={zh} secondary submit={t('Return to website','返回网站')} action={async () => {
+          try {
+            const result = await api<{location:string}>(base + '/authorization/cancel',{transaction});
+            location.assign(result.location);
+          } catch (error) {
+            if (error instanceof ApiError && error.message === 'invalid_authorization') setError(error);
+            else throw error;
+          }
+        }}/>
+      </>}
+      {member && <>
+        <p>{member.email}</p>
+        <h2>{t('Assigned websites','已分配的网站')}</h2>
+        {member.apps.length ? <ul className="rows">{member.apps.map(app => <li key={app.id}><a href={app.login_uri}>{app.name}</a></li>)}</ul>
+          : <p>{t('There are no websites assigned to your account yet.','你的账号尚未获分配网站。')}</p>}
+        <Form zh={zh} secondary submit={t('Sign out of this project','退出此项目')} action={async () => {
+          await api(base + '/logout', {}); location.assign('/login');
+        }}/>
+      </>}
+    </section></main>
+  </>;
+}
+
+createRoot(document.getElementById('root')!).render(<Auth/>);

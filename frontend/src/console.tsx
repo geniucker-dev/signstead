@@ -1,0 +1,311 @@
+import { useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
+import * as Label from '@radix-ui/react-label';
+
+type Project = { id: string; name: string; host: string; state: 'draft'|'active'|'retired'; issuer: string | null };
+type Member = { id: string; email: string };
+type Client = { id: string; name: string; redirect_uri: string; login_uri: string };
+type Grant = { client_id: string; user_id: string };
+type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; events: {action: string; target: string; at: string}[] };
+type Listing = { projects: Project[]; hosts: string[]; email: string };
+type Credential = { url: string } | { id: string; secret: string };
+type PendingDelivery = {
+  project: Project;
+  target: string;
+  credential?: Credential;
+};
+type Section = 'overview'|'members'|'websites'|'audit';
+const claimPage = location.pathname.endsWith('/claim');
+const base = '/api/console';
+
+function Console() {
+  const { t, zh, switcher } = useLanguage();
+  const claimToken = useLinkToken();
+  const [listing, setListing] = useState<Listing>();
+  const [reauthenticate, setReauthenticate] = useState(false);
+  const [reauthenticated, setReauthenticated] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const [details, setDetails] = useState<Details>();
+  const [section, setSection] = useState<Section>('overview');
+  const [delivery, setDelivery] = useState<PendingDelivery>();
+  const deliveryLocked = useRef(false);
+  const view = useRef(0);
+  const detailsRequest = useRef(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [selected, setSelected] = useState('');
+  const path = `${base}/projects/${selected}`;
+
+  async function refreshList() { setListing(await api<Listing>(base + '/projects')); }
+  useEffect(() => {
+    void init(base + '/csrf').then(async () => {
+      if (!claimPage) {
+        try { await refreshList(); }
+        catch (e) { if (!(e instanceof ApiError) || e.status !== 401) throw e; }
+      }
+      setReady(true);
+    }).catch(setError);
+  }, []);
+  useEffect(() => {
+    function authRequired(event: Event) {
+      const code = (event as CustomEvent<string>).detail;
+      if (code === 'recent_login_required' && listing) {
+        setReauthenticated(false);
+        setReauthenticate(true);
+      } else if (code === 'authentication_required' && listing) {
+        view.current++;
+        setSelected('');
+        setDetails(undefined);
+        setRefreshing(false);
+        setListing(undefined);
+        setReauthenticate(false);
+        setReauthenticated(false);
+        setError(new ApiError(401, code));
+      }
+    }
+    window.addEventListener('signstead-console-auth', authRequired);
+    return () => window.removeEventListener('signstead-console-auth', authRequired);
+  }, [listing]);
+
+  function selectProject(id: string) {
+    if (deliveryLocked.current || id === selected) return;
+    view.current++;
+    setError(undefined);
+    setReauthenticated(false);
+    setSection('overview');
+    setSelected(id);
+  }
+
+  async function refreshDetails(projectPath: string, projectView: number) {
+    if (view.current !== projectView) return;
+    const request = ++detailsRequest.current;
+    try {
+      const result = await api<Details>(projectPath);
+      if (view.current === projectView && detailsRequest.current === request) setDetails(result);
+    } catch (error) {
+      if (view.current === projectView && detailsRequest.current === request) throw error;
+    }
+  }
+
+  useEffect(() => {
+    if (!selected) return;
+    const projectView = view.current;
+    setRefreshing(true);
+    setDetails(undefined);
+    void refreshDetails(path, projectView).catch(error => {
+      if (view.current === projectView) setError(error);
+    }).finally(() => {
+      if (view.current === projectView) setRefreshing(false);
+    });
+  }, [path, selected]);
+
+  async function changeProject(action: string, body: unknown) {
+    const projectView = view.current;
+    await api(path + action, body);
+    await refreshList();
+    await refreshDetails(path, projectView);
+  }
+
+  function closeDelivery() {
+    deliveryLocked.current = false;
+    setDelivery(undefined);
+  }
+
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown) {
+    if (deliveryLocked.current) return;
+    deliveryLocked.current = true;
+    const pending = {project, target};
+    const projectView = view.current;
+    setDelivery(pending);
+    try {
+      const credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body);
+      setDelivery({...pending, credential});
+    } catch (error) {
+      closeDelivery();
+      throw error;
+    }
+    if (action === '/clients') {
+      await refreshDetails(path, projectView).catch(error => {
+        if (view.current === projectView) setError(error);
+      });
+    }
+  }
+
+  const stateLabel = (state: Project['state']) => ({
+    draft: t('Draft','草稿'), active: t('Active','已激活'), retired: t('Retired','已退役')
+  })[state];
+  const options = listing?.hosts.filter(host => !listing.projects.some(project => project.host === host));
+  const project = details?.project;
+  const credential = delivery?.credential;
+  const nav: [Section, string][] = [
+    ['overview', t('Overview','总览')], ['members', t('Members & invites','成员与邀请')],
+    ['websites', t('Applications','应用')], ['audit', t('Audit','审计')]
+  ];
+
+  return <>
+    <header className="top"><Brand/><div className="top-actions">{listing?.email && <span>{listing.email}</span>}{switcher}
+      {listing && <Form zh={zh} secondary disabled={Boolean(delivery)} submit={t('Sign out','退出')} action={async () => {
+        if (deliveryLocked.current) return;
+        await api(base + '/logout', {}); location.assign('/console');
+      }}/>}</div>
+    </header>
+    {Boolean(error) && <p className="banner error" role="alert">{message(error, zh)}</p>}
+    {!ready && !error && <main className="center"><p role="status">{t('Loading…','加载中…')}</p></main>}
+    {ready && !listing && <main className="center"><section className="panel auth-panel">
+      <h1>{claimPage ? t('Claim Signstead','认领 Signstead') : t('Sign in to the console','登录管理控制台')}</h1>
+      <Form zh={zh} submit={claimPage ? t('Create administrator','创建管理员') : t('Sign in','登录')}
+        action={async fields => {
+          await api(base + (claimPage ? '/claim' : '/login'), claimPage ? {...fields, token: claimToken} : fields);
+          location.assign('/console');
+        }}>
+        <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
+        <Field name="password" type="password" label={t('Password','密码')}
+          autocomplete={claimPage ? 'new-password' : 'current-password'} minLength={claimPage ? 12 : undefined}/>
+      </Form>
+    </section></main>}
+    {listing && reauthenticate && <section className="panel">
+      <h2>{t('Confirm your password','确认密码')}</h2>
+      <p>{t('Confirm your password to continue with this change.','请确认密码后继续此操作。')}</p>
+      <Form zh={zh} submit={t('Confirm password','确认密码')} action={async fields => {
+        await api(base + '/reauthenticate', {password:fields['reauth-password']});
+        setReauthenticate(false);
+        setReauthenticated(true);
+        window.dispatchEvent(new Event('signstead-console-reauthenticated'));
+      }}>
+        <Field name="reauth-password" type="password" label={t('Current password','当前密码')} autocomplete="current-password"/>
+      </Form>
+    </section>}
+    {listing && reauthenticated && <p className="banner" role="status">{t('Password confirmed. Retry the change.','密码已确认，请重试操作。')}</p>}
+    {listing && <div className="workspace">
+      <aside>
+        <nav aria-label={t('Console navigation','控制台导航')}>
+          <button className="nav-button" aria-current={!selected ? 'page' : undefined} disabled={Boolean(delivery)} onClick={() => selectProject('')}>{t('Projects','项目')}</button>
+          {selected && <>
+            <Label.Root htmlFor="project-switch" className="nav-heading">{t('Current project','当前项目')}</Label.Root>
+            <select id="project-switch" value={selected} disabled={Boolean(delivery)} onChange={e => selectProject(e.target.value)}>
+              {listing.projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+            </select>
+            {nav.map(([key, label]) => <button className="nav-button" key={key} aria-current={section === key ? 'page' : undefined} disabled={Boolean(delivery)} onClick={() => { if (!deliveryLocked.current) setSection(key); }}>{label}</button>)}
+          </>}
+        </nav>
+      </aside>
+      <main className="content">
+        {!selected && <>
+          <h1>{t('Projects','项目')}</h1>
+          <section className="panel">
+            {listing.projects.length ? <table><thead><tr><th>{t('Project','项目')}</th><th>{t('Login host','登录域名')}</th><th>{t('Status','状态')}</th></tr></thead>
+              <tbody>{listing.projects.map(item => <tr key={item.id}>
+                <td><button className="text-button" onClick={() => selectProject(item.id)}>{item.name}</button></td>
+                <td>{item.host}</td><td>{stateLabel(item.state)}</td>
+              </tr>)}</tbody></table> : <p>{t('No projects yet.','尚无项目。')}</p>}
+          </section>
+          <section className="panel">
+            <h2>{t('Create a personal project','创建个人项目')}</h2>
+            {options?.length ? <Form zh={zh} submit={t('Create project','创建项目')} action={async fields => {
+              const {id} = await api<{id:string}>(base + '/projects', fields);
+              await refreshList(); selectProject(id);
+            }}>
+              <Field name="name" label={t('Project name','项目名称')}/>
+              <div className="field"><Label.Root htmlFor="host">{t('Reserved login host','预留登录域名')}</Label.Root>
+                <select name="host" id="host">{options.map(host => <option key={host}>{host}</option>)}</select>
+              </div>
+            </Form> : <p>{t('No operator-reserved hosts are available.','暂无可用的操作者预留域名。')}</p>}
+          </section>
+        </>}
+        {selected && refreshing && <p role="status">{t('Loading…','加载中…')}</p>}
+        {details && project?.id === selected && <>
+          <div className="page-heading"><div><p className="context">{project.name}</p><h1>{nav.find(([key]) => key === section)?.[1]}</h1></div>
+            <span className="state">{stateLabel(project.state)}</span></div>
+          {section === 'overview' && <>
+            <section className="panel"><h2>{t('Login domain','登录域名')}</h2>
+              <dl><dt>{t('Host','域名')}</dt><dd>{project.host}</dd>
+              {project.issuer && <><dt>{t('Issuer','签发方')}</dt><dd>{project.issuer}</dd></>}</dl>
+              {project.state === 'draft' && <>
+                <p>{t('From the public access path, open the probe in a browser with certificate validation enabled. Copy its response after confirming the certificate is trusted for this host.', '请沿用户公网访问链路，在启用证书验证的浏览器中打开探测地址。确认该域名证书受信后，复制响应内容。')}</p>
+                <a href={`https://${project.host}/.well-known/signstead-domain-verify`} target="_blank" rel="noreferrer">{t('Open HTTPS probe','打开 HTTPS 探测')}</a>
+                <Form zh={zh} submit={t('Confirm and activate','确认并激活')} action={fields => changeProject('/activate', fields)}>
+                  <Field name="probe" label={t('Probe response','探测响应')} autocomplete="off"/>
+                </Form>
+              </>}
+              {project.state === 'active' && <a href={project.issuer + '/.well-known/openid-configuration'}>{t('OIDC discovery','OIDC 发现文档')}</a>}
+            </section>
+            {project.state !== 'retired' && <section className="panel">
+              <h2>{project.state === 'draft' ? t('Release draft','取消草稿') : t('Retire login domain','退役登录域名')}</h2>
+              {project.state === 'active' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
+              <Form zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')} action={async () => {
+                const projectView = view.current;
+                await api(path + '/retire', {});
+                await refreshList();
+                if (view.current !== projectView) return;
+                if (project.state === 'draft') selectProject(''); else await refreshDetails(path, projectView);
+              }}><label className="check"><input required type="checkbox"/>{t('Confirm this change','确认此变更')}</label></Form>
+            </section>}
+          </>}
+          {section === 'members' && <>
+            <section className="panel"><h2>{t('Members','成员')}</h2>
+              {!details.members.length && <p>{t('No members yet.','尚无成员。')}</p>}
+              <ul className="rows">{details.members.map(member => <li key={member.id}>{member.email}</li>)}</ul>
+            </section>
+            {project.state === 'active' && <section className="panel"><h2>{t('Invite a member','邀请成员')}</h2>
+              <Form zh={zh} submit={t('Create invitation','创建邀请')} action={fields => prepareDelivery(project, fields.email.trim().toLowerCase(), '/invite', fields)}>
+                <Field name="email" label={t('Member email','成员邮箱')} type="email" initial={listing.email}/>
+              </Form>
+            </section>}
+          </>}
+          {section === 'websites' && <>
+            <section className="panel"><h2>{t('Registered websites','已登记的网站')}</h2>
+              {!details.clients.length && <p>{t('No websites yet.','尚无网站。')}</p>}
+              <ul className="rows">{details.clients.map(client => <li key={client.id}>
+                <strong>{client.name}</strong>
+                <dl><dt>{t('Client ID','客户端 ID')}</dt><dd><code>{client.id}</code></dd>
+                  <dt>{t('Callback URL','回调 URL')}</dt><dd>{client.redirect_uri}</dd>
+                  <dt>{t('Website login URL','网站登录 URL')}</dt><dd>{client.login_uri}</dd>
+                </dl>
+                <ul className="rows">{details.grants.filter(grant => grant.client_id === client.id).map(grant => <li className="assignment" key={grant.user_id}>
+                  {details.members.find(member => member.id === grant.user_id)?.email}
+                  {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove access','移除准入')} action={() => changeProject('/grant', {...grant, allow: false})}/>}
+                </li>)}</ul>
+                {project.state === 'active' && details.members.some(member => !details.grants.some(g => g.user_id === member.id && g.client_id === client.id)) &&
+                  <Form zh={zh} submit={t('Assign website','分配网站')} action={fields => changeProject('/grant', {...fields, client_id:client.id, allow:true})}>
+                    <div className="field"><Label.Root htmlFor={'member-' + client.id}>{t('Member','成员')}</Label.Root>
+                      <select id={'member-' + client.id} name="user_id">
+                        {details.members.filter(member => !details.grants.some(g => g.user_id === member.id && g.client_id === client.id))
+                          .map(member => <option key={member.id} value={member.id}>{member.email}</option>)}
+                      </select>
+                    </div>
+                  </Form>}
+              </li>)}</ul>
+            </section>
+            {project.state === 'active' && <section className="panel"><h2>{t('Register a website','登记网站')}</h2>
+              <Form zh={zh} submit={t('Register website','登记网站')} action={fields => prepareDelivery(project, fields.name.trim(), '/clients', {...fields, trusted: fields.trusted === 'on'})}>
+                <Field name="name" label={t('Website name','网站名称')}/>
+                <Field name="redirect_uri" type="url" label={t('Exact HTTPS callback URL','精确 HTTPS 回调 URL')}/>
+                <Field name="login_uri" type="url" label={t('Website login URL','网站登录 URL')}/>
+                <label className="check"><input required type="checkbox" name="trusted"/>{t('Trust this first-party website to receive requested profile information without a consent prompt.','信任此一方网站，无需提示同意即可接收请求的个人资料。')}</label>
+              </Form>
+            </section>}
+          </>}
+          {section === 'audit' && <section className="panel"><table><thead><tr>
+            <th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
+          </tr></thead><tbody>{details.events.map((event, i) => <tr key={i}><td>{event.action}</td><td>{event.target}</td><td>{new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}</td></tr>)}</tbody></table></section>}
+        </>}
+      </main>
+    </div>}
+    {delivery && credential && <Delivery title={'url' in credential ? t('Member invitation','成员邀请') : t('Client credentials','客户端凭据')}
+      close={closeDelivery} closeLabel={t('Done','完成')}>
+      <dl>
+        <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
+        <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
+        <dt>{'url' in credential ? t('Recipient','收件人') : t('Website','网站')}</dt><dd>{delivery.target}</dd>
+      </dl>
+      {'url' in credential ? <><p>{t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
+        <CopyCredential zh={zh} label={t('Invitation link','邀请链接')} value={credential.url}/></>
+        : <><p>{t('Copy the client secret now. It is shown once.','请立即复制客户端密钥，此密钥仅显示一次。')}</p>
+          <dl><dt>{t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
+          <CopyCredential zh={zh} label={t('Client secret','客户端密钥')} value={credential.secret}/></>}
+    </Delivery>}
+  </>;
+}
+
+createRoot(document.getElementById('root')!).render(<Console/>);

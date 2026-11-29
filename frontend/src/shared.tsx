@@ -1,0 +1,157 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import * as Label from '@radix-ui/react-label';
+import './style.css';
+
+let csrf = '';
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    const code = error.error ?? 'server_error';
+    if (path.startsWith('/api/console/') && ['authentication_required','recent_login_required'].includes(code)) {
+      window.dispatchEvent(new CustomEvent('signstead-console-auth',{ detail:code }));
+    }
+    throw new ApiError(response.status, code);
+  }
+  return response.status === 204 ? undefined as T : response.json();
+}
+export async function init(path: string) {
+  const initialize = () => api<{ csrf: string; project?: string }>(path);
+  const result = await (navigator.locks
+    ? navigator.locks.request('signstead-csrf', initialize)
+    : initialize());
+  csrf = result.csrf;
+  return result.project ?? '';
+}
+export class ApiError extends Error {
+  constructor(public status: number, code: string) { super(code); }
+}
+export const errorText: Record<string, [string, string]> = {
+  access_denied: ['Access denied.', '访问被拒绝。'],
+  authentication_required: ['Your session expired. Sign in again.', '会话已过期，请重新登录。'],
+  invalid_credentials: ['Check your email and password.', '请检查邮箱和密码。'],
+  invalid_authorization: ['This website sign-in request expired or was already used. Start again from the website.', '此网站登录请求已过期或已使用，请从网站重新发起登录。'],
+  already_claimed: ['This installation has already been claimed.', '此实例已被认领。'],
+  already_exists: ['This login host is already reserved.', '该登录域名已被占用。'],
+  already_member: ['This person is already a member.', '此账号已是成员。'],
+  invalid_claim: ['This claim link has expired or is invalid.', '此认领链接已过期或无效。'],
+  invalid_invite: ['This invitation has expired, was used, or is invalid.', '此邀请已过期、已使用或无效。'],
+  invalid_email: ['Enter a valid email address.', '请输入有效的邮箱地址。'],
+  invalid_name: ['Enter a name of up to 100 characters.', '请输入不超过 100 个字符的名称。'],
+  invalid_password: ['Use a password with at least 12 characters and at most 1024 bytes.', '密码至少 12 个字符，最多 1024 字节。'],
+  invalid_website_url: ['Use an exact HTTPS URL without a fragment.', '请输入不含片段的精确 HTTPS URL。'],
+  invalid_client: ['Confirm first-party trust and enter valid URLs on the same website origin.', '请确认一方应用信任，并输入同一网站来源下的有效网址。'],
+  invalid_probe: ['The HTTPS probe did not return the expected value.', 'HTTPS 探测未返回预期值。'],
+  host_unavailable: ['This host is unavailable.', '此域名不可用。'],
+  not_found: ['This item is unavailable.', '此项目不可用。'],
+  project_not_active: ['Activate the project to continue.', '请先激活项目。'],
+  recent_login_required: ['Confirm your password, then retry this change.', '请确认密码后重试此操作。'],
+  try_again_later: ['Too many requests. Try again shortly.', '请求过多，请稍后重试。'],
+  server_error: ['The request could not be completed. Try again.', '无法完成请求，请重试。'],
+};
+export function message(error: unknown, zh: boolean) {
+  return (errorText[error instanceof Error ? error.message : ''] ?? errorText.server_error)[zh ? 1 : 0];
+}
+export function useLanguage() {
+  const [lang, setLang] = useState(() => {
+    const selected = localStorage.getItem('signstead-language');
+    const requested = new URLSearchParams(location.search).get('lang');
+    return (selected ?? requested) === 'zh-CN' ? 'zh-CN' : 'en';
+  });
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
+  const zh = lang === 'zh-CN';
+  return {
+    zh,
+    t: (en: string, cn: string) => zh ? cn : en,
+    switcher: <label className="language"><span className="sr-only">{zh ? '语言' : 'Language'}</span>
+      <select value={lang} onChange={e => {
+        localStorage.setItem('signstead-language', e.target.value);
+        setLang(e.target.value);
+      }}><option value="en">English</option><option value="zh-CN">简体中文</option></select>
+    </label>
+  };
+}
+export function Brand() {
+  return <div className="brand"><span className="brand-mark" aria-hidden="true">S</span>Signstead</div>;
+}
+export function Field({ name, label, type = 'text', autocomplete, minLength, initial }: {
+  name: string; label: string; type?: string; autocomplete?: string; minLength?: number; initial?: string;
+}) {
+  return <div className="field"><Label.Root htmlFor={name}>{label}</Label.Root>
+    <input id={name} name={name} type={type} required autoComplete={autocomplete} minLength={minLength} defaultValue={initial}/>
+  </div>;
+}
+export function Form({ children, action, zh, submit, secondary = false, disabled = false }: {
+  children?: ReactNode; action: (fields: Record<string, string>) => Promise<void>;
+  zh: boolean; submit: string; secondary?: boolean; disabled?: boolean;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<unknown>();
+  useEffect(() => {
+    if (!(error instanceof ApiError) || error.message !== 'recent_login_required') return;
+    const clear = () => setError(undefined);
+    window.addEventListener('signstead-console-reauthenticated', clear);
+    return () => window.removeEventListener('signstead-console-reauthenticated', clear);
+  }, [error]);
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending || disabled) return;
+    setPending(true);
+    setError(undefined);
+    const fields = Object.fromEntries(new FormData(event.currentTarget)) as Record<string, string>;
+    try { await action(fields); }
+    catch (error) { setError(error); }
+    finally { setPending(false); }
+  }
+  return <form onSubmit={send}>
+    {children}
+    {Boolean(error) && <p className="error" role="alert">{message(error, zh)}</p>}
+    <button className={secondary ? 'secondary' : ''} disabled={pending || disabled}>{pending ? (zh ? '处理中…' : 'Working…') : submit}</button>
+  </form>;
+}
+export function Delivery({ title, children, close, closeLabel }: {
+  title: string; children: ReactNode; close: () => void; closeLabel: string;
+}) {
+  return <Dialog.Root open onOpenChange={open => { if (!open) close(); }}>
+    <Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="dialog" aria-describedby={undefined}
+      onEscapeKeyDown={event => event.preventDefault()} onPointerDownOutside={event => event.preventDefault()}>
+      <Dialog.Title>{title}</Dialog.Title>{children}
+      <Dialog.Close asChild><button type="button">{closeLabel}</button></Dialog.Close>
+    </Dialog.Content></Dialog.Portal>
+  </Dialog.Root>;
+}
+export function CopyCredential({ value, label, zh }: {value:string; label:string; zh:boolean}) {
+  const [copied, setCopied] = useState<boolean>();
+  return <div>
+    <input readOnly aria-label={label} value={value} onFocus={e => e.target.select()}/>
+    <button type="button" className="secondary" onClick={async () => {
+      try { await navigator.clipboard.writeText(value); setCopied(true); }
+      catch { setCopied(false); }
+    }}>{zh ? '复制' : 'Copy'}</button>
+    {copied !== undefined && <p role="status">{copied ? (zh ? '已复制' : 'Copied') : (zh ? '请手动复制。' : 'Copy the value manually.')}</p>}
+  </div>;
+}
+function readLinkToken() {
+  return new URLSearchParams(location.hash.slice(1)).get('token') ?? '';
+}
+export function useLinkToken() {
+  const [token, setToken] = useState(readLinkToken);
+  useEffect(() => {
+    const clearHash = () => {
+      if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    };
+    const update = () => {
+      setToken(readLinkToken());
+      clearHash();
+    };
+    clearHash();
+    window.addEventListener('hashchange', update);
+    return () => window.removeEventListener('hashchange', update);
+  }, []);
+  return token;
+}
