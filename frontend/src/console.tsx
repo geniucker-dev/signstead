@@ -23,6 +23,7 @@ function Console() {
   const { t, zh, switcher } = useLanguage();
   const claimToken = useLinkToken();
   const [listing, setListing] = useState<Listing>();
+  const [websiteFormVersion, setWebsiteFormVersion] = useState(0);
   const [tokenAuthMethod, setTokenAuthMethod] = useState('client_secret_basic');
   const [reauthenticate, setReauthenticate] = useState(false);
   const [reauthenticated, setReauthenticated] = useState(false);
@@ -123,6 +124,10 @@ function Console() {
     try {
       const credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body);
       setDelivery({...pending, credential});
+      if (action === '/clients') {
+        setTokenAuthMethod('client_secret_basic');
+        setWebsiteFormVersion(version => version + 1);
+      }
     } catch (error) {
       closeDelivery();
       throw error;
@@ -282,7 +287,7 @@ function Console() {
               </li>)}</ul>
             </section>
             {project.state === 'active' && <section className="panel"><h2>{t('Register a website','登记网站')}</h2>
-              <Form zh={zh} submit={t('Register website','登记网站')} action={fields => prepareDelivery(project, fields.name.trim(), '/clients', {...fields, trusted: fields.trusted === 'on', allow_no_pkce: fields.allow_no_pkce === 'on'})}>
+              <Form key={websiteFormVersion} zh={zh} submit={t('Register website','登记网站')} action={fields => prepareDelivery(project, fields.name.trim(), '/clients', {...fields, trusted: fields.trusted === 'on', allow_no_pkce: fields.allow_no_pkce === 'on'})}>
                 <Field name="name" label={t('Website name','网站名称')}/>
                 <Field name="redirect_uri" type="url" label={t('Exact HTTPS callback URL','精确 HTTPS 回调 URL')}/>
                 <Field name="login_uri" type="url" label={t('Website login URL','网站登录 URL')}/>

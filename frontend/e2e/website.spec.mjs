@@ -116,7 +116,11 @@ async function register(page, issuer, loginUri, {
   await page.getByLabel('Exact HTTPS callback URL').fill(callback);
   await page.getByLabel('Website login URL').fill(loginUri);
   await page.getByLabel('Token authentication').selectOption(authMethod);
-  if (allowNoPkce) await page.getByRole('checkbox',{name:/Allow this confidential/}).check();
+  if (authMethod === 'client_secret_post') {
+    const exception = page.getByRole('checkbox',{name:/Allow this confidential/});
+    await expect(exception).not.toBeChecked();
+    if (allowNoPkce) await exception.check();
+  }
   await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
   const delayed = delayedProject && await holdConsoleResponse(page,'/clients','POST');
   await page.getByRole('button',{name:'Register website',exact:true}).click();
@@ -446,12 +450,6 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     await expect(app.getByRole('button',{name:'Remove access'})).toBeVisible();
     return client;
   }
-  const strictPost = await registerPost('Strict POST client',false);
-  expectCallbackError(await authRequest({client_id:strictPost.client},undefined,true,false),'invalid_request');
-  const strict = await authRequest({client_id:strictPost.client});
-  const strictCode = new URL(strict.result.headers.get('location')).searchParams.get('code');
-  expect((await tokenExchange(primary,strictPost,strictCode,strict.verifier)).status).toBe(200);
-
   const legacy = await registerPost('Legacy POST client',true);
   expectCallbackError(await authRequest({client_id:legacy.client},['code_challenge_method','S256'],true,false),'invalid_request');
   const legacyRequest = await authRequest({client_id:legacy.client},undefined,true,false);
@@ -469,6 +467,19 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await tokenExchange(primary,legacy,protectedCode,undefined)).status).toBe(400);
   expect((await tokenExchange(primary,legacy,protectedCode,'x'.repeat(43))).status).toBe(400);
   expect((await tokenExchange(primary,legacy,protectedCode,protectedRequest.verifier)).status).toBe(200);
+
+  await expect(page.getByLabel('Website name')).toHaveValue('');
+  await expect(page.getByLabel('Exact HTTPS callback URL')).toHaveValue('');
+  await expect(page.getByLabel('Website login URL')).toHaveValue('');
+  await expect(page.getByLabel('Token authentication')).toHaveValue('client_secret_basic');
+  await expect(page.getByRole('checkbox',{name:/Trust this first-party/})).not.toBeChecked();
+  await expect(page.getByRole('checkbox',{name:/Allow this confidential/})).toHaveCount(0);
+  const strictPost = await registerPost('Strict POST client',false);
+  expectCallbackError(await authRequest({client_id:strictPost.client},undefined,true,false),'invalid_request');
+  const strict = await authRequest({client_id:strictPost.client});
+  const strictCode = new URL(strict.result.headers.get('location')).searchParams.get('code');
+  expect((await tokenExchange(primary,strictPost,strictCode,strict.verifier)).status).toBe(200);
+
 
   const beforeRevoke = await authRequest();
   const revokedCode = new URL(beforeRevoke.result.headers.get('location')).searchParams.get('code');
