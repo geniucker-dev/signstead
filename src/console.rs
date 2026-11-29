@@ -401,11 +401,11 @@ async fn create(
 ) -> Result<Json<Value>> {
     let name = label(&input.name)?;
     let host = security::host(&input.host)?;
+    let mut tx = app.0.db.begin().await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     if !app.0.reserved.contains(&host) {
         return Err(Error::bad("host_unavailable"));
     }
-    let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO projects (id,name,host,probe) VALUES ($1,$2,$3,$4)")
         .bind(id)

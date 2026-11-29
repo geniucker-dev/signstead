@@ -15,6 +15,7 @@ type Details = { project: Project; members: Member[]; clients: Client[]; grants:
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
 type Credential = { url: string } | { id: string; secret: string };
 type PendingDelivery = {
+  account: string;
   project: Project;
   target: string;
   credential?: Credential;
@@ -40,14 +41,58 @@ function Console() {
   const [delivery, setDelivery] = useState<PendingDelivery>();
   const deliveryLocked = useRef(false);
   const [adminDelivery, setAdminDelivery] = useState(false);
+  const adminDeliveryLocked = useRef(false);
   const view = useRef(0);
+  const authEpoch = useRef(0);
+  const authenticatedEmail = useRef<string | undefined>(undefined);
   const detailsRequest = useRef(0);
+  const scopeRequest = useRef(0);
+  const selectedProject = useRef('');
   const [refreshing, setRefreshing] = useState(false);
   const [selected, setSelected] = useState('');
   const [showAdministrators, setShowAdministrators] = useState(false);
   const path = `${base}/projects/${selected}`;
 
-  async function refreshList() { setListing(await api<Listing>(base + '/projects')); }
+  function clearContext() {
+    authEpoch.current++;
+    view.current++;
+    selectedProject.current = '';
+    setSelected('');
+    setDetails(undefined);
+    setRefreshing(false);
+    setSection('overview');
+    setShowAdministrators(false);
+    setDelivery(undefined);
+    setAdminDelivery(false);
+    adminDeliveryLocked.current = false;
+    deliveryLocked.current = false;
+    setReauthenticate(false);
+    setReauthenticated(false);
+  }
+
+  async function refreshList() {
+    const epoch = authEpoch.current;
+    const request = ++scopeRequest.current;
+    const updated = await api<Listing>(base + '/projects');
+    if (authEpoch.current !== epoch || request !== scopeRequest.current) return undefined;
+    if (authenticatedEmail.current !== updated.email) {
+      clearContext();
+      authenticatedEmail.current = updated.email;
+      setError(undefined);
+    }
+    if (!updated.instance_admin) {
+      setShowAdministrators(false);
+      if (adminDeliveryLocked.current) lockAdminDelivery(false);
+    }
+    const lostProject = selectedProject.current &&
+      !updated.projects.some(project => project.id === selectedProject.current);
+    if (lostProject) {
+      clearContext();
+      setError(new ApiError(404, 'not_found'));
+    }
+    setListing(updated);
+    return updated;
+  }
   useEffect(() => {
     void init(base + '/csrf').then(async () => {
       if (!claimPage) {
@@ -64,16 +109,9 @@ function Console() {
         setReauthenticated(false);
         setReauthenticate(true);
       } else if (code === 'authentication_required' && listing) {
-        view.current++;
-        setSelected('');
-        setDetails(undefined);
-        setRefreshing(false);
+        authenticatedEmail.current = undefined;
+        clearContext();
         setListing(undefined);
-        setShowAdministrators(false);
-        setAdminDelivery(false);
-        deliveryLocked.current = false;
-        setReauthenticate(false);
-        setReauthenticated(false);
         setError(new ApiError(401, code));
       }
     }
@@ -81,14 +119,12 @@ function Console() {
     return () => window.removeEventListener('signstead-console-auth', authRequired);
   }, [listing]);
 
-  useEffect(() => {
-    const reload = () => void refreshList().catch(setError);
-    window.addEventListener('signstead-console-scope-changed',reload);
-    return () => window.removeEventListener('signstead-console-scope-changed',reload);
-  }, []);
   function selectProject(id: string) {
-    if (deliveryLocked.current || id === selected) return;
+    if (deliveryLocked.current) return;
     view.current++;
+    if (id === selectedProject.current) return;
+    selectedProject.current = id;
+    setDetails(undefined);
     setError(undefined);
     setReauthenticated(false);
     setTokenAuthMethod('client_secret_basic');
@@ -109,32 +145,60 @@ function Console() {
     }
   }
 
+  async function projectError(error: unknown, projectView: number) {
+    if (view.current !== projectView) return;
+    if (error instanceof ApiError && error.status === 404) await refreshList();
+  }
+
+  function report(viewAtStart: number, error: unknown) {
+    if (view.current === viewAtStart) setError(error);
+  }
+
   useEffect(() => {
     if (!selected) return;
     const projectView = view.current;
     setRefreshing(true);
-    setDetails(undefined);
     void refreshDetails(path, projectView).catch(async error => {
-      if (view.current !== projectView) return;
-      if (error instanceof ApiError && error.status === 404) {
-        selectProject('');
-        try { await refreshList(); } catch (error) { setError(error); }
+      try {
+        await projectError(error, projectView);
+        report(projectView, error);
+      } catch (refreshError) {
+        report(projectView, refreshError);
       }
-      setError(error);
     }).finally(() => {
       if (view.current === projectView) setRefreshing(false);
     });
   }, [path, selected]);
 
-  async function changeProject(action: string, body: unknown) {
+  async function changeProject<T = void>(action: string, body: unknown): Promise<T> {
     const projectView = view.current;
-    await api(path + action, body);
-    await refreshList();
-    await refreshDetails(path, projectView);
+    try {
+      const result = await api<T>(path + action, body);
+      if (view.current === projectView) await refreshList();
+      await refreshDetails(path, projectView);
+      return result;
+    } catch (error) {
+      await projectError(error, projectView);
+      throw error;
+    }
+  }
+
+  async function openAdministrators() {
+    selectProject('');
+    setShowAdministrators(false);
+    setError(undefined);
+    const startingView = view.current;
+    try {
+      const current = await refreshList();
+      if (view.current === startingView && current?.instance_admin) setShowAdministrators(true);
+    } catch (error) {
+      report(startingView, error);
+    }
   }
 
   function lockAdminDelivery(locked: boolean) {
     deliveryLocked.current = locked;
+    adminDeliveryLocked.current = locked;
     setAdminDelivery(locked);
   }
 
@@ -144,13 +208,22 @@ function Console() {
   }
 
   async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown, groups?: string[]) {
-    if (deliveryLocked.current) return;
+    if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
-    const pending = {project, target, groups};
+    const account = listing.email;
+    const epoch = authEpoch.current;
+    const pending = {project, target, groups, account};
     const projectView = view.current;
     setDelivery(pending);
     try {
       const credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body);
+      if (epoch !== authEpoch.current || projectView !== view.current) return;
+      const current = await refreshList();
+      if (epoch !== authEpoch.current || projectView !== view.current) return;
+      if (current?.email !== account || !current.projects.some(item => item.id === project.id && item.state === 'active')) {
+        closeDelivery();
+        return;
+      }
       setDelivery({...pending, credential});
       if (action === '/clients') {
         setTokenAuthMethod('client_secret_basic');
@@ -159,13 +232,21 @@ function Console() {
         setInviteFormVersion(version => version + 1);
       }
     } catch (error) {
-      closeDelivery();
+      if (epoch === authEpoch.current && projectView === view.current) closeDelivery();
+      await projectError(error, projectView);
       throw error;
     }
     if (action === '/clients') {
-      await refreshDetails(path, projectView).catch(error => {
-        if (view.current === projectView) setError(error);
-      });
+      try {
+        await refreshDetails(path, projectView);
+      } catch (error) {
+        try {
+          await projectError(error, projectView);
+          report(projectView, error);
+        } catch (refreshError) {
+          report(projectView, refreshError);
+        }
+      }
     }
   }
 
@@ -221,12 +302,12 @@ function Console() {
             if (deliveryLocked.current) return;
             setShowAdministrators(false);
             selectProject('');
-            void refreshList().catch(setError);
+            const startingView = view.current;
+            void refreshList().catch(error => report(startingView, error));
           }}>{t('Projects','项目')}</button>
           {listing.instance_admin && <button className="nav-button" aria-current={showAdministrators ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => {
             if (deliveryLocked.current) return;
-            selectProject('');
-            setShowAdministrators(true);
+            void openAdministrators();
           }}>{t('Administrators','管理员')}</button>}
           {selected && <>
             <Label.Root htmlFor="project-switch" className="nav-heading">{t('Current project','当前项目')}</Label.Root>
@@ -238,7 +319,7 @@ function Console() {
         </nav>
       </aside>
       <main className="content">
-        {showAdministrators && listing.instance_admin && <Administrators projects={listing.projects} zh={zh} lockNavigation={lockAdminDelivery}/>}
+        {showAdministrators && listing.instance_admin && <Administrators projects={listing.projects} zh={zh} lockNavigation={lockAdminDelivery} account={listing.email} refreshScope={refreshList}/>}
         {!selected && (!showAdministrators || !listing.instance_admin) && <>
           <h1>{t('Projects','项目')}</h1>
           <section className="panel">
@@ -284,9 +365,14 @@ function Console() {
               <Form zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')} action={async () => {
                 const projectView = view.current;
                 await api(path + '/retire', {});
-                await refreshList();
                 if (view.current !== projectView) return;
-                if (project.state === 'draft') selectProject(''); else await refreshDetails(path, projectView);
+                if (project.state === 'draft') {
+                  selectProject('');
+                  await refreshList();
+                } else {
+                  await refreshList();
+                  await refreshDetails(path, projectView);
+                }
               }}><label className="check"><input required type="checkbox"/>{t('Confirm this change','确认此变更')}</label></Form>
             </section>}
           </>}
@@ -438,7 +524,7 @@ function Console() {
         </>}
       </main>
     </div>}
-    {delivery && credential && <Delivery title={'url' in credential ? t('Member invitation','成员邀请') : t('Client credentials','客户端凭据')}
+    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? t('Member invitation','成员邀请') : t('Client credentials','客户端凭据')}
       close={closeDelivery} closeLabel={t('Done','完成')}>
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>

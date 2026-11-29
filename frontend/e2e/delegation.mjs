@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { expect } from '@playwright/test';
 
 const base='/api/console';
@@ -32,7 +33,53 @@ async function join(page, url, password) {
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 }
 
-export async function exerciseDelegation({page,browser,email,memberPassword,ageRecords}) {
+function sessionTimes(email) {
+  const pg=process.env.PG_BIN??Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
+  const sql="SELECT authenticated_at::text || '/' || expires_at::text FROM console_sessions "+
+    "WHERE user_id=(SELECT id FROM console_users WHERE email=:'email') ORDER BY digest";
+  const output=Bun.spawnSync([pg+'/psql',process.env.DATABASE_URL,'-At','-v','ON_ERROR_STOP=1','-v','email='+email],{stdin:Buffer.from(sql)});
+  expect(output.exitCode).toBe(0);
+  return output.stdout.toString().trim().split(String.fromCharCode(10));
+}
+
+async function checkExpiredDelivery({page,browser,email,password,ageRecords,holdConsoleResponse}) {
+  for(const modalAlreadyVisible of [false,true]) {
+    const stale=await browser.newPage();
+    await stale.goto(new URL('/console',page.url()).href);
+    await stale.getByLabel('Email').fill(email);
+    await stale.getByLabel('Password').fill(password);
+    await stale.getByRole('button',{name:'Sign in',exact:true}).click();
+    await stale.getByRole('button',{name:'Personal',exact:true}).click();
+    await expect(stale.locator('.page-heading')).toContainText('Personal');
+    const session=(await stale.context().cookies()).find(cookie=>cookie.name==='__Host-signstead-console');
+    const digest=createHash('sha256').update(session.value).digest('hex');
+    let pending;
+    if (modalAlreadyVisible) {
+      await stale.getByRole('button',{name:'Applications',exact:true}).click();
+      pending=await holdConsoleResponse(stale,'','GET',true);
+      await stale.getByLabel('Website name').fill('Stale delivery fixture');
+      await stale.getByLabel('Exact HTTPS callback URL').fill('https://website.signstead.test/auth/callback');
+      await stale.getByLabel('Website login URL').fill('https://website.signstead.test/auth/login');
+      await stale.getByRole('checkbox',{name:/Trust this first-party/}).check();
+      await stale.getByRole('button',{name:'Register website',exact:true}).click();
+      await expect(stale.getByRole('dialog')).toBeVisible();
+    } else {
+      await stale.getByRole('button',{name:'Members & invites',exact:true}).click();
+      pending=await holdConsoleResponse(stale,'/invite','POST');
+      await stale.getByLabel('Member email').fill('late-delivery@example.test');
+      await stale.getByRole('button',{name:'Create invitation'}).click();
+    }
+    await pending.seen;
+    ageRecords("UPDATE console_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=decode('"+digest+"','hex')");
+    await pending.release();
+    await expect(stale.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+    await expect(stale.getByRole('dialog')).toHaveCount(0);
+    await stale.context().close();
+  }
+}
+
+export async function exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse}) {
+  await checkExpiredDelivery({page,browser,email,password:consolePassword,ageRecords,holdConsoleResponse});
   const password='private delegated administrator password';
   const peerEmail='instance-peer@example.test';
   const projects=(await request(page,base+'/projects')).body.projects;
@@ -57,6 +104,7 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
   const delegate=(await directory(page)).users.find(u=>u.email==='group-only@example.test');
   expect(delegate.instance_admin).toBe(false);
   expect(delegate.projects).toEqual([personal]);
+  expect(sessionTimes(delegate.email)).toHaveLength(1);
   expect((await request(delegated,base+'/login',{email:delegate.email,password:memberPassword})).status).toBe(401);
   await expect(delegated.getByRole('button',{name:'Personal',exact:true})).toBeVisible();
   await expect(delegated.getByRole('button',{name:'Second',exact:true})).toHaveCount(0);
@@ -70,7 +118,7 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
   }
 
   const extra=await invitation(page,delegate.email,['Personal','Second']);
-  const fresh=await browser.newPage();
+  const fresh=await (await browser.newContext()).newPage();
   await fresh.goto(extra);
   await fresh.getByLabel('Email').fill(delegate.email);
   await fresh.getByLabel('Password').fill(password);
@@ -83,8 +131,12 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
   await fresh.getByRole('button',{name:'Accept administrator invitation'}).click();
   await fresh.getByLabel('Current password').fill(password);
   await fresh.getByRole('button',{name:'Confirm password'}).click();
+  await expect(fresh.getByRole('button',{name:'Accept administrator invitation'})).toBeVisible();
+  const previous=sessionTimes(delegate.email);
+  expect(previous).toHaveLength(2);
   await fresh.getByRole('button',{name:'Accept administrator invitation'}).click();
   await expect(fresh.getByRole('button',{name:'Second',exact:true})).toBeVisible();
+  expect(sessionTimes(delegate.email)).toEqual(previous);
   expect((await directory(page)).users.find(u=>u.id===delegate.id).projects.sort()).toEqual([personal,second].sort());
   const reused=await browser.newPage();
   await reused.goto(extra);
@@ -102,6 +154,22 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
   await fresh.getByRole('button',{name:'Audit',exact:true}).click();
   await expect(fresh.getByText('group.created',{exact:true}).first()).toBeVisible();
 
+  await fresh.getByRole('button',{name:'Groups',exact:true}).click();
+  const group=(await request(fresh,base+'/projects/'+second)).body.groups.find(item=>item.name==='Delegated operations');
+  expect((await request(fresh,base+'/projects/'+second+'/groups/'+group.id+'/delete',{})).status).toBe(204);
+  await fresh.getByRole('region',{name:'Delegated operations'}).getByRole('button',{name:'Rename group'}).click();
+  await expect(fresh.getByRole('alert')).toContainText('This item is unavailable');
+  await expect(fresh.locator('.page-heading')).toContainText('Second');
+
+  await fresh.getByLabel('Current project').selectOption(personal);
+  await fresh.getByRole('button',{name:'Groups',exact:true}).click();
+  await delegated.getByRole('button',{name:'Projects',exact:true}).click();
+  await delegated.getByRole('button',{name:'Personal',exact:true}).click();
+  await delegated.getByRole('button',{name:'Members & invites',exact:true}).click();
+  const oldListing=await fresh.context().newPage();
+  await oldListing.goto(new URL('/console',page.url()).href);
+  await expect(oldListing.getByRole('button',{name:'Personal',exact:true})).toBeVisible();
+
   const pending=await invitation(page,delegate.email,['Personal','Second']);
   const row=page.locator('li').filter({has:page.getByRole('heading',{name:delegate.email,exact:true})});
   await row.locator('li').filter({hasText:'Personal'}).getByRole('button',{name:'Revoke project access'}).click();
@@ -110,13 +178,47 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
   expect((await request(delegated,base+'/projects/'+personal+'/groups',{name:'Outside scope'})).status).toBe(404);
   expect((await request(delegated,base+'/projects/'+second)).status).toBe(200);
   expect((await request(delegated,base+'/projects/'+second+'/groups',{name:'After scope change'})).status).toBe(204);
-  await delegated.reload();
-  await expect(delegated.getByRole('button',{name:'Second',exact:true})).toBeVisible();
-  await expect(delegated.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
+  await fresh.getByLabel('Group name').first().fill('Revoked project group');
+  await fresh.getByRole('button',{name:'Create group',exact:true}).click();
+  await expect(fresh.getByRole('button',{name:'Second',exact:true})).toBeVisible();
+  await expect(fresh.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
+  await fresh.getByRole('button',{name:'Second',exact:true}).click();
+  await expect(fresh.getByLabel('Current project').locator('option')).toHaveText(['Second']);
+  await fresh.getByRole('button',{name:'Groups',exact:true}).click();
+  await fresh.getByLabel('Group name').first().fill('Scope refresh operations');
+  await fresh.getByRole('button',{name:'Create group',exact:true}).click();
+  await expect(fresh.getByRole('heading',{name:'Scope refresh operations'})).toBeVisible();
+
+  const staleScope=await holdConsoleResponse(delegated,null,'GET');
+  await delegated.getByLabel('Member email').fill('revoked-project-link@example.test');
+  await delegated.getByRole('button',{name:'Create invitation'}).click();
+  await staleScope.seen;
+  try {
+    await delegated.getByLabel('Current project').selectOption(second);
+    await expect(delegated.locator('.page-heading')).toContainText('Second');
+  } finally {
+    await staleScope.release();
+  }
+  await expect(delegated.getByLabel('Current project').locator('option')).toHaveText(['Second']);
+  await expect(delegated.getByRole('dialog')).toHaveCount(0);
+  await expect(delegated.getByRole('alert')).toHaveCount(0);
+
   const revoked=await browser.newPage();
   await revoked.goto(pending);
   await expect(revoked.getByRole('alert')).toContainText('revoked');
   await revoked.context().close();
+
+  const disabledScope=await holdConsoleResponse(oldListing,null,'GET',true);
+  await oldListing.getByRole('button',{name:'Personal',exact:true}).click();
+  await disabledScope.seen;
+  try {
+    expect((await request(page,...rolePath(delegate.id,{operation:'disable'}))).status).toBe(204);
+  } finally {
+    await disabledScope.release();
+  }
+  await expect(oldListing.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+  await expect(oldListing.getByRole('alert')).toContainText('Your session expired');
+  expect((await request(page,...rolePath(delegate.id,{operation:'enable'}))).status).toBe(204);
 
   const manual=await invitation(page,'revoked-admin@example.test',['Second']);
   await page.locator('li').filter({hasText:'revoked-admin@example.test'}).getByRole('button',{name:'Revoke invitation'}).click();
@@ -129,10 +231,43 @@ export async function exerciseDelegation({page,browser,email,memberPassword,ageR
     await denied.context().close();
   }
 
-  const peer=await browser.newPage();
+  const peer=await (await browser.newContext()).newPage();
   await join(peer,await invitation(page,peerEmail,[],true),password);
   await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toBeVisible();
   const peerID=(await directory(page)).users.find(u=>u.email===peerEmail).id;
+  async function acceptExisting(url) {
+    await peer.goto(url);
+    await peer.getByLabel('Current password').fill(password);
+    await peer.getByRole('button',{name:'Confirm password'}).click();
+    await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
+    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  }
+  await acceptExisting(await invitation(page,peerEmail,['Second']));
+  await peer.getByRole('button',{name:'Administrators',exact:true}).click();
+  await peer.locator('li').filter({has:peer.getByRole('heading',{name:peerEmail,exact:true})})
+    .getByRole('button',{name:'Remove instance access'}).click();
+  await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await expect(peer.getByRole('heading',{name:'Console accounts'})).toHaveCount(0);
+  await expect(peer.getByRole('button',{name:'Second',exact:true})).toBeVisible();
+  await expect(peer.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
+  await expect(peer.getByRole('alert')).toHaveCount(0);
+  await acceptExisting(await invitation(page,peerEmail,[],true));
+  const peerDirectory=await peer.context().newPage();
+  await peerDirectory.goto(new URL('/console',page.url()).href);
+  await peerDirectory.getByRole('button',{name:'Administrators',exact:true}).click();
+  await expect(peerDirectory.getByRole('heading',{name:'Console accounts'})).toBeVisible();
+  expect((await request(page,...rolePath(peerID,{operation:'remove_instance'}))).status).toBe(204);
+  await peer.getByRole('button',{name:'Administrators',exact:true}).click();
+  await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toHaveCount(0);
+  await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await peerDirectory.getByLabel('Administrator email').fill('after-demotion@example.test');
+  await peerDirectory.getByRole('checkbox',{name:/Grant instance administrator access/}).check();
+  await peerDirectory.getByRole('button',{name:'Create administrator invitation'}).click();
+  await expect(peerDirectory.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await expect(peerDirectory.getByRole('heading',{name:'Console accounts'})).toHaveCount(0);
+  await expect(peerDirectory.getByRole('button',{name:'Create administrator invitation'})).toHaveCount(0);
+  await expect(peerDirectory.getByRole('button',{name:'Second',exact:true})).toBeVisible();
+  await acceptExisting(await invitation(page,peerEmail,[],true));
   const pendingByOwner=await invitation(page,'issued-by-group-only@example.test',['Second']);
   await peer.getByRole('button',{name:'Administrators',exact:true}).click();
   const pendingByPeer=await invitation(peer,'issued-by-peer@example.test',['Second']);

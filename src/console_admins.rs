@@ -291,7 +291,14 @@ async fn accept(
         )
         .await?;
     }
-    issue_session(tx, &headers, id).await
+    if existing.is_some() {
+        // Acceptance checked recent authentication but did not verify a password.
+        // Keep the current session's proof and absolute expiration.
+        tx.commit().await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        issue_session(tx, &headers, id).await
+    }
 }
 
 async fn revoke_invite(

@@ -11,8 +11,9 @@ type Directory = {
   events: { actor: string | null; action: string; target: string; at: string }[];
 };
 
-export function Administrators({ projects, zh, lockNavigation }: {
+export function Administrators({ projects, zh, lockNavigation, account, refreshScope }: {
   projects: Project[]; zh: boolean; lockNavigation: (locked:boolean) => void;
+  account: string; refreshScope: () => Promise<{email:string;instance_admin:boolean} | undefined>;
 }) {
   const t = (en:string, cn:string) => zh ? cn : en;
   const [directory, setDirectory] = useState<Directory>();
@@ -21,8 +22,18 @@ export function Administrators({ projects, zh, lockNavigation }: {
   const [formVersion, setFormVersion] = useState(0);
   const [delivery, setDelivery] = useState<{email:string; scope:Scope; url:string}>();
 
+  async function inScope<T>(action: () => Promise<T>): Promise<T | undefined> {
+    try { return await action(); }
+    catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 403 || error.message !== 'access_denied') throw error;
+      const current = await refreshScope();
+      if (current?.email === account && current.instance_admin) throw error;
+    }
+  }
+
   async function refresh() {
-    setDirectory(await api<Directory>(base + '/administrators'));
+    const current = await inScope(() => api<Directory>(base + '/administrators'));
+    setDirectory(current);
   }
   useEffect(() => { void refresh().catch(setError); }, []);
   const projectName = (id: string) => {
@@ -33,9 +44,9 @@ export function Administrators({ projects, zh, lockNavigation }: {
     ? t('Instance administrator','实例管理员')
     : scope.projects.map(projectName).join(' · ') || t('No projects','无项目');
   async function change(id: string, operation: string, project_id?: string) {
-    await api(base + '/administrators/' + id + '/access',{operation,project_id});
-    await refresh();
-    window.dispatchEvent(new Event('signstead-console-scope-changed'));
+    await inScope(() => api(base + '/administrators/' + id + '/access',{operation,project_id}));
+    const scope = await refreshScope();
+    if (scope?.email === account && scope.instance_admin) await refresh();
   }
   return <>
     <h1>{t('Administrators','管理员')}</h1>
@@ -49,10 +60,19 @@ export function Administrators({ projects, zh, lockNavigation }: {
         };
         lockNavigation(true);
         try {
-          const {url} = await api<{url:string}>(base+'/administrators/invite',{
+          const invitation = await inScope(() => api<{url:string}>(base+'/administrators/invite',{
             email:fields['admin-email'],instance_admin:scope.instance_admin,project_ids:scope.projects,
-          });
-          setDelivery({email:fields['admin-email'].trim().toLowerCase(),scope,url});
+          }));
+          if (!invitation) {
+            lockNavigation(false);
+            return;
+          }
+          const current = await refreshScope();
+          if (current?.email !== account || !current.instance_admin) {
+            lockNavigation(false);
+            return;
+          }
+          setDelivery({email:fields['admin-email'].trim().toLowerCase(),scope,url:invitation.url});
           setInstance(false);
           setFormVersion(version => version+1);
         } catch (error) {
@@ -94,7 +114,7 @@ export function Administrators({ projects, zh, lockNavigation }: {
         <ul className="rows">{directory.invites.map(invite => <li className="assignment" key={invite.id}>
           <div>{invite.email} · {scopeLabel(invite)} <time dateTime={invite.expires_at}>{new Date(invite.expires_at).toLocaleString(zh?'zh-CN':'en')}</time></div>
           <Form zh={zh} secondary submit={t('Revoke invitation','撤销邀请')} action={async () => {
-            await api(base+'/administrators/invites/'+invite.id+'/revoke',{});
+            await inScope(() => api(base+'/administrators/invites/'+invite.id+'/revoke',{}));
             await refresh();
           }}/>
         </li>)}</ul>

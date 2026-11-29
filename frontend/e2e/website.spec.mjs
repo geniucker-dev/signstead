@@ -45,8 +45,9 @@ async function activate(page, name, issuer) {
   }
 }
 
-async function holdConsoleResponse(page, endpoint, method) {
-  const pattern = new RegExp('/api/console/projects/[^/]+(?:' + endpoint + ')$');
+async function holdConsoleResponse(page, endpoint, method, beforeForward = false) {
+  const path = '/api/console/projects';
+  const pattern = new RegExp(endpoint === null ? path+'$' : path+'/[^/]+(?:'+endpoint+')$');
   const arrived = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const sent = Promise.withResolvers();
@@ -56,11 +57,11 @@ async function holdConsoleResponse(page, endpoint, method) {
     if (request.method() !== method || pending) return route.fallback();
     pending = true;
     try {
+      if (beforeForward) { arrived.resolve(); await gate.promise; }
       const response = await fixtureFetch(request.url(), {
         method, headers:await request.allHeaders(), body:request.postData() ?? undefined
       });
-      arrived.resolve();
-      await gate.promise;
+      if (!beforeForward) { arrived.resolve(); await gate.promise; }
       await route.fulfill({status:response.status,contentType:'application/json',body:await response.text()});
     } catch (error) {
       arrived.reject(error);
@@ -518,7 +519,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect(throttled).toBeDefined();
   expectCallbackError(throttled,'temporarily_unavailable');
 
-  await exerciseDelegation({page,browser,email,memberPassword,ageRecords});
+  await exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse});
 
   await switchProject(page,'Second');
   const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];
