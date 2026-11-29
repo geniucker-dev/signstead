@@ -55,7 +55,7 @@ async fn discovery(
         "response_types_supported":["code"],
         "response_modes_supported":["query"],
         "grant_types_supported":["authorization_code"],
-        "token_endpoint_auth_methods_supported":["client_secret_basic"],
+        "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
         "subject_types_supported":["public"],
         "id_token_signing_alg_values_supported":["RS256"],
         "scopes_supported":["openid","profile","email"],
@@ -98,7 +98,7 @@ struct Authorization {
 }
 
 impl Authorization {
-    fn validation_error(&self) -> Option<&'static str> {
+    fn validation_error(&self, allow_no_pkce: bool) -> Option<&'static str> {
         if self.response_type.as_deref() != Some("code") {
             return Some("unsupported_response_type");
         }
@@ -110,11 +110,15 @@ impl Authorization {
         }) {
             return Some("invalid_scope");
         }
-        if self.code_challenge_method.as_deref() != Some("S256")
-            || !self
-                .code_challenge
-                .as_deref()
-                .is_some_and(|s| s.len() == 43 && pkce(s))
+        let valid_pkce = match (
+            self.code_challenge.as_deref(),
+            self.code_challenge_method.as_deref(),
+        ) {
+            (Some(challenge), Some("S256")) => challenge.len() == 43 && pkce(challenge),
+            (None, None) => allow_no_pkce,
+            _ => false,
+        };
+        if !valid_pkce
             || self.state.as_ref().is_some_and(|s| s.len() > 1024)
             || self
                 .nonce
@@ -208,15 +212,23 @@ async fn authorize(
     };
     let invalid_route = || local_problem(&headers, "invalid_client_or_redirect", "invalid-request");
     let (Some(client), Some(redirect_uri)) = (
-        unique("client_id").and_then(|value| value.parse().ok()),
+        unique("client_id").and_then(|value| value.parse::<Uuid>().ok()),
         unique("redirect_uri"),
     ) else {
         return Ok(invalid_route());
     };
     let mut tx = project::active(&app, &project).await?;
-    if !matches_client(&mut tx, project.id, client, redirect_uri).await? {
+    let allow_no_pkce: Option<bool> = sqlx::query_scalar(
+        "SELECT allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3",
+    )
+    .bind(project.id)
+    .bind(client)
+    .bind(redirect_uri)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(allow_no_pkce) = allow_no_pkce else {
         return Ok(invalid_route());
-    }
+    };
     let mut names = HashSet::new();
     if params.iter().any(|(key, _)| !names.insert(key.as_ref())) {
         return authorization_redirect(
@@ -240,7 +252,7 @@ async fn authorize(
             "invalid_request",
         );
     };
-    if let Some(error) = input.validation_error() {
+    if let Some(error) = input.validation_error(allow_no_pkce) {
         return input.redirect(&project, "error", error);
     }
     if input.prompt.as_deref() != Some("login")
@@ -533,7 +545,7 @@ struct Exchange {
     grant_type: String,
     code: String,
     redirect_uri: String,
-    code_verifier: String,
+    code_verifier: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     resource: Option<String>,
@@ -579,29 +591,45 @@ async fn exchange(
     form: std::result::Result<Form<Exchange>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
     let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
-    let Some((client, secret)) = client_credential(&headers) else {
-        return Ok(invalid_client());
-    };
-    if input.client_id.is_some() || input.client_secret.is_some() || input.resource.is_some() {
+    if input.resource.is_some() {
         return Err(Error::bad("invalid_request"));
     }
+    let credential = if headers.contains_key(header::AUTHORIZATION) {
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+            || input.client_id.is_some()
+            || input.client_secret.is_some()
+        {
+            return Err(Error::bad("invalid_request"));
+        }
+        client_credential(&headers).map(|(id, secret)| (id, secret, "client_secret_basic"))
+    } else {
+        input
+            .client_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            .zip(input.client_secret)
+            .map(|(id, secret)| (id, secret, "client_secret_post"))
+    };
+    let Some((client, secret, method)) = credential else {
+        return Ok(invalid_client());
+    };
+    if secret.len() != 43 || !pkce(&secret) {
+        return Ok(invalid_client());
+    }
     let mut tx = project::active(&app, &project).await?;
-    let expected: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT secret_digest FROM clients WHERE project_id=$1 AND id=$2")
-            .bind(project.id)
-            .bind(client)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if !expected.is_some_and(|expected| security::equal(&expected, &digest(&secret))) {
+    let expected: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT secret_digest,allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
+    ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
+    let Some((expected, allow_no_pkce)) = expected else {
+        return Ok(invalid_client());
+    };
+    if !security::equal(&expected, &digest(&secret)) {
         return Ok(invalid_client());
     }
     if input.grant_type != "authorization_code" {
         return Err(Error::bad("unsupported_grant_type"));
     }
     let invalid = || Error::bad("invalid_grant");
-    if !(43..=128).contains(&input.code_verifier.len()) || !pkce(&input.code_verifier) {
-        return Err(invalid());
-    }
     let proof = digest(&input.code);
     let (user, session, SqlJson(request)): (Uuid, Vec<u8>, SqlJson<Authorization>) =
         sqlx::query_as(
@@ -617,8 +645,20 @@ async fn exchange(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
+    let valid_verifier = match (
+        request.code_challenge.as_deref(),
+        input.code_verifier.as_deref(),
+    ) {
+        (Some(challenge), Some(verifier))
+            if (43..=128).contains(&verifier.len()) && pkce(verifier) =>
+        {
+            security::equal(challenge.as_bytes(), encode(&digest(verifier)).as_bytes())
+        }
+        (None, None) => allow_no_pkce,
+        _ => false,
+    };
     if input.redirect_uri != request.redirect_uri
-        || request.code_challenge.as_deref() != Some(&encode(&digest(&input.code_verifier)))
+        || !valid_verifier
         || !assigned(&mut tx, project.id, client, user).await?
     {
         return Err(invalid());

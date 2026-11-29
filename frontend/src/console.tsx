@@ -5,7 +5,7 @@ import * as Label from '@radix-ui/react-label';
 
 type Project = { id: string; name: string; host: string; state: 'draft'|'active'|'retired'; issuer: string | null };
 type Member = { id: string; email: string };
-type Client = { id: string; name: string; redirect_uri: string; login_uri: string };
+type Client = { id: string; name: string; redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
 type Grant = { client_id: string; user_id: string };
 type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; events: {action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string };
@@ -23,6 +23,7 @@ function Console() {
   const { t, zh, switcher } = useLanguage();
   const claimToken = useLinkToken();
   const [listing, setListing] = useState<Listing>();
+  const [tokenAuthMethod, setTokenAuthMethod] = useState('client_secret_basic');
   const [reauthenticate, setReauthenticate] = useState(false);
   const [reauthenticated, setReauthenticated] = useState(false);
   const [ready, setReady] = useState(false);
@@ -73,6 +74,7 @@ function Console() {
     view.current++;
     setError(undefined);
     setReauthenticated(false);
+    setTokenAuthMethod('client_secret_basic');
     setSection('overview');
     setSelected(id);
   }
@@ -261,6 +263,8 @@ function Console() {
                 <dl><dt>{t('Client ID','客户端 ID')}</dt><dd><code>{client.id}</code></dd>
                   <dt>{t('Callback URL','回调 URL')}</dt><dd>{client.redirect_uri}</dd>
                   <dt>{t('Website login URL','网站登录 URL')}</dt><dd>{client.login_uri}</dd>
+                  <dt>{t('Token authentication','令牌端点认证')}</dt><dd><code>{client.token_auth_method}</code></dd>
+                  <dt>PKCE</dt><dd>{client.allow_no_pkce ? t('S256 when requested, legacy exception enabled','发送 challenge 时使用 S256，已开启旧版兼容') : t('S256 required','必须使用 S256')}</dd>
                 </dl>
                 <ul className="rows">{details.grants.filter(grant => grant.client_id === client.id).map(grant => <li className="assignment" key={grant.user_id}>
                   {details.members.find(member => member.id === grant.user_id)?.email}
@@ -278,10 +282,20 @@ function Console() {
               </li>)}</ul>
             </section>
             {project.state === 'active' && <section className="panel"><h2>{t('Register a website','登记网站')}</h2>
-              <Form zh={zh} submit={t('Register website','登记网站')} action={fields => prepareDelivery(project, fields.name.trim(), '/clients', {...fields, trusted: fields.trusted === 'on'})}>
+              <Form zh={zh} submit={t('Register website','登记网站')} action={fields => prepareDelivery(project, fields.name.trim(), '/clients', {...fields, trusted: fields.trusted === 'on', allow_no_pkce: fields.allow_no_pkce === 'on'})}>
                 <Field name="name" label={t('Website name','网站名称')}/>
                 <Field name="redirect_uri" type="url" label={t('Exact HTTPS callback URL','精确 HTTPS 回调 URL')}/>
                 <Field name="login_uri" type="url" label={t('Website login URL','网站登录 URL')}/>
+                <div className="field"><Label.Root htmlFor="token-auth-method">{t('Token authentication','令牌端点认证')}</Label.Root>
+                  <select id="token-auth-method" name="token_auth_method" value={tokenAuthMethod} onChange={e => setTokenAuthMethod(e.target.value)}>
+                    <option value="client_secret_basic">client_secret_basic</option>
+                    <option value="client_secret_post">client_secret_post</option>
+                  </select>
+                </div>
+                {tokenAuthMethod === 'client_secret_post' && <label className="check">
+                  <input name="allow_no_pkce" type="checkbox"/>
+                  {t('Allow this confidential website to omit PKCE (legacy compatibility). Use only if the website cannot send S256.', '允许此机密网站省略 PKCE（旧版兼容）。仅在网站无法发送 S256 时开启。')}
+                </label>}
                 <label className="check"><input required type="checkbox" name="trusted"/>{t('Trust this first-party website to receive requested profile information without a consent prompt.','信任此一方网站，无需提示同意即可接收请求的个人资料。')}</label>
               </Form>
             </section>}

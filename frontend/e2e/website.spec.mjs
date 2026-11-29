@@ -35,7 +35,11 @@ async function activate(page, name, issuer) {
   expect((await fixtureFetch(issuer + '/.well-known/signstead-domain-verify')).status).toBe(404);
   for (const wellKnown of ['openid-configuration','oauth-authorization-server']) {
     const discovery = await fixtureFetch(issuer + '/.well-known/' + wellKnown);
-    expect(await discovery.json()).toMatchObject({issuer,request_uri_parameter_supported:false});
+    expect(await discovery.json()).toMatchObject({
+      issuer,request_uri_parameter_supported:false,
+      token_endpoint_auth_methods_supported:['client_secret_basic','client_secret_post'],
+      code_challenge_methods_supported:['S256']
+    });
   }
 }
 
@@ -105,13 +109,15 @@ async function accept(page, url, password) {
   await expect(page.getByRole('heading',{name:'Your account'})).toBeVisible();
 }
 async function register(page, issuer, loginUri, {
-  name = 'Test website', configure = true, delayedProject
+  name = 'Test website', configure = true, delayedProject, authMethod = 'client_secret_basic', allowNoPkce = false
 } = {}) {
   await page.getByRole('button',{name:'Applications'}).click();
   await page.getByLabel('Website name').fill(name);
   await page.getByLabel('Exact HTTPS callback URL').fill(callback);
   await page.getByLabel('Website login URL').fill(loginUri);
-  await page.getByRole('checkbox').check();
+  await page.getByLabel('Token authentication').selectOption(authMethod);
+  if (allowNoPkce) await page.getByRole('checkbox',{name:/Allow this confidential/}).check();
+  await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
   const delayed = delayedProject && await holdConsoleResponse(page,'/clients','POST');
   await page.getByRole('button',{name:'Register website',exact:true}).click();
   if (delayed) {
@@ -138,7 +144,7 @@ async function register(page, issuer, loginUri, {
     });
     expect(configured.status).toBe(200);
   }
-  return {client, secret};
+  return {client, secret, authMethod};
 }
 async function signIn(page, expectedIssuer, password) {
   await expect(page).toHaveURL(new RegExp('^' + expectedIssuer + '/login'));
@@ -146,14 +152,21 @@ async function signIn(page, expectedIssuer, password) {
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button',{name:'Sign in'}).click();
 }
-async function tokenExchange(issuer, credentials, code, verifier, redirect = callback) {
-  return fixtureFetch(issuer + '/oauth/token',{
-    method:'POST',
-    headers:{authorization:'Basic '+Buffer.from(credentials.client+':'+credentials.secret).toString('base64'),
-      'content-type':'application/x-www-form-urlencoded'},
-    body:new URLSearchParams({grant_type:'authorization_code', code, redirect_uri:redirect, code_verifier:verifier})
-  });
+async function tokenExchange(issuer, credentials, code, verifier, redirect = callback, overrideMethod) {
+  const method = overrideMethod ?? credentials.authMethod;
+  const body = new URLSearchParams({grant_type:'authorization_code', code, redirect_uri:redirect});
+  const headers = {'content-type':'application/x-www-form-urlencoded'};
+  if (verifier !== undefined) body.set('code_verifier',verifier);
+  if (method === 'client_secret_post' || method === 'mixed') {
+    body.set('client_id',credentials.client);
+    body.set('client_secret',credentials.secret);
+  }
+  if (method !== 'client_secret_post') {
+    headers.authorization = 'Basic '+Buffer.from(credentials.client+':'+credentials.secret).toString('base64');
+  }
+  return fixtureFetch(issuer + '/oauth/token',{method:'POST',headers,body});
 }
+
 async function userinfo(issuer, token) {
   return fixtureFetch(issuer + '/oauth/userinfo',{headers:{authorization:'Bearer '+token}});
 }
@@ -323,11 +336,15 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   // Read non-followed authorization redirects without injecting headers into Chromium.
   const projectCookie = (await memberContext.cookies(primary)).find(c => c.name === '__Host-signstead-project');
   expect(projectCookie).toMatchObject({domain:new URL(primary).hostname, secure:true,httpOnly:true,sameSite:'Lax',path:'/'});
-  const authRequest = async (overrides = {}, append, authenticated = true) => {
+  const authRequest = async (overrides = {}, append, authenticated = true, usePkce = true) => {
     const verifier = randomBytes(32).toString('base64url');
     const state = 'roundtrip+opaque-state';
     const query = new URLSearchParams({client_id:first.client,redirect_uri:callback,response_type:'code',
       scope:'openid email',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',state,...overrides});
+    if (!usePkce) {
+      query.delete('code_challenge');
+      query.delete('code_challenge_method');
+    }
     if (append) query.append(...append);
     const headers = authenticated ? {cookie:`${projectCookie.name}=${projectCookie.value}`} : {};
     const result = await fixtureFetch(primary + '/oauth/authorize?' + query,{redirect:'manual',headers});
@@ -418,6 +435,40 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect(race.map(response => response.status).sort()).toEqual([200,400]);
   const mailToken = (await race.find(response => response.ok).json()).access_token;
   expect(await (await userinfo(primary,mailToken)).json()).toEqual({sub:original.subject,email,email_verified:false});
+
+  expectCallbackError(await authRequest({},undefined,true,false),'invalid_request');
+  async function registerPost(name, allowNoPkce) {
+    const client = await register(page,primary,login,{
+      name, configure:false, authMethod:'client_secret_post', allowNoPkce
+    });
+    const app = page.locator('li').filter({has:page.getByText(name,{exact:true})});
+    await app.getByRole('button',{name:'Assign website'}).click();
+    await expect(app.getByRole('button',{name:'Remove access'})).toBeVisible();
+    return client;
+  }
+  const strictPost = await registerPost('Strict POST client',false);
+  expectCallbackError(await authRequest({client_id:strictPost.client},undefined,true,false),'invalid_request');
+  const strict = await authRequest({client_id:strictPost.client});
+  const strictCode = new URL(strict.result.headers.get('location')).searchParams.get('code');
+  expect((await tokenExchange(primary,strictPost,strictCode,strict.verifier)).status).toBe(200);
+
+  const legacy = await registerPost('Legacy POST client',true);
+  expectCallbackError(await authRequest({client_id:legacy.client},['code_challenge_method','S256'],true,false),'invalid_request');
+  const legacyRequest = await authRequest({client_id:legacy.client},undefined,true,false);
+  const legacyCode = new URL(legacyRequest.result.headers.get('location')).searchParams.get('code');
+  expect(legacyCode).toBeTruthy();
+  expect((await tokenExchange(primary,legacy,legacyCode,undefined,callback,'client_secret_basic')).status).toBe(401);
+  expect((await tokenExchange(primary,legacy,legacyCode,undefined,callback,'mixed')).status).toBe(400);
+  expect((await tokenExchange(primary,legacy,legacyCode,legacyRequest.verifier)).status).toBe(400);
+  const legacyTokens = await tokenExchange(primary,legacy,legacyCode,undefined);
+  expect(legacyTokens.status).toBe(200);
+  const legacyAccess = (await legacyTokens.json()).access_token;
+  expect((await (await userinfo(primary,legacyAccess)).json()).email_verified).toBe(false);
+  const protectedRequest = await authRequest({client_id:legacy.client});
+  const protectedCode = new URL(protectedRequest.result.headers.get('location')).searchParams.get('code');
+  expect((await tokenExchange(primary,legacy,protectedCode,undefined)).status).toBe(400);
+  expect((await tokenExchange(primary,legacy,protectedCode,'x'.repeat(43))).status).toBe(400);
+  expect((await tokenExchange(primary,legacy,protectedCode,protectedRequest.verifier)).status).toBe(200);
 
   const beforeRevoke = await authRequest();
   const revokedCode = new URL(beforeRevoke.result.headers.get('location')).searchParams.get('code');

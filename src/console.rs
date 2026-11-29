@@ -271,7 +271,7 @@ async fn details(
     .fetch_all(&mut *tx)
     .await?;
     let clients = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'name',name,
-        'redirect_uri',redirect_uri,'login_uri',login_uri) FROM clients WHERE project_id=$1 ORDER BY name,id")
+        'redirect_uri',redirect_uri,'login_uri',login_uri,'token_auth_method',token_auth_method,'allow_no_pkce',allow_no_pkce) FROM clients WHERE project_id=$1 ORDER BY name,id")
         .bind(id).fetch_all(&mut *tx).await?;
     let grants = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('client_id',client_id,'user_id',user_id)
@@ -483,12 +483,32 @@ async fn invite(
     ))
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenAuthMethod {
+    #[default]
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+impl TokenAuthMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientSecretBasic => "client_secret_basic",
+            Self::ClientSecretPost => "client_secret_post",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Client {
     name: String,
     redirect_uri: String,
     login_uri: String,
     trusted: bool,
+    #[serde(default)]
+    token_auth_method: TokenAuthMethod,
+    #[serde(default)]
+    allow_no_pkce: bool,
 }
 async fn client(
     State(app): State<App>,
@@ -500,6 +520,8 @@ async fn client(
     let redirect = security::website_url(&input.redirect_uri)?;
     let login = security::website_url(&input.login_uri)?;
     if !input.trusted
+        || (input.allow_no_pkce
+            && !matches!(input.token_auth_method, TokenAuthMethod::ClientSecretPost))
         || redirect.origin() != login.origin()
         || redirect.query_pairs().any(|(key, _)| {
             matches!(
@@ -524,13 +546,15 @@ async fn client(
     }
     let client = Uuid::new_v4();
     let secret = token();
-    sqlx::query("INSERT INTO clients VALUES ($1,$2,$3,$4,$5,$6)")
+    sqlx::query("INSERT INTO clients (project_id,id,name,redirect_uri,login_uri,secret_digest,token_auth_method,allow_no_pkce) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id)
         .bind(client)
         .bind(name)
         .bind(redirect.as_str())
         .bind(login.as_str())
         .bind(digest(&secret))
+        .bind(input.token_auth_method.as_str())
+        .bind(input.allow_no_pkce)
         .execute(&mut *tx)
         .await?;
     audit(
