@@ -161,7 +161,7 @@ function Console() {
     if (view.current !== projectView) return;
     if (!(error instanceof ApiError)) return;
     if (error.status === 404 || error.message === 'access_denied') await refreshList();
-    if (['project_state_changed','domain_proposal_changed','domain_check_expired'].includes(error.message)) {
+    if (['project_state_changed','domain_proposal_changed','domain_check_changed','domain_check_expired'].includes(error.message)) {
       await refreshList();
       await refreshDetails(path, projectView);
       report(projectView,error);
@@ -322,7 +322,7 @@ function Console() {
   ];
 
   return <>
-    <header className="top"><Brand/><div className="top-actions">{!securityPage && listing?.email && <span>{listing.email}</span>}{switcher}
+    <header className="top"><Brand/><div className="top-actions">{listing?.email && <span>{listing.email}</span>}{switcher}
       {listing && <Form zh={zh} secondary disabled={Boolean(delivery) || adminDelivery} submit={t('Sign out','退出')} action={async () => {
         if (deliveryLocked.current) return;
         await api(base + '/logout', {}); location.assign('/console');

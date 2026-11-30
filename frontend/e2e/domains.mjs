@@ -18,6 +18,10 @@ async function control(page, path, body) {
     return {status:res.status,body:res.status===204?null:await res.json()};
   },{path:base+path,body});
 }
+async function reserve(page,path,host) {
+  const state=(await control(page,path)).body.project;
+  return control(page,path+'/domain/reserve',{host,revision:state.domain_revision,operation:'start'});
+}
 async function publish(name,value) {
   expect((await fixtureFetch(rp+'/fixture/dns',{
     method:'POST',headers,body:JSON.stringify({name,value}),
@@ -123,7 +127,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const competitor=(await control(page,'/projects',{name:'Competing draft',host})).body.id;
   const rival='/projects/'+competitor;
   const race=await Promise.all([
-    control(page,path+'/domain/reserve',{host}),control(peer,rival+'/domain/reserve',{host}),
+    reserve(page,path,host),reserve(peer,rival,host),
   ]);
   expect(race.map(result=>result.status).sort()).toEqual([200,409]);
   const oldTxt=race.find(result=>result.status===200).body.challenge;
@@ -132,11 +136,19 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   ageRecords("UPDATE projects SET domain_expires_at=clock_timestamp()-interval '1 second' WHERE id='"+holder+"'");
   const expired=await control(page,(holder===project?path:rival)+'/domain/verify',{});
   expect(expired.body.error).toBe('domain_check_expired');
-  const replacement=await control(peer,rival+'/domain/reserve',{host});
+  const replacement=await reserve(peer,rival,host);
   expect(replacement.status).toBe(200);
   expect(replacement.body.challenge).not.toBe(oldTxt);
-  expect((await control(peer,rival+'/domain/release',{})).status).toBe(204);
-  expect((await control(peer,rival+'/domain/proposal',{name:'Renamed draft',host:otherHost})).status).toBe(204);
+  await openOverview(peer,'Competing draft');
+  const occupied=(await control(page,rival)).body.project;
+  expect((await control(page,rival+'/domain/release',{host,revision:occupied.domain_revision})).status).toBe(204);
+  expect((await control(page,rival+'/domain/proposal',{name:'Renamed draft',host:otherHost})).status).toBe(204);
+  expect((await reserve(page,rival,otherHost)).status).toBe(200);
+  const changed=(await control(page,rival)).body.project;
+  await peer.getByRole('button',{name:'Release domain reservation'}).click();
+  await expect(peer.locator('.banner.error')).toContainText('reservation or check changed');
+  expect((await control(page,rival)).body.project).toMatchObject({host:otherHost,domain_revision:changed.domain_revision});
+  expect((await control(page,rival+'/domain/release',{host:otherHost,revision:changed.domain_revision})).status).toBe(204);
   const renamed=(await control(peer,rival)).body.project;
   expect(renamed).toMatchObject({name:'Renamed draft',candidate_host:otherHost,host:null});
   expect((await fixtureFetch(external+probe)).status).toBe(404);
@@ -144,8 +156,13 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
 
   await page.getByRole('button',{name:'Projects',exact:true}).click();
   await page.getByRole('button',{name:'Independent project',exact:true}).click();
+  await openOverview(peer,'Independent project');
+  await expect(peer.getByRole('button',{name:'Reserve domain for 24 hours'})).toBeVisible();
   await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
   const firstRecord=await page.getByLabel('TXT record value').inputValue();
+  await peer.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
+  await expect(peer.locator('.banner.error')).toContainText('reservation or check changed');
+  await expect(peer.getByLabel('TXT record value')).toHaveValue(firstRecord);
   expect(firstRecord).not.toBe(oldTxt);
   await page.getByRole('button',{name:'Audit',exact:true}).click();
   await page.getByRole('button',{name:'Overview',exact:true}).click();
@@ -164,6 +181,8 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await page.getByRole('button',{name:'Replace TXT challenge'}).click();
   await expect(page.getByLabel('TXT record value')).not.toHaveValue(firstRecord);
   const expected=await page.getByLabel('TXT record value').inputValue();
+  await peer.getByRole('button',{name:'Replace TXT challenge'}).click();
+  await expect(peer.getByLabel('TXT record value')).toHaveValue(expected);
   await delegate.reload();
   await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
   await expect(delegate.getByLabel('TXT record value')).toHaveValue(expected);
@@ -183,7 +202,9 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const proof=await response.text();
   expect((await control(page,path+'/activate',{probe:'wrong-https-response'})).body.error).toBe('invalid_probe');
   expect((await fixtureFetch(externalAlternate+probe)).status).toBe(404);
-  await peer.getByRole('button',{name:'Independent project',exact:true}).click();
+  await peer.getByRole('button',{name:'Replace TXT challenge'}).click();
+  await expect(peer.getByRole('link',{name:'Open HTTPS probe'})).toBeVisible();
+  expect((await (await fixtureFetch(external+probe)).text())).toBe(proof);
   await peer.getByLabel('Confirm this change').check();
   await expect(peer.getByRole('button',{name:'Release draft',exact:true})).toBeVisible();
   await page.getByLabel('Probe response').fill(proof);
@@ -326,7 +347,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
     await releaseRetire();
   }
   await expectUnlocked(peer);
-  expect((await control(page,rival+'/domain/reserve',{host})).status).toBe(409);
+  expect((await reserve(page,rival,host)).status).toBe(409);
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(secondary+discovery)).status).toBe(200);
   await peer.context().close();

@@ -29,13 +29,13 @@ pub fn router(prefix: &str) -> Router<App> {
 #[derive(Clone)]
 enum Scope {
     Console,
-    Project(Project),
+    Project(Box<Project>),
 }
 
 impl From<Option<Extension<Project>>> for Scope {
     fn from(value: Option<Extension<Project>>) -> Self {
         match value {
-            Some(Extension(project)) => Self::Project(project),
+            Some(Extension(project)) => Self::Project(Box::new(project)),
             None => Self::Console,
         }
     }
@@ -673,7 +673,7 @@ async fn project_password(
     headers: HeaderMap,
     Json(input): Json<PasswordInput>,
 ) -> Result<StatusCode> {
-    let scope = Scope::Project(project);
+    let scope = Scope::Project(Box::new(project));
     let mut tx = scope.lock(&app).await?;
     let (user, email) = scope.actor(&mut tx, &headers, false).await?;
     if let Some(expected) = input.account_id {

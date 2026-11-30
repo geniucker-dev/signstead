@@ -18,7 +18,7 @@ use security::{digest, token};
 pub(crate) const COOKIE: &str = "__Host-signstead-console";
 pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candidate_host,
     domain_external,domain_verified,COALESCE(domain_expires_at>clock_timestamp(),false) AS domain_live,
-    domain_expires_at::text AS domain_deadline FROM projects";
+    domain_revision,domain_expires_at::text AS domain_deadline FROM projects";
 
 pub fn router() -> Router<App> {
     Router::new()
@@ -162,7 +162,6 @@ async fn login(
 #[derive(Deserialize)]
 struct Reauthentication {
     password: String,
-    account_id: Option<Uuid>,
 }
 
 async fn reauthenticate(
@@ -172,9 +171,6 @@ async fn reauthenticate(
 ) -> Result<StatusCode> {
     let mut tx = app.0.db.begin().await?;
     let (id, email) = actor(&mut tx, &headers, false).await?;
-    if let Some(expected) = input.account_id {
-        passkeys::check_account(id, expected)?;
-    }
     app.limit(None, "console.reauthenticate", &email)?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM console_users WHERE id=$1")
         .bind(id)

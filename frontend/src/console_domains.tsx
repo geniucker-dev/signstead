@@ -3,7 +3,7 @@ import { CopyCredential, Field, Form } from './shared';
 export type DomainProject = {
   id:string; name:string; host:string|null; candidate_host:string|null;
   state:'draft'|'active'|'suspended'|'retired'; issuer:string|null;
-  domain_external:boolean; domain_verified:boolean; domain_live:boolean; domain_deadline:string|null;
+  domain_external:boolean; domain_verified:boolean; domain_live:boolean; domain_revision:string; domain_deadline:string|null;
 };
 
 export type DomainRecord = {name:string;type:'TXT';value:string};
@@ -16,7 +16,9 @@ export function DomainPanel({project,instance,zh,change,websites,record}:{
   const draft=project.state==='draft';
   const paused=project.state==='suspended';
   const awaitingTxt=project.domain_live && project.domain_external && !project.domain_verified;
-  const start=()=>change(draft?'/domain/reserve':'/domain/recheck',draft?{host:project.candidate_host}:{});
+  const start=()=>change(draft?'/domain/reserve':'/domain/recheck',{
+    host:draft?project.candidate_host:project.host,revision:project.domain_revision,operation:awaitingTxt?'replace':'start'
+  });
   return <section className="panel">
     <h2>{t('Login domain','登录域名')}</h2>
     <dl>
@@ -42,7 +44,7 @@ export function DomainPanel({project,instance,zh,change,websites,record}:{
       <Form zh={zh} secondary submit={awaitingTxt?t('Replace TXT challenge','更换 TXT 挑战'):draft?t('Reserve domain for 24 hours','占位域名 24 小时'):t('Start same-domain review','开始原域复核')}
         action={start}/>}
     {draft && instance && project.host && <Form zh={zh} secondary submit={t('Release domain reservation','释放域名占位')}
-      action={()=>change('/domain/release',{})}/>}
+      action={()=>change('/domain/release',{host:project.host,revision:project.domain_revision})}/>}
     {awaitingTxt && <>
       <h3>{t('Verify domain ownership','验证域名所有权')}</h3>
       <p>{t('Publish this record or send all three fields to the person who manages DNS. The instance administrator verifies it. Reload the project to check for a replacement.',
