@@ -15,6 +15,11 @@ const source=process.env.DATABASE_URL;
 const destination=process.env.SIGNSTEAD_TEST_RESTORED_DATABASE_URL;
 const work=process.env.SIGNSTEAD_TEST_WORK;
 const pg=process.env.PG_BIN;
+const restoreSelection={PGHOST:work+'/restored-socket',PGPORT:'5432',PGUSER:'signstead',PGDATABASE:'signstead_restore'};
+const restoreEnv={...process.env,...restoreSelection};
+delete restoreEnv.DATABASE_URL;
+delete restoreEnv.DATABASE_URL_FILE;
+
 const runtime=['bootstrap','console_sessions','console_recoveries','project_sessions','project_recoveries',
   'passkey_ceremonies','authorizations','authorization_codes','access_tokens','mcp_requests','mcp_grants',
   'mcp_codes','mcp_tokens','mcp_refresh_families','mcp_refresh_tokens'];
@@ -74,7 +79,7 @@ function snapshot(database) {
 const token=url=>new URLSearchParams(new URL(url).hash.slice(1)).get('token');
 
 function backupAndRestore() {
-  const env={...process.env,GNUPGHOME:work+'/openpgp'};
+  const env={...restoreEnv,SIGNSTEAD_TEST_SOURCE_URL:source,GNUPGHOME:work+'/openpgp'};
   mkdirSync(env.GNUPGHOME,{mode:0o700});
   writeFileSync(work+'/archive-passphrase',randomBytes(32).toString('hex'),{mode:0o600});
   mkdirSync(work+'/offline-keys',{mode:0o700});
@@ -82,7 +87,7 @@ function backupAndRestore() {
   copyFileSync(process.env.SIGNSTEAD_KEK_FILE,work+'/offline-keys/1.key');
   const result=command(['bash','-euo','pipefail','-c',`
     umask 077
-    "$PG_BIN/pg_dump" --format=custom --no-owner --no-acl --dbname="$DATABASE_URL" |
+    "$PG_BIN/pg_dump" --format=custom --no-owner --no-acl --dbname="$SIGNSTEAD_TEST_SOURCE_URL" |
       gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
         --symmetric --cipher-algo AES256 --output "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg"
     gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
@@ -90,10 +95,10 @@ function backupAndRestore() {
     "$PG_BIN/initdb" -A trust -U signstead -D "$SIGNSTEAD_TEST_WORK/restored-pg" >"$SIGNSTEAD_TEST_WORK/restored-initdb.log"
     "$PG_BIN/pg_ctl" -D "$SIGNSTEAD_TEST_WORK/restored-pg" -l "$SIGNSTEAD_TEST_WORK/restored-postgres.log" -w start \
       -o "-c listen_addresses='' -k '$SIGNSTEAD_TEST_WORK/restored-socket'"
-    "$PG_BIN/createdb" -h "$SIGNSTEAD_TEST_WORK/restored-socket" -U signstead signstead_restore
+    "$PG_BIN/createdb" --maintenance-db=postgres --username=signstead --owner="$PGUSER" -- "$PGDATABASE"
     gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
       --decrypt "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg" |
-      "$PG_BIN/pg_restore" --exit-on-error --single-transaction --no-owner --no-acl --dbname="$SIGNSTEAD_TEST_RESTORED_DATABASE_URL"
+      "$PG_BIN/pg_restore" --exit-on-error --single-transaction --no-owner --no-acl --dbname="$PGDATABASE"
   `],env);
   expect(result.status,result.err).toBe(0);
   copyFileSync(work+'/offline-keys/1.key',work+'/restored-kek');
@@ -277,12 +282,19 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
     expect(counts(destination,runtime)).toEqual(populated);
     expect(snapshot(destination)).toBe(persistent);
 
-    const databaseFile=work+'/restored-database-url';
-    writeFileSync(databaseFile,destination,{mode:0o600});
-    const restoreEnv={...process.env,DATABASE_URL_FILE:databaseFile};
-    delete restoreEnv.SIGNSTEAD_ADMIN_HOST;
-    delete restoreEnv.SIGNSTEAD_KEK_FILE;
-    const revoke=()=>command([process.env.SIGNSTEAD_TEST_APP,'recovery','revoke-runtime'],restoreEnv);
+    const app=process.env.SIGNSTEAD_TEST_APP;
+    const appliedEnv={...restoreEnv};
+    delete appliedEnv.SIGNSTEAD_ADMIN_HOST;
+    delete appliedEnv.SIGNSTEAD_KEK_FILE;
+    for(const invalid of [{DATABASE_URL:source},{PGHOSTADDR:'127.0.0.1'},{PGPORT:'abc'},{PGDATABASE:'dbname=postgres'}]){
+      const rejected=command([app,'--pg-env','recovery','revoke-runtime'],{...appliedEnv,...invalid});
+      expect(rejected.status).toBe(1);
+    }
+    expect(counts(source,runtime)).toEqual(populated);
+    expect(counts(destination,runtime)).toEqual(populated);
+    const migrated=command([app,'--pg-env','migrate'],appliedEnv);
+    expect(migrated.status,migrated.err).toBe(0);
+    const revoke=()=>command([app,'--pg-env','recovery','revoke-runtime'],appliedEnv);
     // Force the final audit write to fail and verify that both TRUNCATE and
     // invitation updates roll back with it.
     sql(destination,"ALTER TABLE audit_events ADD CHECK (action<>'recovery.runtime_revoked')");

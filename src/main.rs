@@ -9,6 +9,7 @@ mod passkeys;
 mod project;
 mod project_profile;
 mod project_recovery;
+mod recovery_database;
 mod runtime_recovery;
 mod secret_rotation;
 mod security;
@@ -248,8 +249,11 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let pg_env = args.next_if(|arg| arg == "--pg-env").is_some();
+    if !pg_env {
+        dotenvy::dotenv().ok();
+    }
     let action = args.next().unwrap_or_else(|| "serve".into());
     if !matches!(
         action.as_str(),
@@ -268,16 +272,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if recovery_action.as_deref() == Some("revoke-runtime") && args.next().is_some() {
         return Err("Usage: signstead recovery revoke-runtime".into());
     }
-    let database_url = match std::env::var_os("DATABASE_URL_FILE") {
-        Some(path) => std::fs::read_to_string(path)?,
-        None => std::env::var("DATABASE_URL")?,
-    };
-    let db = PgPoolOptions::new()
+    if pg_env
+        && !(matches!(action.as_str(), "migrate" | "serve") && args.peek().is_none()
+            || recovery_action.as_deref() == Some("revoke-runtime"))
+    {
+        return Err("Use --pg-env with migrate, recovery revoke-runtime or serve".into());
+    }
+    let pool = PgPoolOptions::new()
         .max_connections(20)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(database_url.trim())
-        .await
-        .map_err(|_| "Database connection failed")?;
+        .acquire_timeout(Duration::from_secs(5));
+    let db = if pg_env {
+        pool.connect_with(recovery_database::options()?).await
+    } else {
+        let database_url = match std::env::var_os("DATABASE_URL_FILE") {
+            Some(path) => std::fs::read_to_string(path)?,
+            None => std::env::var("DATABASE_URL")?,
+        };
+        pool.connect(database_url.trim()).await
+    }
+    .map_err(|_| "Database connection failed")?;
     sqlx::migrate!().run(&db).await?;
     if action == "migrate" {
         return Ok(());

@@ -40,10 +40,14 @@ const startApp=(hosts,versioned=false,restored=false)=>{
   if(restored){
     delete env.DATABASE_URL_FILE;
     delete env.SIGNSTEAD_KEK_DIR;
-    env.DATABASE_URL=process.env.SIGNSTEAD_TEST_RESTORED_DATABASE_URL;
+    delete env.DATABASE_URL;
+    env.PGHOST=process.env.SIGNSTEAD_TEST_WORK+'/restored-socket';
+    env.PGPORT='5432';
+    env.PGUSER='signstead';
+    env.PGDATABASE='signstead_restore';
     env.SIGNSTEAD_KEK_FILE=process.env.SIGNSTEAD_TEST_WORK+'/restored-kek';
   }
-  return Bun.spawn([appPath,'serve'],{env,stdout:'inherit',stderr:'inherit'});
+  return Bun.spawn(restored?[appPath,'--pg-env','serve']:[appPath,'serve'],{env,stdout:'inherit',stderr:'inherit'});
 };
 let backend=startApp(process.env.SIGNSTEAD_PROJECT_HOSTS);
 let restarting=false;
