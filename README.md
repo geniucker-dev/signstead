@@ -75,7 +75,7 @@ For a private website, register its exact OIDC callback on the Personal project 
 
 ### Member invitations and offboarding
 
-Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Existing members confirm their current password before accepting additional group membership with the same account.
+Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Resending requires confirming the status shown in the invitation list. Existing members confirm their current password before accepting additional group membership with the same account.
 
 Disabling a member preserves the account, passkeys, group membership and assignments. It immediately ends Signstead sessions, the member’s pending invitations and recovery links, website authorization credentials and MCP connections, including offline access. Enabling the account restores sign-in and its saved assignments. Websites manage local sessions they have already established.
 

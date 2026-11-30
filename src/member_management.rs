@@ -56,10 +56,7 @@ async fn create(
     let emails: Vec<String> = raw
         .into_iter()
         .map(|raw| {
-            let email = security::email(&raw)?;
-            if email.chars().any(char::is_control) {
-                return Err(Error::bad("invalid_email"));
-            }
+            let email = invitation_email(&raw)?;
             if !unique.insert(email.clone()) {
                 return Err(Error::bad("duplicate_invite_email"));
             }
@@ -90,6 +87,30 @@ async fn create(
         return Ok(Json(links.remove(0)));
     }
     Ok(Json(json!({"links":links})))
+}
+
+// New invitations use the address syntax accepted by the email login field.
+fn invitation_email(raw: &str) -> Result<String> {
+    let email = security::email(raw)?;
+    let invalid = || Error::bad("invalid_email");
+    let (local, domain) = email.split_once('@').ok_or_else(invalid)?;
+    if !local
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&byte))
+        || !domain.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(email)
 }
 
 async fn check_groups(tx: &mut Tx<'_>, project: Uuid, groups: &[Uuid]) -> Result<()> {
@@ -214,20 +235,47 @@ fn invite_changed() -> Error {
     Error::conflict("invite_status_changed")
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResendStatus {
+    Pending,
+    Expired,
+    Revoked,
+}
+
+impl ResendStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Resend {
+    id: Uuid,
+    expected_status: ResendStatus,
+}
+
 async fn resend(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(input): Json<InviteId>,
+    Json(input): Json<Resend>,
 ) -> Result<Json<Value>> {
     let (mut tx, actor, project) = console::active_admin(&app, &headers, id, false).await?;
     let (email, days, groups): (String, i32, Vec<Uuid>) = sqlx::query_as(
         "SELECT i.email,i.days,ARRAY(SELECT g.group_id FROM invite_groups g
             WHERE (g.project_id,g.invite_digest)=(i.project_id,i.digest))
-         FROM invites i WHERE i.project_id=$1 AND i.id=$2 AND i.consumed_at IS NULL AND NOT i.replaced",
-    ).bind(id).bind(input.id).fetch_optional(&mut *tx).await?.ok_or_else(invite_changed)?;
+         FROM invites i WHERE i.project_id=$1 AND i.id=$2 AND i.consumed_at IS NULL AND NOT i.replaced
+         AND CASE WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+                  WHEN i.expires_at<=clock_timestamp() THEN 'expired' ELSE 'pending' END=$3",
+    ).bind(id).bind(input.id).bind(input.expected_status.as_str()).fetch_optional(&mut *tx).await?.ok_or_else(invite_changed)?;
     sqlx::query("UPDATE invites SET revoked_at=COALESCE(revoked_at,clock_timestamp()),replaced=true WHERE project_id=$1 AND id=$2")
         .bind(id).bind(input.id).execute(&mut *tx).await?;
+    invitation_email(&email)?;
     check_recipients(&mut tx, id, std::slice::from_ref(&email)).await?;
     let link = issue(&mut tx, &project, actor, &email, &groups, days).await?;
     audit(

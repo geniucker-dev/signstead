@@ -92,6 +92,10 @@ test('batch invitations and member offboarding preserve account identity and iso
   await page.getByRole('button',{name:'Create invitation',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('valid email address');
   expect((await api(page,a)).invites).toEqual([]);
+  await emails.fill(alice+'\nreader@example.test:443');
+  await page.getByRole('button',{name:'Create invitation',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('valid email address');
+  expect((await api(page,a)).invites).toEqual([]);
   await emails.fill(alice+'\n'+alice.toUpperCase());
   await page.getByRole('button',{name:'Create invitation',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('appears more than once');
@@ -122,9 +126,50 @@ test('batch invitations and member offboarding preserve account identity and iso
   await pendingBob.getByRole('button',{name:'Resend invitation',exact:true}).click();
   const secondBob=await dialog.getByLabel('Invitation link',{exact:true}).inputValue();
   await dialog.getByRole('button',{name:'Done',exact:true}).click();
-  expect((await api(page,a+'/invite/resend',{id:firstBobId})).body.error).toBe('invite_status_changed');
-  await pendingBob.getByRole('button',{name:'Revoke invitation',exact:true}).click();
-  await expect(page.getByRole('listitem',{name:bob+' Revoked',exact:true})).toBeVisible();
+  expect((await api(page,a+'/invite/resend',{id:firstBobId,expected_status:'pending'})).body.error).toBe('invite_status_changed');
+  await page.getByRole('button',{name:'Administrators',exact:true}).click();
+  await page.getByLabel('Administrator email').fill('invite-peer@example.test');
+  await page.getByRole('checkbox',{name:/^Personal /}).check();
+  await page.getByRole('button',{name:'Create administrator invitation',exact:true}).click();
+  const adminLink=await dialog.getByLabel('Administrator invitation link').inputValue();
+  await dialog.getByRole('button',{name:'Done',exact:true}).click();
+  const peer=await browser.newPage();
+  try {
+    await peer.goto(adminLink);
+    await peer.getByLabel('New password').fill(password);
+    await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
+    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await openProject(peer,'Personal');
+    const stale=peer.getByRole('listitem',{name:bob+' Pending',exact:true});
+    await stale.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
+    await openProject(page,'Personal');
+    await pendingBob.getByRole('button',{name:'Revoke invitation',exact:true}).click();
+    await expect(page.getByRole('listitem',{name:bob+' Revoked',exact:true})).toBeVisible();
+    await stale.getByRole('button',{name:'Resend invitation',exact:true}).click();
+    const revoked=peer.getByRole('listitem',{name:bob+' Revoked',exact:true});
+    await expect(revoked).toBeVisible();
+    await expect(revoked.getByRole('button',{name:'Resend invitation',exact:true})).toBeVisible();
+    await expect(peer.getByRole('dialog')).toHaveCount(0);
+    const bobInvites=(await api(peer,a)).invites.filter(invite=>invite.email===bob);
+    expect(bobInvites.map(invite=>invite.status).sort()).toEqual(['replaced','revoked']);
+    await revoked.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
+    await revoked.getByRole('button',{name:'Resend invitation',exact:true}).click();
+    const renewed=await peer.getByRole('dialog').getByLabel('Invitation link',{exact:true}).inputValue();
+    expect(renewed).not.toBe(secondBob);
+    await peer.getByRole('dialog').getByRole('button',{name:'Done',exact:true}).click();
+    const invited=await browser.newPage();
+    try {
+      await invited.goto(renewed);
+      await expect(invited.getByText(bob,{exact:true})).toBeVisible();
+      await expect(invited.getByLabel('New password',{exact:true})).toBeVisible();
+    } finally {
+      await invited.context().close();
+    }
+    await expect(peer.getByRole('listitem',{name:bob+' Pending',exact:true})).toBeVisible();
+    expect((await api(page,a)).invites.filter(invite=>invite.email===bob)).toHaveLength(3);
+  } finally {
+    await peer.context().close();
+  }
   const visitor=await browser.newPage();
   for(const link of [firstBob,secondBob]) {
     await visitor.goto(link);

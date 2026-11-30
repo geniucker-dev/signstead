@@ -514,7 +514,7 @@ function Console() {
               <ul className="rows">{details.invites.map(invite=>{
                 const status={pending:t('Pending','待接受'),accepted:t('Accepted','已接受'),expired:t('Expired','已过期'),
                   revoked:t('Revoked','已撤销'),replaced:t('Replaced or closed','已替换或关闭')};
-                const canResend=project.state==='active' && !['accepted','replaced'].includes(invite.status)
+                const canResend=project.state==='active' && ['pending','expired','revoked'].includes(invite.status)
                   && !details.members.some(member=>member.email===invite.email && member.disabled);
                 return <li key={invite.id} aria-label={invite.email+' '+status[invite.status]}>
                   <strong>{invite.email}</strong> · {status[invite.status]} · <time dateTime={invite.expires_at}>
@@ -523,7 +523,7 @@ function Console() {
                   {project.state==='active' && invite.status==='pending' && <Form zh={zh} secondary
                     submit={t('Revoke invitation','撤销邀请')} action={()=>changeProject('/invite/revoke',{id:invite.id})}/>}
                   {canResend && <Form zh={zh} secondary submit={t('Resend invitation','重新签发邀请')}
-                    action={()=>prepareDelivery(project,invite.email,'/invite/resend',{id:invite.id},invite.groups)}>
+                    action={()=>prepareDelivery(project,invite.email,'/invite/resend',{id:invite.id,expected_status:invite.status},invite.groups)}>
                     <label className="check"><input required type="checkbox"/>{t('Replace the old link','替换旧链接')}</label>
                   </Form>}
                 </li>;
