@@ -45,44 +45,71 @@ signstead key kek-status
 
 ### 将 Compose 部署切换为密钥目录
 
-在部署目录执行以下命令。保持外层 `secrets` 目录私密；绑定挂载的子目录必须允许 UID 65532 遍历，且每个密钥文件对该用户可读。以新增版本 2 为例：
+以下步骤需要宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、Python 3、OpenSSL 以及 `stat`、`ln`、`wc`、`cmp`、`tr`。如果从旧版本升级，请先构建或更新本地 `signstead` 镜像，确保其中包含 `signstead key check-files` 命令。
+
+在原始 `secrets/signing_kek` 仍完整可用时，于部署目录执行：
 
 ```sh
-mkdir -m 0755 secrets/kek
-install -m 0444 secrets/signing_kek secrets/kek/1.key
-(umask 077; openssl rand -out secrets/kek/2.key 32)
-chmod 0444 secrets/kek/2.key
+bash scripts/prepare-secrets.sh prepare-kek-directory
 ```
 
-将以下内容保存为 `compose.kek-dir.yaml`（需要支持 `!reset` 和 `!override` 的 Docker Compose 版本）：
+离线保存两把 KEK 的副本。对于使用默认文件查找的原始服务配置，运行以下脚本生成持久的 `compose.override.yaml`（如果已存在覆盖文件、自定义 Compose 选择或自定义服务密钥列表，脚本会拒绝写入）：
 
-```yaml
-services:
-  signstead:
-    environment:
-      SIGNSTEAD_KEK_FILE: !reset null
-      SIGNSTEAD_KEK_DIR: /run/signstead-kek
-    secrets: !override [database_url]
-    volumes:
-      - type: bind
-        source: ./secrets/kek
-        target: /run/signstead-kek
-        read_only: true
+```sh
+bash scripts/prepare-secrets.sh write-kek-override
 ```
 
-校验合并后的配置，在维护窗口停止 Signstead（保持 PostgreSQL 运行），并在 `kek-status` 报告版本 1、修订号 0 时执行重加密并重建服务：
+对于已定制的部署，请将变更合并到常规生效的 Compose 文件中：移除 `SIGNSTEAD_KEK_FILE`（或在覆盖文件中使用 `!reset null`）和旧版 `signing_kek` 密钥挂载，添加 `SIGNSTEAD_KEK_DIR=/run/signstead-kek`，并将 `./secrets/kek` 以只读方式绑定挂载到该路径。如果使用 `secrets: !override`，必须保留**所有**非 KEK 密钥及其 `source`、`target` 等选项。保留原有的项目名称、数据库卷、环境变量、网络和 `.env` 配置，并在继续前持久化完整的 Compose 文件选择。
 
-```bash
-set -e
-compose=(docker compose -f compose.yaml -f compose.kek-dir.yaml)
-"${compose[@]}" config --quiet
-"${compose[@]}" stop signstead
-"${compose[@]}" run --rm --no-deps signstead key kek-status
-"${compose[@]}" run --rm --no-deps signstead key rewrap 1 2 0
-"${compose[@]}" up -d --no-deps --force-recreate signstead
+在**新的普通终端**中（不加临时 `-f` 参数），单独运行 `docker compose run --rm --no-deps signstead key kek-status` 读取当前版本和修订号。如果报告版本 1、修订号 0，运行以下维护子 shell（会在停服前以服务真实 UID 检查生效的 Compose 模型和密钥文件）：
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 1 2
+  docker compose stop signstead
+  docker compose run --rm --no-deps signstead key rewrap 1 2 0
+  docker compose up -d --no-deps --force-recreate signstead
+)
 ```
 
-将[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)中的 `docker compose exec -T` 替换为 `"${compose[@]}" exec -T`，运行内部健康检查并验证一次新的网站登录。保留版本 1 的离线副本用于旧备份，保存版本 2 用于新备份。核对两份离线副本后，停止 Signstead，从部署宿主机删除 `secrets/kek/1.key` 和 `secrets/signing_kek`，仅保留 `secrets/kek/2.key`，使用覆盖文件重建服务并重复健康和登录检查。后续启动 Compose 时需继续带上该覆盖文件；普通容器重启会沿用旧的环境变量和挂载。
+在新的普通终端中、在线版本 1 尚在时，先运行 `check-kek-directory 1 2` 检查并重建服务（检查成功才重建），以确认 Compose 文件选择已持久化：
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 1 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+**先**运行[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)并验证一次原账号登录及待处理的 TXT 交接，**再**退役在线版本 1。核对两份离线原件后，从部署宿主机删除 `secrets/kek/1.key` 和 `secrets/signing_kek`，使用常规命令检查版本 2 并重建服务，然后重复就绪和登录检查：
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+版本 1 请随旧备份一起离线保留。
+
+### 已通过显式 `-f` 切换的部署（含仅剩 v2）
+
+不要运行 `prepare-kek-directory`、生成新密钥、取回 v1 或重新加密。在 `.env` 中就地持久化原有的完整 Compose 文件列表、顺序和分隔符（例如 `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`），如果此前通过 `-p` 指定过项目名称，同时在 `.env` 中持久化对应的 `COMPOSE_PROJECT_NAME`，保留原有项目名称、其他 `.env` 设置、自定义密钥 `target` 和数据库卷。
+
+在新终端中，使用 `key kek-status` 报告的当前活动版本（示例中为 2）执行：
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+检查内部就绪状态、确认当前策略与修订号未变，并在原签发方完成一次新登录。离线版本 1 保持离线。
 
 ## 从备份恢复实例
 

@@ -45,44 +45,71 @@ Restart with the destination key available, check readiness, sign in to a relyin
 
 ### Switch a Compose installation to a version directory
 
-Run these commands from the deployment directory. Keep the outer `secrets` directory private. The bind-mounted subdirectory must be traversable by UID 65532, and each key must be readable by that user. For a new version 2, populate the subdirectory once:
+These steps require Docker Compose (with `!reset`/`!override` and JSON config support), Bash, Python 3, OpenSSL, and `stat`, `ln`, `wc`, `cmp`, and `tr` on the host. Make sure the local `signstead` image already includes `signstead key check-files` (build or update the image before running the check if upgrading from an older release).
+
+Run from the deployment directory while the intact original `secrets/signing_kek` is still available:
 
 ```sh
-mkdir -m 0755 secrets/kek
-install -m 0444 secrets/signing_kek secrets/kek/1.key
-(umask 077; openssl rand -out secrets/kek/2.key 32)
-chmod 0444 secrets/kek/2.key
+bash scripts/prepare-secrets.sh prepare-kek-directory
 ```
 
-Save the following as `compose.kek-dir.yaml` (requires a Docker Compose version that supports `!reset` and `!override`):
+Save offline copies of both KEKs. On the stock service with default file selection, generate a persistent `compose.override.yaml` through the helper (which refuses an existing override, custom Compose selection, or customized service secret list):
 
-```yaml
-services:
-  signstead:
-    environment:
-      SIGNSTEAD_KEK_FILE: !reset null
-      SIGNSTEAD_KEK_DIR: /run/signstead-kek
-    secrets: !override [database_url]
-    volumes:
-      - type: bind
-        source: ./secrets/kek
-        target: /run/signstead-kek
-        read_only: true
+```sh
+bash scripts/prepare-secrets.sh write-kek-override
 ```
 
-Validate the merged configuration, stop Signstead for the maintenance window while leaving PostgreSQL running, and run the rewrap if `kek-status` reports version 1 and revision 0:
+For a customized deployment, merge the changes into your normal effective Compose files: remove `SIGNSTEAD_KEK_FILE` (or use `!reset null` in an override) and the legacy `signing_kek` secret mount, add `SIGNSTEAD_KEK_DIR=/run/signstead-kek`, and bind `./secrets/kek` there read-only. If using `secrets: !override`, retain **all** non-KEK secrets including their `source`, `target`, and other options. Keep the existing project identity, database volume, environment, network, and `.env` settings, and persist the full Compose selection before continuing.
 
-```bash
-set -e
-compose=(docker compose -f compose.yaml -f compose.kek-dir.yaml)
-"${compose[@]}" config --quiet
-"${compose[@]}" stop signstead
-"${compose[@]}" run --rm --no-deps signstead key kek-status
-"${compose[@]}" run --rm --no-deps signstead key rewrap 1 2 0
-"${compose[@]}" up -d --no-deps --force-recreate signstead
+In a **new ordinary shell** without temporary `-f` flags, read `docker compose run --rm --no-deps signstead key kek-status` separately to confirm the current version and revision. If it reports version 1 and revision 0, run the maintenance subshell (which checks the effective Compose model and key files under the service's real UID before stopping Signstead):
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 1 2
+  docker compose stop signstead
+  docker compose run --rm --no-deps signstead key rewrap 1 2 0
+  docker compose up -d --no-deps --force-recreate signstead
+)
 ```
 
-Run the internal health checks from [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy) using `"${compose[@]}" exec -T` in place of `docker compose exec -T`, and verify a fresh website sign-in. Keep version 1 offline for older backups and save version 2 for new backups. After checking both offline copies, stop Signstead, remove both `secrets/kek/1.key` and `secrets/signing_kek` from the deployment host, leave `secrets/kek/2.key` in place, recreate the service with the override, and repeat the health and sign-in checks. Include the override in subsequent Compose starts; a plain container restart keeps the old environment and mounts.
+In a new ordinary shell while online version 1 is still present, verify that the Compose selection is persisted by running `check-kek-directory 1 2` and recreating the service (recreate only if the check succeeds):
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 1 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+Run [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy) and verify a fresh website sign-in and any pending TXT handoff **before** retiring online version 1. After confirming both offline originals, remove `secrets/kek/1.key` and `secrets/signing_kek` from the deployment host, check version 2 and recreate with ordinary commands, and repeat the readiness and sign-in checks:
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+Keep version 1 offline with older backups.
+
+### Deployments already switched via explicit `-f` (including v2-only)
+
+Do not run `prepare-kek-directory`, generate a new key, restore version 1, or rewrap. Persist the exact existing Compose file list, order, and separator (for example `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`)—and `COMPOSE_PROJECT_NAME` if a project name was previously selected with `-p`—by editing `.env` in place without replacing other settings. Retain the original project name, existing custom secret targets, and the database volume.
+
+In a fresh terminal, using the active version reported by `key kek-status` (2 in the example), run:
+
+```sh
+(
+  set -e
+  bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose up -d --no-deps --force-recreate signstead
+)
+```
+
+Verify internal readiness, that the active policy and revision are unchanged, and a fresh sign-in at the original issuer. Offline version 1 stays offline.
 
 ## Restore an instance from backup
 

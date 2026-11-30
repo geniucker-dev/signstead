@@ -15,23 +15,21 @@ SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 
 部署者自己管理的域名可预先列入 `SIGNSTEAD_PROJECT_HOSTS` 直接确认；其他人提供的域名则由能修改 DNS 的人添加项目专属 TXT 记录来确认绑定。两种方式可同时使用，最后都需要完成 HTTPS 检查。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
 
-安装 Docker Compose，然后在仓库根目录生成一次数据库凭据和密钥加密密钥（KEK）并启动服务。这些密钥只生成一次，重启或升级时切勿覆写，直接复用即可：
+确认宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、Python 3、OpenSSL 以及 `stat`、`ln`、`wc`、`cmp`、`tr`，然后在仓库根目录初始化一次数据库凭据和密钥加密密钥（KEK）：
 
 ```sh
-umask 077
-mkdir -m 0700 secrets
-openssl rand -hex 32 | tr -d '\n' > secrets/postgres_password
-{
-  printf 'postgres://signstead:'
-  cat secrets/postgres_password
-  printf '@postgres/signstead'
-} > secrets/database_url
-openssl rand -out secrets/signing_kek 32
-chmod 0444 secrets/database_url secrets/signing_kek
+bash scripts/prepare-secrets.sh init
+```
+
+启动服务前，请先将 `secrets/signing_kek` 与恢复资料一起离线备份。保持 `secrets` 目录私密；如果已有的 `secrets` 目录是符号链接或存在组/其他用户权限，`init` 会直接拒绝且不会修改权限或写入文件。
+
+初始化成功并完成离线备份后，再启动服务：
+
+```sh
 docker compose up -d --build
 ```
 
-保持 `secrets` 目录私密。Compose 会将 `database_url` 和 `signing_kek` 以只读方式挂载给非 root 应用进程。请将 `signing_kek` 与恢复资料一起离线备份。
+正常启动和升级会直接复用现有密钥，不要将首次启动与首次初始化并行执行。`init` 会接受完整可读的旧版目录布局而不做改动；如果 `secrets` 布局不完整，或者 `secrets` 目录不存在但所选 PostgreSQL 卷已存在，`init` 会直接停止而不会补齐缺失文件——此时请先恢复原始密钥再继续。
 
 ## 2. 检查容器健康并配置 Caddy
 

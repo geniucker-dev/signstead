@@ -15,23 +15,21 @@ SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 
 Domains you manage yourself can be pre-confirmed in `SIGNSTEAD_PROJECT_HOSTS`. For domains provided by someone else, the person who controls DNS adds a project-specific TXT record to confirm binding. Both modes can be used at the same time, and both still finish with an HTTPS check. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
 
-Install Docker Compose, then generate the database credentials and key encryption key (KEK) once from the repository root and start the stack. Generate these secrets only once—do not overwrite them on restarts or upgrades:
+Make sure Docker Compose (with `!reset`/`!override` and JSON config support), Bash, Python 3, OpenSSL, and `stat`, `ln`, `wc`, `cmp`, and `tr` are available on the host, then initialize the database credentials and key encryption key (KEK) once from the repository root:
 
 ```sh
-umask 077
-mkdir -m 0700 secrets
-openssl rand -hex 32 | tr -d '\n' > secrets/postgres_password
-{
-  printf 'postgres://signstead:'
-  cat secrets/postgres_password
-  printf '@postgres/signstead'
-} > secrets/database_url
-openssl rand -out secrets/signing_kek 32
-chmod 0444 secrets/database_url secrets/signing_kek
+bash scripts/prepare-secrets.sh init
+```
+
+Back up `secrets/signing_kek` offline alongside your recovery materials before starting the stack. Keep the `secrets` directory private; `init` rejects an existing `secrets` directory that is a symlink or has group/other permissions without modifying or writing files.
+
+After initialization succeeds and the offline backup is saved, start the services:
+
+```sh
 docker compose up -d --build
 ```
 
-Keep the `secrets` directory private. Compose mounts `database_url` and `signing_kek` read-only for the non-root application process. Back up `signing_kek` offline alongside your recovery materials.
+Normal starts and upgrades reuse existing secrets; do not run initial startup in parallel with first initialization. `init` accepts a complete, readable legacy layout without changing it. If the `secrets` layout is partial, or if no `secrets` directory exists but the selected PostgreSQL volume already exists, `init` stops without filling missing paths—recover the original secrets before proceeding.
 
 ## 2. Check container health and configure Caddy
 
