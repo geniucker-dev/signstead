@@ -161,6 +161,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     await page.getByLabel('Current password').fill(password);
     await page.getByRole('button',{name:'Confirm password',exact:true}).click();
     await expect(page.getByText('Password confirmed. Retry the change.',{exact:true})).toBeVisible();
+    await expect(websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/})).toBeChecked();
     await rotate.click();
     const dialog=page.getByRole('dialog');
     const secretField=dialog.getByLabel('Client secret',{exact:true});
@@ -262,12 +263,16 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
       expect(visible.includes(createHash('sha256').update(cred.secret).digest('hex'))).toBe(false);
     }
 
+    const confirmedResource=await verifyRotationConfirmation({page,browser,project,other,base,main,client,resource,introspect});
+    const latest=await details();
+
     // Keep the same session as a delegated administrator for only one project.
-    sql(`INSERT INTO project_admins(project_id,user_id) SELECT '${project}',id FROM console_users;
+    sql(`INSERT INTO project_admins(project_id,user_id) SELECT '${project}',id FROM console_users ON CONFLICT DO NOTHING;
       UPDATE console_users SET instance_admin=false`);
-    const rotatedAgain=await ok(page,base+'/secrets',request('mcp-resource',state.mcp.resources[0]));
+    sql(`UPDATE mcp_resources SET previous_secret_expires_at=clock_timestamp()-interval '1 second' WHERE id='${resource.id}'`);
+    const rotatedAgain=await ok(page,base+'/secrets',request('mcp-resource',latest.mcp.resources[0]));
     expect(await introspect(rotatedAgain)).toEqual([200,{active:false}]);
-    expect(await introspect(freshResource)).toEqual([200,{active:false}]);
+    expect(await introspect(confirmedResource)).toEqual([200,{active:false}]);
     expect(await introspect(resource)).toEqual(invalidClient);
     expect((await api(page,otherBase+'/secrets',request('website',{id:independent.id,secret_revision:independent.id}))).status).toBe(404);
     expect(await unsupported(secondary,independent)).toEqual(validClient);
@@ -275,3 +280,119 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     await member.context().close();
   }
 });
+
+
+async function verifyRotationConfirmation({page,browser,project,other,base,main,client,resource,introspect}) {
+  const invite=await ok(page,'/api/console/administrators/invite',{
+    email:'rotation-peer@example.test',instance_admin:false,project_ids:[project,other],
+  });
+  const peer=await browser.newPage();
+  peer.setDefaultTimeout(12_000);
+  const selectProject=async(current,id,name)=>{
+    await current.getByLabel('Current project').selectOption(id);
+    await expect(current.locator('.page-heading')).toContainText(name);
+  };
+  const rotate='Rotate secret';
+  const replace='Replace new secret';
+  const showReplace='Lost the new secret?';
+  const confirmRotate=/keep accepting the previous one/;
+  const confirmReplace=/Invalidate the new secret just issued/;
+  const conflict=peer.getByRole('alert').filter({hasText:'The rotation state changed.'});
+  const targetRow=(current,kind)=>{
+    if(kind==='website') return current.getByRole('listitem').filter({has:current.getByText(names.website,{exact:true})});
+    const region=current.getByRole('region',{name:names.resource,exact:true});
+    if(kind==='mcp-resource') return region;
+    return region.getByRole('listitem').filter({has:current.getByRole('heading',{name:names.client,exact:true})});
+  };
+  function controls(current,kind) {
+    const root=targetRow(current,kind);
+    const rotateForm=root.locator(':scope > form').filter({has:current.getByRole('button',{name:rotate,exact:true})});
+    const replacePanel=root.locator(':scope > details');
+    return {rotateForm,replacePanel,deadline:root.locator(':scope > p > time')};
+  }
+  async function deliver(current,label,id) {
+    const dialog=current.getByRole('dialog');
+    const input=dialog.getByLabel(label,{exact:true});
+    await expect(input).toBeVisible();
+    const result={id,secret:await input.inputValue()};
+    await dialog.getByRole('button',{name:'Done',exact:true}).click();
+    return result;
+  }
+  const auditCount=async(kind,id)=>(await ok(page,base)).events.filter(event=>
+    event.action.startsWith('secret.')&&event.target===kind+'/'+id).length;
+
+  let confirmedResource;
+  try {
+    await peer.goto(invite.url);
+    await peer.getByLabel('New password').fill(password);
+    await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
+    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await page.reload();
+    for(const current of [page,peer]){
+      await current.getByRole('button',{name:'Rotation A',exact:true}).click();
+      await expect(current.locator('.page-heading')).toContainText('Rotation A');
+    }
+
+    for(const [kind,registration,label,authenticate,valid] of [
+      ['website',main,'Client secret',credential=>unsupported(primary,credential),validClient],
+      ['mcp-client',client,'MCP client secret',credential=>unsupported(primary,credential),validClient],
+      ['mcp-resource',resource,'Resource secret',introspect,[200,{active:false}]],
+    ]){
+      const section=kind==='website'?'Applications':'MCP resources';
+      for(const current of [page,peer]) await current.getByRole('button',{name:section,exact:true}).click();
+      const a=controls(page,kind);
+      const b=controls(peer,kind);
+      const before=await auditCount(kind,registration.id);
+      await b.rotateForm.getByRole('checkbox',{name:confirmRotate}).check();
+      await a.rotateForm.getByRole('checkbox',{name:confirmRotate}).check();
+      await a.rotateForm.getByRole('button',{name:rotate,exact:true}).click();
+      await deliver(page,label,registration.id);
+      const deadline=await a.deadline.getAttribute('datetime');
+      await b.rotateForm.getByRole('button',{name:rotate,exact:true}).click();
+      await expect(b.rotateForm).toHaveCount(0);
+      await expect(b.deadline).toHaveAttribute('datetime',deadline);
+      await expect(conflict).toBeVisible();
+      await expect(peer.getByRole('dialog')).toHaveCount(0);
+      expect(await auditCount(kind,registration.id)).toBe(before+1);
+
+      if(kind==='website'){
+        await selectProject(peer,other,'Rotation B');
+        await expect(conflict).toHaveCount(0);
+        await selectProject(peer,project,'Rotation A');
+        await peer.getByRole('button',{name:section,exact:true}).click();
+        await expect(conflict).toHaveCount(0);
+      }
+      for(const controls of [a,b]){
+        await controls.replacePanel.getByText(showReplace,{exact:true}).click();
+        await controls.replacePanel.getByRole('checkbox',{name:confirmReplace}).check();
+      }
+      await a.replacePanel.getByRole('button',{name:replace,exact:true}).click();
+      const fromA=await deliver(page,label,registration.id);
+      expect(await authenticate(fromA)).toEqual(valid);
+      await b.replacePanel.getByRole('button',{name:replace,exact:true}).click();
+      await expect(conflict).toBeVisible();
+      await expect(b.deadline).toHaveAttribute('datetime',deadline);
+      await expect(b.replacePanel).not.toHaveAttribute('open','');
+      await b.replacePanel.getByText(showReplace,{exact:true}).click();
+      const confirmation=b.replacePanel.getByRole('checkbox',{name:confirmReplace});
+      await expect(confirmation).not.toBeChecked();
+      await b.replacePanel.getByRole('button',{name:replace,exact:true}).click();
+      await expect(peer.getByRole('dialog')).toHaveCount(0);
+      expect(await auditCount(kind,registration.id)).toBe(before+2);
+      expect(await authenticate(fromA)).toEqual(valid);
+
+      await confirmation.check();
+      await b.replacePanel.getByRole('button',{name:replace,exact:true}).click();
+      const fromB=await deliver(peer,label,registration.id);
+      await expect(conflict).toHaveCount(0);
+      await expect(b.deadline).toHaveAttribute('datetime',deadline);
+      expect(await auditCount(kind,registration.id)).toBe(before+3);
+      expect(await authenticate(fromA)).toEqual(invalidClient);
+      expect(await authenticate(fromB)).toEqual(valid);
+      if(kind==='mcp-resource') confirmedResource=fromB;
+    }
+  } finally {
+    await peer.context().close();
+  }
+  return confirmedResource;
+}

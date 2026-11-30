@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { Form } from './shared';
 
 export type SecretState = {
@@ -26,7 +27,7 @@ export function SecretRotation({object,kind,active,zh,change}:{
   const perform=(operation:SecretChange['operation'])=>
     change(object.name,{kind,id:object.id,revision:object.secret_revision,operation});
 
-  return <>
+  return <Fragment key={object.secret_revision}>
     {expiry && <p>{t('Previous secret expires','旧密钥到期时间')}{' '}
       <time dateTime={expiry}>{new Date(expiry).toLocaleString(zh?'zh-CN':'en',{dateStyle:'medium',timeStyle:'long'})}</time>
     </p>}
@@ -47,5 +48,5 @@ export function SecretRotation({object,kind,active,zh,change}:{
       <label className="check"><input required type="checkbox"/>
         {t('Issue a new secret and keep accepting the previous one for 24 hours.','签发新密钥，并继续接受旧密钥 24 小时。')}</label>
     </Form>)}
-  </>;
+  </Fragment>;
 }
