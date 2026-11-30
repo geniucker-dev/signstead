@@ -1,5 +1,7 @@
 # Signstead
 
+English · [简体中文](README.zh-CN.md)
+
 Signstead provides project-scoped website sign-in. This increment supports console claiming, operator-reserved and DNS-verified HTTPS project domains, member invitations, and explicitly assigned first-party OIDC websites.
 
 ## Install
