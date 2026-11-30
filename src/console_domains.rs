@@ -597,14 +597,7 @@ async fn cancel_draft(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    audit(
-        &mut tx,
-        None,
-        Some(actor),
-        "domain.draft_released",
-        &id.to_string(),
-    )
-    .await?;
+    audit_log::record_draft_release(&mut tx, actor, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

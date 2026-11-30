@@ -205,9 +205,19 @@ async fn access(
     Json(input): Json<Access>,
 ) -> Result<StatusCode> {
     let (mut tx, actor, _) = active_admin(&app, &headers, project, false).await?;
-    let (table, column, directory) = match input.kind {
-        Kind::Member => ("mcp_user_scopes", "user_id", "project_users"),
-        Kind::Group => ("mcp_group_scopes", "group_id", "project_groups"),
+    let (table, column, directory, subject_kind) = match input.kind {
+        Kind::Member => (
+            "mcp_user_scopes",
+            "user_id",
+            "project_users",
+            audit_log::ScopeSubject::Member,
+        ),
+        Kind::Group => (
+            "mcp_group_scopes",
+            "group_id",
+            "project_groups",
+            audit_log::ScopeSubject::Group,
+        ),
     };
     let exists: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM mcp_scopes s JOIN {directory} d USING(project_id)
@@ -241,16 +251,17 @@ async fn access(
         if !input.allow {
             narrow(&mut tx, project).await?;
         }
-        audit(
+        audit_log::record_scope_change(
             &mut tx,
-            Some(project),
-            Some(actor),
-            if input.allow {
-                "mcp.scope_assigned"
-            } else {
-                "mcp.scope_removed"
+            project,
+            actor,
+            input.allow,
+            audit_log::ScopeChange {
+                resource: input.resource,
+                kind: subject_kind,
+                subject: input.subject,
+                scope: &input.scope,
             },
-            &format!("{}/{}", input.resource, input.subject),
         )
         .await?;
     }

@@ -7,9 +7,7 @@ const EXPORT_LIMIT: usize = 10_000;
 // Only public identifiers and fixed object names enter the audit views.
 fn safe_target(action: &str, target: &str, project: Option<Uuid>) -> Option<String> {
     if action.starts_with("domain.") {
-        return project
-            .or_else(|| Uuid::parse_str(target).ok())
-            .map(|id| id.to_string());
+        return project.map(|id| id.to_string());
     }
     if matches!(action, "mcp.scope_assigned" | "mcp.scope_removed") {
         let (resource, rest) = target.split_once('/')?;
@@ -56,21 +54,89 @@ pub(crate) async fn record(
     action: &str,
     target: &str,
 ) -> Result<()> {
+    insert(tx, (project, project), actor, action, target, None).await
+}
+
+pub(crate) async fn record_draft_release(
+    tx: &mut Tx<'_>,
+    actor: Uuid,
+    project: Uuid,
+) -> Result<()> {
+    insert(
+        tx,
+        (None, Some(project)),
+        Some(actor),
+        "domain.draft_released",
+        "",
+        None,
+    )
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ScopeSubject {
+    Member,
+    Group,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ScopeChange<'a> {
+    pub(crate) resource: Uuid,
+    pub(crate) kind: ScopeSubject,
+    pub(crate) subject: Uuid,
+    pub(crate) scope: &'a str,
+}
+
+pub(crate) async fn record_scope_change(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    actor: Uuid,
+    assigned: bool,
+    change: ScopeChange<'_>,
+) -> Result<()> {
+    let action = if assigned {
+        "mcp.scope_assigned"
+    } else {
+        "mcp.scope_removed"
+    };
+    let target = format!("{}/{}", change.resource, change.subject);
+    insert(
+        tx,
+        (Some(project), Some(project)),
+        Some(actor),
+        action,
+        &target,
+        Some(json!(change)),
+    )
+    .await
+}
+
+async fn insert(
+    tx: &mut Tx<'_>,
+    (project, project_ref): (Option<Uuid>, Option<Uuid>),
+    actor: Option<Uuid>,
+    action: &str,
+    target: &str,
+    scope_change: Option<Value>,
+) -> Result<()> {
     let result = match action {
         "mcp.consent_denied" | "mcp.refresh_replay_revoked" => "denied",
         _ => "succeeded",
     };
     sqlx::query(
-        "INSERT INTO audit_events (id,project_id,project_ref,actor_id,action,target,result,correlation_id)
-         VALUES (gen_random_uuid(),$1,$1,$2,$3,$4,$5,
+        "INSERT INTO audit_events (id,project_id,project_ref,actor_id,action,target,result,scope_change,correlation_id)
+         VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,
            COALESCE(NULLIF(current_setting('signstead.audit_correlation',true),''),
                     set_config('signstead.audit_correlation',gen_random_uuid()::text,true))::uuid)",
     )
     .bind(project)
+    .bind(project_ref)
     .bind(actor)
     .bind(action)
-    .bind(safe_target(action, target, project).unwrap_or_default())
+    .bind(safe_target(action, target, project_ref).unwrap_or_default())
     .bind(result)
+    .bind(scope_change)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -130,6 +196,7 @@ struct Event {
     at: String,
     result: Option<String>,
     correlation_id: Option<Uuid>,
+    scope_change: Option<Value>,
 }
 
 async fn events(
@@ -141,7 +208,7 @@ async fn events(
     let mut rows: Vec<Event> = sqlx::query_as(
         "SELECT a.id,a.project_ref AS project_id,a.action,a.target,
           COALESCE(c.email,u.email,a.actor_id::text) AS actor,to_jsonb(a.created_at)#>>'{}' AS at,
-          a.result,a.correlation_id
+          a.result,a.correlation_id,a.scope_change
          FROM audit_events a
          LEFT JOIN console_users c ON c.id=a.actor_id
          LEFT JOIN project_users u ON u.project_id=a.project_id AND u.id=a.actor_id
