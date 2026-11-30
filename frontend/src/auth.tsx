@@ -13,7 +13,8 @@ const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
 type Authorization = {status:'login'|'ready'|'denied'; email?:string; client:string};
-type Account = { id: string; email: string; apps: { id: string; name: string; login_uri: string }[]; connections: McpConnection[] };
+type Profile = {display_name:string;username:string;revision:string};
+type Account = { id: string; email: string; profile: Profile; apps: { id: string; name: string; login_uri: string }[]; connections: McpConnection[] };
 
 function Auth() {
   const { t, zh, switcher } = useLanguage();
@@ -29,6 +30,8 @@ function Auth() {
   const [member, setMember] = useState<Account>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [profileChanged,setProfileChanged]=useState<unknown>();
+  const [profileSaved,setProfileSaved]=useState<{account:string;revision:string}>();
   const memberVersion = useRef(0);
   const disconnectLock = useRef(false);
 
@@ -48,6 +51,19 @@ function Auth() {
       }
       setError(error);
     }
+  }
+
+  async function saveProfile(account: Account,fields: Record<string,string>) {
+    setProfileChanged(undefined);
+    setProfileSaved(undefined);
+    try {
+      const updated=await api<Profile>(base+'/profile',{...fields,account_id:account.id,revision:account.profile.revision});
+      setProfileSaved({account:account.id,revision:updated.revision});
+    } catch (error) {
+      if (!(error instanceof ApiError) || !['profile_account_changed','profile_changed','authentication_required'].includes(error.message)) throw error;
+      setProfileChanged(error);
+    }
+    await readMember();
   }
 
   async function disconnectMember(accountId: string, id: string) {
@@ -179,6 +195,19 @@ function Auth() {
       {member && securityPage && <><a href="/account">{t('Back to your account','返回账号')}</a><AccountSecurity base={base} zh={zh}/></>}
       {member && !securityPage && <>
         <p>{member.email}</p>
+        <h2>{t('Profile','个人资料')}</h2>
+        <p>{t('Share these details with websites that request your profile. Sign in with your email.',
+          '请求个人资料的网站可以读取这些信息。请继续使用邮箱登录。')}</p>
+        {Boolean(profileChanged) && <p role="alert">{message(profileChanged,zh)}</p>}
+        {profileSaved?.account===member.id&&profileSaved.revision===member.profile.revision &&
+          <p role="status">{t('Profile saved.','个人资料已保存。')}</p>}
+        <Form key={member.id+'/'+member.profile.revision} zh={zh} submit={t('Save profile','保存个人资料')}
+          action={fields=>saveProfile(member,fields)}>
+          <Field name="display_name" label={t('Display name','显示名')} initial={member.profile.display_name} maxLength={100}/>
+          <Field name="username" label={t('Username','用户名')} initial={member.profile.username} minLength={3} maxLength={48}/>
+          <p>{t('Use 3–48 letters, numbers, periods, underscores or hyphens. Start and end with a letter or number.',
+            '使用 3–48 个英文字母、数字、句点、下划线或连字符，以字母或数字开头和结尾。')}</p>
+        </Form>
         <p><a href="/account/security">{t('Account security','账号安全')}</a></p>
         <h2>{t('Assigned websites','已分配的网站')}</h2>
         {member.apps.length ? <ul className="rows">{member.apps.map(app => <li key={app.id}><a href={app.login_uri}>{app.name}</a></li>)}</ul>

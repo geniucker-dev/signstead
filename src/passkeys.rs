@@ -294,9 +294,17 @@ async fn register_start(
     if existing.len() >= MAX_KEYS {
         return Err(Error::bad("passkey_limit"));
     }
+    let display_name = match scope.project() {
+        Some(project) => {
+            project_profile::read(&mut tx, project, user)
+                .await?
+                .display_name
+        }
+        None => email.clone(),
+    };
     let (options, state) = scope
         .webauthn(&app)?
-        .start_passkey_registration(user, &email, &email, Some(existing))
+        .start_passkey_registration(user, &email, &display_name, Some(existing))
         .map_err(|_| Error::internal())?;
     let mut options = serde_json::to_value(options).map_err(json_error)?;
     // Require discoverable credentials in the browser while retaining the

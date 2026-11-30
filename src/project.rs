@@ -18,6 +18,7 @@ pub fn router() -> Router<App> {
         .route("/api/project/login", post(login))
         .route("/api/project/logout", post(logout))
         .route("/api/project/account", get(account))
+        .route("/api/project/profile", post(project_profile::update))
 }
 
 pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> Result<Response> {
@@ -393,9 +394,10 @@ async fn account(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let profile = project_profile::read(&mut tx, project.id, id).await?;
     let connections = mcp::member_connections(&mut tx, project.id, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"id":id,"email":email,"apps":apps,"connections":connections}),
+        json!({"id":id,"email":email,"profile":profile,"apps":apps,"connections":connections}),
     ))
 }

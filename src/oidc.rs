@@ -837,8 +837,17 @@ async fn userinfo(
         return Ok(invalid());
     };
     let mut tx = project::active(&app, &project).await?;
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT t.user_id,t.scope,u.email FROM access_tokens t
+    #[derive(sqlx::FromRow)]
+    struct UserInfo {
+        user_id: Uuid,
+        scope: String,
+        email: String,
+        display_name: String,
+        username: String,
+    }
+    let row: Option<UserInfo> = sqlx::query_as(
+        "SELECT t.user_id,t.scope,u.email,COALESCE(u.display_name,'member-' || u.id::text) AS display_name,
+         COALESCE(u.username,'member-' || u.id::text) AS username FROM access_tokens t
         JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
         JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
 
@@ -852,14 +861,20 @@ async fn userinfo(
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    let Some((user, scope, email)) = row else {
+    let Some(UserInfo {
+        user_id,
+        scope,
+        email,
+        display_name,
+        username,
+    }) = row
+    else {
         return Ok(invalid());
     };
-    let mut claims = json!({"sub":user});
+    let mut claims = json!({"sub":user_id});
     if scope.split(' ').any(|s| s == "profile") {
-        let username = format!("member-{user}");
         claims["preferred_username"] = json!(username);
-        claims["name"] = json!(username);
+        claims["name"] = json!(display_name);
     }
     if scope.split(' ').any(|s| s == "email") {
         claims["email"] = json!(email);

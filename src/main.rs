@@ -6,6 +6,7 @@ mod member_management;
 mod oidc;
 mod passkeys;
 mod project;
+mod project_profile;
 mod project_recovery;
 mod runtime_recovery;
 mod secret_rotation;
