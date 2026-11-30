@@ -139,7 +139,7 @@ impl Target {
                 )?;
                 options = options
                     .ssl_mode(PgSslMode::VerifyFull)
-                    .ssl_root_cert(ca)
+                    .ssl_root_cert_exclusive(ca)
                     .password(&password);
                 Ok(options)
             }

@@ -1,0 +1,270 @@
+--- a/vendor/sqlx-core-0.8.6/src/net/tls/mod.rs
++++ b/vendor/sqlx-core-0.8.6/src/net/tls/mod.rs
+@@ -1,3 +1,4 @@
++// Signstead adds a per-connection TLS root policy.
+ #![allow(dead_code)]
+ 
+ use std::path::PathBuf;
+@@ -7,6 +8,9 @@
+ use crate::net::Socket;
+ 
+ #[cfg(feature = "_tls-rustls")]
++mod root_store;
++
++#[cfg(feature = "_tls-rustls")]
+ mod tls_rustls;
+ 
+ #[cfg(feature = "_tls-native-tls")]
+@@ -66,6 +70,13 @@
+     pub client_key_path: Option<&'a CertificateInput>,
+ }
+ 
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub enum RootCertPolicy {
++    #[default]
++    DefaultPlusCustom,
++    CustomOnly,
++}
++
+ pub async fn handshake<S, Ws>(
+     socket: S,
+     config: TlsConfig<'_>,
+@@ -75,6 +86,37 @@
+     S: Socket,
+     Ws: WithSocket,
+ {
++    handshake_with_policy(
++        socket,
++        config,
++        RootCertPolicy::DefaultPlusCustom,
++        with_socket,
++    )
++    .await
++}
++
++pub async fn handshake_with_policy<S, Ws>(
++    socket: S,
++    config: TlsConfig<'_>,
++    root_policy: RootCertPolicy,
++    with_socket: Ws,
++) -> crate::Result<Ws::Output>
++where
++    S: Socket,
++    Ws: WithSocket,
++{
++    if root_policy == RootCertPolicy::CustomOnly
++        && (!cfg!(all(
++            feature = "_tls-rustls",
++            not(feature = "_tls-native-tls")
++        )) || config.accept_invalid_certs
++            || config.accept_invalid_hostnames)
++    {
++        return Err(Error::tls(
++            "Exclusive TLS roots require rustls with full verification",
++        ));
++    }
++
+     #[cfg(feature = "_tls-native-tls")]
+     return Ok(with_socket
+         .with_socket(tls_native_tls::handshake(socket, config).await?)
+@@ -82,7 +124,7 @@
+ 
+     #[cfg(all(feature = "_tls-rustls", not(feature = "_tls-native-tls")))]
+     return Ok(with_socket
+-        .with_socket(tls_rustls::handshake(socket, config).await?)
++        .with_socket(tls_rustls::handshake(socket, config, root_policy).await?)
+         .await);
+ 
+     #[cfg(not(any(feature = "_tls-native-tls", feature = "_tls-rustls")))]
+--- /dev/null
++++ b/vendor/sqlx-core-0.8.6/src/net/tls/root_store.rs
+@@ -0,0 +1,31 @@
++// Signstead selects the trust store for each connection.
++use crate::error::Error;
++use crate::net::tls::{CertificateInput, RootCertPolicy};
++use rustls::{
++    RootCertStore,
++    pki_types::{CertificateDer, pem::PemObject},
++};
++
++pub(super) fn root_store(
++    custom: Option<(&CertificateInput, &[u8])>,
++    policy: RootCertPolicy,
++    default_roots: impl FnOnce() -> RootCertStore,
++) -> Result<RootCertStore, Error> {
++    let mut roots = match policy {
++        RootCertPolicy::DefaultPlusCustom => default_roots(),
++        RootCertPolicy::CustomOnly => RootCertStore::empty(),
++    };
++    if let Some((ca, data)) = custom {
++        for result in CertificateDer::pem_slice_iter(data) {
++            let cert =
++                result.map_err(|_| Error::Tls(format!("Invalid certificate {ca}").into()))?;
++            roots.add(cert).map_err(|error| Error::Tls(error.into()))?;
++        }
++    }
++    if policy == RootCertPolicy::CustomOnly && roots.is_empty() {
++        return Err(Error::Tls(
++            "Exclusive TLS roots require at least one explicit CA certificate".into(),
++        ));
++    }
++    Ok(roots)
++}
+--- a/vendor/sqlx-core-0.8.6/src/net/tls/tls_rustls.rs
++++ b/vendor/sqlx-core-0.8.6/src/net/tls/tls_rustls.rs
+@@ -1,3 +1,4 @@
++// Signstead adds exclusive selection of an explicit TLS root file.
+ use futures_util::future;
+ use std::io::{self, Read, Write};
+ use std::sync::Arc;
+@@ -19,7 +20,7 @@
+ use crate::error::Error;
+ use crate::io::ReadBuf;
+ use crate::net::tls::util::StdSocket;
+-use crate::net::tls::TlsConfig;
++use crate::net::tls::{root_store::root_store, RootCertPolicy, TlsConfig};
+ use crate::net::Socket;
+ 
+ pub struct RustlsSocket<S: Socket> {
+@@ -87,7 +88,11 @@
+     }
+ }
+ 
+-pub async fn handshake<S>(socket: S, tls_config: TlsConfig<'_>) -> Result<RustlsSocket<S>, Error>
++pub async fn handshake<S>(
++    socket: S,
++    tls_config: TlsConfig<'_>,
++    root_policy: RootCertPolicy,
++) -> Result<RustlsSocket<S>, Error>
+ where
+     S: Socket,
+ {
+@@ -137,22 +142,21 @@
+                 .with_no_client_auth()
+         }
+     } else {
+-        #[cfg(any(feature = "_tls-rustls-aws-lc-rs", feature = "_tls-rustls-ring-webpki"))]
+-        let mut cert_store = certs_from_webpki();
+-        #[cfg(feature = "_tls-rustls-ring-native-roots")]
+-        let mut cert_store = certs_from_native_store();
+-
+-        if let Some(ca) = tls_config.root_cert_path {
+-            let data = ca.data().await?;
+-
+-            for result in CertificateDer::pem_slice_iter(&data) {
+-                let Ok(cert) = result else {
+-                    return Err(Error::Tls(format!("Invalid certificate {ca}").into()));
+-                };
+-
+-                cert_store.add(cert).map_err(|err| Error::Tls(err.into()))?;
+-            }
+-        }
++        let ca = match tls_config.root_cert_path {
++            Some(input) => Some((input, input.data().await?)),
++            None => None,
++        };
++        let cert_store = root_store(
++            ca.as_ref().map(|(input, data)| (*input, data.as_slice())),
++            root_policy,
++            || {
++                #[cfg(any(feature = "_tls-rustls-aws-lc-rs", feature = "_tls-rustls-ring-webpki"))]
++                let store = certs_from_webpki();
++                #[cfg(feature = "_tls-rustls-ring-native-roots")]
++                let store = certs_from_native_store();
++                store
++            },
++        )?;
+ 
+         if tls_config.accept_invalid_hostnames {
+             let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))
+--- a/vendor/sqlx-postgres-0.8.6/src/connection/tls.rs
++++ b/vendor/sqlx-postgres-0.8.6/src/connection/tls.rs
+@@ -1,5 +1,6 @@
++// Signstead carries the selected root policy through each PostgreSQL handshake.
+ use crate::error::Error;
+-use crate::net::tls::{self, TlsConfig};
++use crate::net::tls::{self, RootCertPolicy, TlsConfig};
+ use crate::net::{Socket, SocketIntoBox, WithSocket};
+ 
+ use crate::message::SslRequest;
+@@ -19,6 +20,13 @@
+     mut socket: S,
+     options: &PgConnectOptions,
+ ) -> Result<Box<dyn Socket>, Error> {
++    if options.ssl_root_cert_policy == RootCertPolicy::CustomOnly
++        && !matches!(options.ssl_mode, PgSslMode::VerifyFull)
++    {
++        return Err(Error::Configuration(
++            "Exclusive PostgreSQL TLS roots require VerifyFull".into(),
++        ));
++    }
+     // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
+     match options.ssl_mode {
+         // FIXME: Implement ALLOW
+@@ -60,7 +68,7 @@
+         client_key_path: options.ssl_client_key.as_ref(),
+     };
+ 
+-    tls::handshake(socket, config, SocketIntoBox).await
++    tls::handshake_with_policy(socket, config, options.ssl_root_cert_policy, SocketIntoBox).await
+ }
+ 
+ async fn request_upgrade(
+--- a/vendor/sqlx-postgres-0.8.6/src/options/mod.rs
++++ b/vendor/sqlx-postgres-0.8.6/src/options/mod.rs
+@@ -1,3 +1,4 @@
++// Signstead adds a connection option for exclusive TLS roots.
+ use std::borrow::Cow;
+ use std::env::var;
+ use std::fmt::{Display, Write};
+@@ -5,7 +6,10 @@
+ 
+ pub use ssl_mode::PgSslMode;
+ 
+-use crate::{connection::LogSettings, net::tls::CertificateInput};
++use crate::{
++    connection::LogSettings,
++    net::tls::{CertificateInput, RootCertPolicy},
++};
+ 
+ mod connect;
+ mod parse;
+@@ -23,6 +27,7 @@
+     pub(crate) database: Option<String>,
+     pub(crate) ssl_mode: PgSslMode,
+     pub(crate) ssl_root_cert: Option<CertificateInput>,
++    pub(crate) ssl_root_cert_policy: RootCertPolicy,
+     pub(crate) ssl_client_cert: Option<CertificateInput>,
+     pub(crate) ssl_client_key: Option<CertificateInput>,
+     pub(crate) statement_cache_capacity: usize,
+@@ -76,6 +81,7 @@
+             password: var("PGPASSWORD").ok(),
+             database,
+             ssl_root_cert: var("PGSSLROOTCERT").ok().map(CertificateInput::from),
++            ssl_root_cert_policy: RootCertPolicy::DefaultPlusCustom,
+             ssl_client_cert: var("PGSSLCERT").ok().map(CertificateInput::from),
+             // As of writing, the implementation of `From<String>` only looks for
+             // `-----BEGIN CERTIFICATE-----` and so will not attempt to parse
+@@ -233,6 +239,14 @@
+     /// ```
+     pub fn ssl_root_cert(mut self, cert: impl AsRef<Path>) -> Self {
+         self.ssl_root_cert = Some(CertificateInput::File(cert.as_ref().to_path_buf()));
++        self.ssl_root_cert_policy = RootCertPolicy::DefaultPlusCustom;
++        self
++    }
++
++    /// Use only the CA certificates in this file. Requires rustls and `VerifyFull`.
++    pub fn ssl_root_cert_exclusive(mut self, cert: impl AsRef<Path>) -> Self {
++        self.ssl_root_cert = Some(CertificateInput::File(cert.as_ref().to_path_buf()));
++        self.ssl_root_cert_policy = RootCertPolicy::CustomOnly;
+         self
+     }
+ 
+@@ -333,6 +347,7 @@
+     /// ```
+     pub fn ssl_root_cert_from_pem(mut self, pem_certificate: Vec<u8>) -> Self {
+         self.ssl_root_cert = Some(CertificateInput::Inline(pem_certificate));
++        self.ssl_root_cert_policy = RootCertPolicy::DefaultPlusCustom;
+         self
+     }
+ 
