@@ -57,6 +57,25 @@ export function simulatedFocus(page) {
   return page.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
 }
 
+export async function hideUnfocusedWindow(page) {
+  await page.evaluate(()=>Object.defineProperty(document,'hasFocus',{
+    configurable:true, value:()=>false
+  }));
+  await simulatedVisibility(page,true);
+}
+
+export async function focusAndVerifyDelivery(page,statusPath,label,original,sawNoValue) {
+  const current=await holdConsoleCall(page,statusPath);
+  await page.evaluate(()=>{
+    delete document.hasFocus;
+    window.dispatchEvent(new FocusEvent('focus'));
+  });
+  expect((await current.captured).status).toBe(200);
+  await sawNoValue();
+  await current.release();
+  await expect(page.getByRole('dialog').getByLabel(label)).toHaveValue(original);
+}
+
 export function simulatedVisibility(page, hidden) {
   return page.evaluate(hidden=>{
     if (hidden) Object.defineProperty(document,'hidden',{value:true,configurable:true});

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect } from '@playwright/test';
-import {holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
+import {focusAndVerifyDelivery,hideUnfocusedWindow,holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
 
 const base='/api/console';
 const rolePath=(id, operation) => [base+'/administrators/'+id+'/access', operation];
@@ -149,8 +149,18 @@ async function checkInstanceDelivery({page,browser,email,password}) {
     await stale.getByRole('button',{name:'Discard delivery'}).click();
     await stale.getByRole('button',{name:'Projects',exact:true}).click();
     await stale.getByRole('button',{name:'Administrators',exact:true}).click();
+    const pendingInvite=await holdConsoleCall(stale,base+'/administrators/invite','POST');
     await issue('next-instance-delivery@example.test');
-    const currentValue=await dialog.getByLabel(label).inputValue();
+    const currentValue=(await pendingInvite.captured).body.url;
+    const sawNoPendingValue=await observeCredential(stale,label);
+    await hideUnfocusedWindow(stale);
+    await simulatedVisibility(stale,false);
+    const backgroundCheck=await holdConsoleCall(stale,status);
+    await pendingInvite.release();
+    expect((await backgroundCheck.captured).status).toBe(200);
+    await backgroundCheck.release();
+    await sawNoPendingValue();
+    await focusAndVerifyDelivery(stale,status,label,currentValue,sawNoPendingValue);
     await post.release();
     await expect(dialog.getByLabel(label)).toHaveValue(currentValue);
     await dialog.getByRole('button',{name:'Done'}).click();
@@ -270,11 +280,20 @@ export async function exerciseDelegation({page,browser,email,consolePassword,mem
     'Create invitation','Invitation link');
   await retained.dialog.getByRole('button',{name:'Retry access check'}).click();
   await expect(retained.dialog.getByLabel('Invitation link')).toHaveValue(retained.receipt.links[0].url);
+  const statusPath=base+'/projects/'+personal+'/delivery-status';
+  await hideUnfocusedWindow(deliveryTab);
+  await expect(retained.dialog.getByLabel('Invitation link')).toHaveCount(0);
+  const sawNoRetainedValue=await observeCredential(deliveryTab,'Invitation link');
+  const backgroundPoll=await holdConsoleCall(deliveryTab,statusPath);
+  await simulatedVisibility(deliveryTab,false);
+  expect((await backgroundPoll.captured).status).toBe(200);
+  await backgroundPoll.release();
+  await sawNoRetainedValue();
+  await focusAndVerifyDelivery(deliveryTab,statusPath,'Invitation link',retained.receipt.links[0].url,sawNoRetainedValue);
   await retained.dialog.getByRole('button',{name:'Done'}).click();
   retained.finish();
   await deliveryTab.getByLabel('Member email').fill('revoked-delivery@example.test');
   const invitationPath=base+'/projects/'+personal+'/invite';
-  const statusPath=base+'/projects/'+personal+'/delivery-status';
   const posted=deliveryTab.waitForResponse(r=>new URL(r.url()).pathname===invitationPath && r.request().method()==='POST');
   await deliveryTab.getByRole('button',{name:'Create invitation'}).click();
   expect((await posted).status()).toBe(200);
@@ -282,7 +301,7 @@ export async function exerciseDelegation({page,browser,email,consolePassword,mem
   await expect(dialog.getByLabel('Invitation link')).toBeVisible();
   const oldPoll=await holdConsoleCall(deliveryTab,statusPath);
   expect((await oldPoll.captured).status).toBe(200);
-  await simulatedVisibility(deliveryTab,true);
+  await hideUnfocusedWindow(deliveryTab);
   await expect(dialog.getByLabel('Invitation link')).toHaveCount(0);
   const neverRevealed=await observeCredential(deliveryTab,'Invitation link');
   const row=page.locator('li').filter({has:page.getByRole('heading',{name:delegate.email,exact:true})});

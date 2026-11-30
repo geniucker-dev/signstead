@@ -4,13 +4,17 @@ import { api, ApiError, Delivery } from './shared';
 export type DeliverySession = {email:string;current_session_id:string};
 export type DeliveryAttempt = {id:number; isCurrent:()=>boolean; close:()=>void};
 
+function windowIsFocused() {
+  return !document.hidden && document.hasFocus();
+}
+
 export function ReviewedDelivery({path,session,attempt,issued,requiresActive=false,title,children,zh,close,lose}:{
   path:string;session:DeliverySession;attempt:DeliveryAttempt;issued:boolean;requiresActive?:boolean;
   title:string;children:ReactNode;zh:boolean;close:()=>void;lose:(error:unknown)=>void;
 }) {
   const [phase,setPhase]=useState<'checking'|'ready'|'unavailable'>('checking');
   const [retry,setRetry]=useState(0);
-  const away=useRef(document.hidden || !document.hasFocus());
+  const away=useRef(!windowIsFocused());
   const t=(en:string,cn:string)=>zh?cn:en;
   useEffect(()=>{
     let generation=0;
@@ -36,7 +40,7 @@ export function ReviewedDelivery({path,session,attempt,issued,requiresActive=fal
           lose(new ApiError(409,'security_session_changed'));
         } else if (requiresActive && current.state!=='active') {
           lose(new ApiError(409,'delivery_project_inactive'));
-        } else if (!away.current && !document.hidden && !unavailable) setPhase('ready');
+        } else if (!away.current && windowIsFocused() && !unavailable) setPhase('ready');
       } catch (error) {
         if (!isCurrent()) return;
         if (error instanceof ApiError && error.status<500) lose(error);
@@ -53,22 +57,25 @@ export function ReviewedDelivery({path,session,attempt,issued,requiresActive=fal
       invalidate();
       if (!unavailable) setPhase('checking');
     };
-    const focus=()=>{
-      if (document.hidden) return;
+    const checkForeground=()=>{
+      if (!windowIsFocused()) {
+        background();
+        return;
+      }
       away.current=false;
       void check(true);
     };
-    const visibility=()=>document.hidden ? background() : focus();
     const timer=issued ? window.setInterval(()=>void check(),2000) : undefined;
-    window.addEventListener('focus',focus);
+    window.addEventListener('focus',checkForeground);
     window.addEventListener('blur',background);
-    document.addEventListener('visibilitychange',visibility);
+    document.addEventListener('visibilitychange',checkForeground);
+    if (!windowIsFocused()) background();
     void check();
     return ()=>{
       invalidate();
-      window.removeEventListener('focus',focus);
+      window.removeEventListener('focus',checkForeground);
       window.removeEventListener('blur',background);
-      document.removeEventListener('visibilitychange',visibility);
+      document.removeEventListener('visibilitychange',checkForeground);
       window.clearInterval(timer);
     };
   },[path,session.email,session.current_session_id,attempt,issued,requiresActive,retry]);
@@ -76,7 +83,7 @@ export function ReviewedDelivery({path,session,attempt,issued,requiresActive=fal
     <p role="status">{t('Waiting for the issuance response…','正在等待签发结果…')}</p>
     <button type="button" className="secondary" onClick={close}>{t('Discard delivery','放弃交付')}</button>
   </section>;
-  const ready=phase==='ready' && !document.hidden && attempt.isCurrent();
+  const ready=phase==='ready' && !away.current && windowIsFocused() && attempt.isCurrent();
   return <Delivery title={ready?title:t('Issued, awaiting verification','已签发，等待核对')}
     close={close} closeLabel={ready?t('Done','完成'):t('Discard delivery','放弃交付')}>
     {ready ? children : phase!=='unavailable'
