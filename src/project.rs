@@ -300,7 +300,7 @@ async fn login(
     issue(tx, &headers, project.id, id).await
 }
 
-async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -> Result<()> {
+pub(crate) async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -> Result<()> {
     if let Some(value) = security::cookie(headers, COOKIE) {
         sqlx::query("DELETE FROM project_sessions WHERE project_id=$1 AND digest=$2")
             .bind(project)

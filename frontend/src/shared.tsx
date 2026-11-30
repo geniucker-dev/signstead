@@ -56,6 +56,7 @@ export const errorText: Record<string, [string, string]> = {
   invalid_authorization: ['This website sign-in request expired or was already used. Start again from the website.', '此网站登录请求已过期或已使用，请从网站重新发起登录。'],
   already_claimed: ['This installation has already been claimed.', '此实例已被认领。'],
   group_name_taken: ['This project already has a group with that name.', '此项目已有同名用户组。'],
+  mcp_resource_already_registered: ['This resource URI is already registered in this project.', '此资源 URI 已在本项目登记。'],
   already_exists: ['This login host is already reserved.', '该登录域名已被占用。'],
   already_member: ['This person is already a member.', '此账号已是成员。'],
   invalid_claim: ['This claim link has expired or is invalid.', '此认领链接已过期或无效。'],

@@ -19,7 +19,7 @@ type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
 type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; invites:Invitation[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client' };
+type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client'; token_endpoint_auth_method?:string };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -683,6 +683,8 @@ function Console() {
         <CopyCredential zh={zh} label={credential.recovery?t('Recovery link','恢复链接'):t('Invitation link','邀请链接')} value={credential.url}/></>
         : <><p>{t('Copy this secret now. It is shown once.','请立即复制此密钥。它仅显示一次。')}</p>
           <dl><dt>{credential.kind==='mcp-resource'?t('Resource ID','资源 ID'):t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
+          {credential.token_endpoint_auth_method&&<dl><dt>{t('Token authentication method','令牌认证方式')}</dt>
+            <dd data-token-authentication={credential.token_endpoint_auth_method}>{credential.token_endpoint_auth_method}</dd></dl>}
           <CopyCredential zh={zh} label={credential.kind==='mcp-resource'?t('Resource secret','资源密钥'):
             credential.kind==='mcp-client'?t('MCP client secret','MCP 客户端密钥'):t('Client secret','客户端密钥')} value={credential.secret}/></>}
     </Delivery>}

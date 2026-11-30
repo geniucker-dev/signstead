@@ -22,9 +22,9 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)))
         FROM mcp_resources r WHERE r.project_id=$1 ORDER BY r.name,r.id").bind(id).fetch_all(&mut **tx).await?;
     let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,'resource_id',c.resource_id,
-        'enabled',c.enabled,'allow_offline',c.allow_offline,'redirect_uri',c.redirect_uri,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
+        'enabled',c.enabled,'token_endpoint_auth_method',$2::text,'allow_offline',c.allow_offline,'redirect_uri',c.redirect_uri,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
         WHERE (s.project_id,s.client_id)=(c.project_id,c.id) ORDER BY s.scope))
-        FROM mcp_clients c WHERE c.project_id=$1 ORDER BY c.name,c.id").bind(id).fetch_all(&mut **tx).await?;
+        FROM mcp_clients c WHERE c.project_id=$1 ORDER BY c.name,c.id").bind(id).bind(TOKEN_AUTH_METHOD).fetch_all(&mut **tx).await?;
     let sources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,
         'kind','member','subject',user_id) FROM mcp_user_scopes WHERE project_id=$1
         UNION ALL SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,'kind','group','subject',group_id)
@@ -84,8 +84,9 @@ async fn resource(
     }
     let id = Uuid::new_v4();
     let secret = token();
-    sqlx::query(
-        "INSERT INTO mcp_resources (project_id,id,name,uri,secret_digest) VALUES ($1,$2,$3,$4,$5)",
+    let registered = sqlx::query(
+        "INSERT INTO mcp_resources (project_id,id,name,uri,secret_digest) VALUES ($1,$2,$3,$4,$5)
+        ON CONFLICT (project_id,uri) DO NOTHING",
     )
     .bind(project)
     .bind(id)
@@ -94,6 +95,9 @@ async fn resource(
     .bind(digest(&secret))
     .execute(&mut *tx)
     .await?;
+    if registered.rows_affected() == 0 {
+        return Err(Error::conflict("mcp_resource_already_registered"));
+    }
     for scope in input.scopes {
         sqlx::query("INSERT INTO mcp_scopes (project_id,resource_id,scope,description) VALUES ($1,$2,$3,$4)")
             .bind(project).bind(id).bind(scope.scope).bind(scope.description.trim()).execute(&mut *tx).await?;
@@ -171,7 +175,9 @@ async fn client(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({"id":id,"secret":secret,"kind":"mcp-client"})))
+    Ok(Json(
+        json!({"id":id,"secret":secret,"kind":"mcp-client","token_endpoint_auth_method":TOKEN_AUTH_METHOD}),
+    ))
 }
 
 #[derive(Deserialize, Clone, Copy)]

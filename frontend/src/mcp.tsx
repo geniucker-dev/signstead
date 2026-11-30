@@ -5,7 +5,7 @@ import { PasskeyLogin } from './passkeys';
 const projectApi='/api/project';
 type Scope={scope:string;description:string};
 type Resource={id:string;name:string;uri:string;enabled:boolean;scopes:Scope[]};
-type Client={id:string;name:string;resource_id:string;enabled:boolean;allow_offline:boolean;redirect_uri:string;scopes:string[]};
+type Client={id:string;name:string;resource_id:string;enabled:boolean;allow_offline:boolean;token_endpoint_auth_method:string;redirect_uri:string;scopes:string[]};
 type Source={resource_id:string;scope:string;kind:'member'|'group';subject:string};
 type ManagedConnection={id:string;resource_id:string;member:string;client:string;scopes:string[];offline_until:string|null};
 export type McpConfiguration={resources:Resource[];clients:Client[];sources:Source[];connections:ManagedConnection[]};
@@ -95,6 +95,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
             <h5>{client.name}</h5>
             <dl><dt>{t('Client ID','客户端 ID')}</dt><dd>{client.id}</dd>
               <dt>{t('Exact callback','精确回调')}</dt><dd>{client.redirect_uri}</dd>
+              <dt>{t('Token authentication method','令牌认证方式')}</dt><dd><code>{client.token_endpoint_auth_method}</code></dd>
               <dt>{t('Scope ceiling','权限上限')}</dt><dd>{client.scopes.join(' · ')}</dd>
               <dt>{t('Status','状态')}</dt><dd>{client.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</dd>
               <dt>{t('Offline access requests','离线访问请求')}</dt><dd>{client.allow_offline?t('Allowed','允许'):t('Disabled','已停用')}</dd></dl>
@@ -148,7 +149,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
   </>;
 }
 
-type Consent={status:'login'|'consent'|'unavailable';client:string;resource:string;uri:string;callback:string;offline:boolean;email?:string;scopes?:Scope[]};
+type Consent={status:'login'|'consent'|'unavailable';client:string;resource:string;uri:string;callback:string;project:string;offline:boolean;email?:string;review?:string;scopes?:Scope[]};
 
 export function McpConsent() {
   const {t,zh,switcher}=useLanguage();
@@ -166,14 +167,17 @@ export function McpConsent() {
     return ()=>{live=false;};
   },[path,transaction]);
   async function decide(allow:boolean,offline=false) {
-    const response=await api<{location:string}>(path,{transaction,allow,offline});
+    const response=await api<{location:string}>(path,{transaction,allow,offline,review:request?.review});
     location.assign(response.location);
   }
   return <>
     <header className="top"><Brand/>{switcher}</header>
     <main className="center"><section className="panel auth-panel">
       <h1>{t('Connect an MCP client','连接 MCP 客户端')}</h1>
-      {Boolean(error)&&<p role="alert">{message(error,zh)}</p>}
+      {request&&<p className="context">{request.project}</p>}
+      {Boolean(error)&&<p role="alert">{error instanceof Error && error.message==='invalid_authorization'
+        ? t('This MCP request has expired or changed. Start again from the client.','此 MCP 请求已过期或发生变化，请从客户端重新发起。')
+        : message(error,zh)}</p>}
       {!request&&!error&&<p role="status">{t('Loading…','加载中…')}</p>}
       {request&&<>
         <dl>
@@ -205,6 +209,10 @@ export function McpConsent() {
             {t('Allow this client to use the listed permissions after I leave, for up to 30 days.',
               '允许此客户端在我离开后继续使用以上权限，最长 30 天。')}</label>}
         </Form>}
+        {request.review&&<Form zh={zh} secondary submit={t('Switch account','切换账号')} action={async()=>{
+          await api(projectApi+'/mcp/switch-account',{transaction,review:request.review});
+          location.reload();
+        }}/>}
         <Form zh={zh} secondary submit={t('Deny connection','拒绝连接')} action={()=>decide(false)}/>
       </>}
       <p><a href="/account">{t('Back to your account','返回账号')}</a></p>
@@ -212,7 +220,7 @@ export function McpConsent() {
   </>;
 }
 
-export type McpConnection={id:string;client:string;resource:string;uri:string;scopes:string[];offline_until:string|null};
+export type McpConnection={id:string;client:string;resource:string;uri:string;scopes:string[];offline_until:string|null;offline_status:"pending"|"active"|"ended"|null};
 
 export function McpConnections({zh,connections,disabled,disconnect}:{
   zh:boolean; connections:McpConnection[]; disabled:boolean; disconnect:(id:string)=>Promise<void>;
@@ -224,7 +232,10 @@ export function McpConnections({zh,connections,disabled,disconnect}:{
     <ul className="rows">{connections.map(connection=><li key={connection.id}>
       <h3>{connection.client}</h3><p>{connection.resource} · <code>{connection.uri}</code></p>
       <p>{connection.scopes.join(' · ')}</p>
-      {connection.offline_until&&<p>{t('This client can use these permissions while you are away until',
+      {connection.offline_status==='pending'&&<p>{t('Offline access approved. Waiting for the client to redeem the authorization code.',
+        '已同意离线访问，正在等待客户端兑换授权码。')}</p>}
+      {connection.offline_status==='ended'&&<p>{t('Offline access has ended.','离线访问已结束。')}</p>}
+      {connection.offline_status==='active'&&connection.offline_until&&<p>{t('This client can use these permissions while you are away until',
         '该客户端可在你离开后继续使用以上权限，截止时间为')}{' '}
         <time dateTime={connection.offline_until}>{new Date(connection.offline_until).toLocaleString(zh?'zh-CN':'en')}</time>.</p>}
       <Form zh={zh} secondary disabled={disabled} submit={t('Disconnect','撤销连接')}

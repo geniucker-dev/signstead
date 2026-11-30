@@ -6,10 +6,12 @@ use std::collections::BTreeSet;
 
 pub(crate) mod admin;
 mod refresh;
+const TOKEN_AUTH_METHOD: &str = "client_secret_basic";
 
 pub fn router() -> Router<App> {
     Router::new()
         .route("/api/project/mcp/consent", get(context).post(decide))
+        .route("/api/project/mcp/switch-account", post(switch_account))
         .route("/api/project/mcp/connections", post(disconnect))
         .route("/oauth/introspect", post(introspect))
         .route("/oauth/revoke", post(revoke))
@@ -263,7 +265,7 @@ async fn context(
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
     let mut response = json!({"status":"login","client":row.client_name,"resource":row.resource_name,
-        "uri":row.uri,"callback":row.callback,"offline":row.allow_offline && row.request.0.offline_requested});
+        "uri":row.uri,"callback":row.callback,"project":project.name,"offline":row.allow_offline && row.request.0.offline_requested});
     if let Some((user, session)) = session {
         if row.user_id.is_some()
             && (row.user_id != Some(user) || row.session_digest.as_ref() != Some(&session))
@@ -271,7 +273,7 @@ async fn context(
             return Err(Error::bad("invalid_authorization"));
         }
         sqlx::query("UPDATE mcp_requests SET user_id=$3,session_digest=$4 WHERE project_id=$1 AND digest=$2")
-            .bind(project.id).bind(digest(&input.transaction)).bind(user).bind(session).execute(&mut *tx).await?;
+            .bind(project.id).bind(digest(&input.transaction)).bind(user).bind(&session).execute(&mut *tx).await?;
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
                 .bind(project.id)
@@ -279,6 +281,7 @@ async fn context(
                 .fetch_one(&mut *tx)
                 .await?;
         response["email"] = json!(email);
+        response["review"] = json!(review_id(&input.transaction, &session));
         let allowed = eligible(
             &mut tx,
             project.id,
@@ -304,6 +307,7 @@ async fn context(
 #[derive(Deserialize)]
 struct Decision {
     transaction: String,
+    review: Option<String>,
     allow: bool,
     #[serde(default)]
     offline: bool,
@@ -316,20 +320,21 @@ async fn decide(
     Json(input): Json<Decision>,
 ) -> Result<Response> {
     let mut tx = project::changing_session(&app, &project).await?;
-    let session = if input.allow {
-        project::session(&mut tx, &headers, project.id).await?
-    } else {
-        None
-    };
+    let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
+    check_review(
+        &row,
+        session.as_ref(),
+        &input.transaction,
+        input.review.as_deref(),
+    )?;
     let request = row.request.0;
     if input.offline && !(input.allow && row.allow_offline && request.offline_requested) {
         return Err(Error::bad("invalid_authorization"));
     }
-    let result = if let Some((user, session)) = session {
-        if row.user_id != Some(user) || row.session_digest.as_ref() != Some(&session) {
-            return Err(Error::bad("invalid_authorization"));
-        }
+    let result = if let Some((user, session)) =
+        session.filter(|_| input.allow && row.user_id.is_some())
+    {
         if !row.enabled
             || eligible(&mut tx, project.id, row.client_id, user, &request.scopes).await?
                 != request.scopes
@@ -393,6 +398,69 @@ async fn decide(
     Ok(response)
 }
 
+fn review_id(transaction: &str, session: &[u8]) -> String {
+    security::encode(&digest(&format!(
+        "{transaction}.{}",
+        security::encode(session)
+    )))
+}
+
+fn check_review(
+    row: &RequestRow,
+    session: Option<&(Uuid, Vec<u8>)>,
+    transaction: &str,
+    review: Option<&str>,
+) -> Result<()> {
+    if row.user_id.is_none() && review.is_none() {
+        return Ok(());
+    }
+    if let Some((user, session)) = session
+        && row.user_id == Some(*user)
+        && row.session_digest.as_ref() == Some(session)
+        && review.is_some_and(|proof| {
+            security::equal(proof.as_bytes(), review_id(transaction, session).as_bytes())
+        })
+    {
+        return Ok(());
+    }
+    Err(Error::bad("invalid_authorization"))
+}
+
+#[derive(Deserialize)]
+struct SwitchAccount {
+    transaction: String,
+    review: String,
+}
+
+async fn switch_account(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Json(input): Json<SwitchAccount>,
+) -> Result<Response> {
+    let mut tx = project::changing_session(&app, &project).await?;
+    let session = project::session(&mut tx, &headers, project.id).await?;
+    let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
+    check_review(
+        &row,
+        session.as_ref(),
+        &input.transaction,
+        Some(&input.review),
+    )?;
+    sqlx::query("UPDATE mcp_requests SET user_id=NULL,session_digest=NULL WHERE project_id=$1 AND digest=$2")
+        .bind(project.id).bind(digest(&input.transaction)).execute(&mut *tx).await?;
+    project::clear(&mut tx, &headers, project.id).await?;
+    tx.commit().await?;
+    Ok((
+        [(
+            header::SET_COOKIE,
+            security::set_cookie(project::COOKIE, "", 0),
+        )],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+
 pub(crate) async fn exchange(
     project: &Project,
     mut tx: Tx<'_>,
@@ -414,7 +482,7 @@ pub(crate) async fn exchange(
     else {
         return Ok(oidc::invalid_client());
     };
-    if method != "client_secret_basic" || !security::equal(&expected, &digest(secret)) {
+    if method != TOKEN_AUTH_METHOD || !security::equal(&expected, &digest(secret)) {
         return Ok(oidc::invalid_client());
     }
     if !matches!(
@@ -543,8 +611,12 @@ async fn introspect(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     headers: HeaderMap,
-    Form(input): Form<Introspection>,
+    form: std::result::Result<Form<Introspection>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
+    let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
+    if input.token.is_empty() {
+        return Err(Error::bad("invalid_request"));
+    }
     let Some((resource, secret)) = oidc::client_credential(&headers)
         .filter(|_| headers.get_all(header::AUTHORIZATION).iter().count() == 1)
     else {
@@ -594,8 +666,12 @@ async fn revoke(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     headers: HeaderMap,
-    Form(input): Form<Introspection>,
+    form: std::result::Result<Form<Introspection>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
+    let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
+    if input.token.is_empty() {
+        return Err(Error::bad("invalid_request"));
+    }
     let Some((client, secret)) = oidc::client_credential(&headers)
         .filter(|_| headers.get_all(header::AUTHORIZATION).iter().count() == 1)
     else {
@@ -637,7 +713,13 @@ pub(crate) async fn member_connections(
     project: Uuid,
     user: Uuid,
 ) -> Result<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',g.id,'client',c.name,'resource',r.name,'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at)
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',g.id,'client',c.name,'resource',r.name, 'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at,
+        'offline_status',CASE WHEN NOT g.offline_approved THEN NULL WHEN f.expires_at IS NOT NULL THEN 'active'
+            WHEN EXISTS(SELECT 1 FROM mcp_codes code JOIN project_sessions s
+                ON (s.project_id,s.user_id,s.digest)=(code.project_id,code.user_id,code.session_digest)
+                WHERE (code.project_id,code.grant_id)=(g.project_id,g.id) AND code.expires_at>clock_timestamp()
+                AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days')
+            THEN 'pending' ELSE 'ended' END)
         FROM mcp_grants g JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
         JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
         LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)

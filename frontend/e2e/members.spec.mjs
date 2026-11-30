@@ -205,7 +205,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     await checked(page,a+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:identity,allow:true});
     expect((await fixtureFetch(rp+'/fixture/mcp/config',{method:'POST',headers:fixtureHeaders,
       body:JSON.stringify({issuer:primary,uri:resourceURI,resourceID:resource.id,resourceSecret:resource.secret,
-        clientID:client.id,clientSecret:client.secret,owner:identity})})).status).toBe(204);
+        clientID:client.id,clientSecret:client.secret,token_auth_method:client.token_endpoint_auth_method,owner:identity})})).status).toBe(204);
     await member.goto(rp+'/mcp-client/connect?offline=1');
     await member.getByRole('checkbox',{name:/Allow this client to use the listed permissions/}).check();
     await member.getByRole('button',{name:'Allow connection',exact:true}).click();
