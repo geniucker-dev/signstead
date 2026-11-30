@@ -100,6 +100,24 @@ exec "$SIGNSTEAD_TEST_REAL_GPG" --batch --pinentry-mode loopback --no-symkey-cac
       -o "-c listen_addresses='' -k '$SIGNSTEAD_TEST_WORK/restored-socket'"
     export SIGNSTEAD_TEST_REAL_GPG=$(command -v gpg)
     export PATH="$SIGNSTEAD_TEST_WORK/recovery-tools:$PG_BIN:$PATH"
+    export SIGNSTEAD_BIN="$SIGNSTEAD_TEST_APP" TMPDIR="$SIGNSTEAD_TEST_WORK" PGSSLMODE=disable
+    # A valid archive restores its table and rows before the omitted parent
+    # makes the post-data foreign-key command fail.
+    psql -Xq --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL'
+    CREATE TABLE public.rollback_parent (id integer PRIMARY KEY);
+    CREATE TABLE public.rollback_child (id integer REFERENCES public.rollback_parent);
+    INSERT INTO public.rollback_parent VALUES (1);
+    INSERT INTO public.rollback_child VALUES (1);
+SQL
+    pg_dump --dbname=postgres --format=custom --table=public.rollback_child |
+      gpg --symmetric --cipher-algo AES256 --output "$SIGNSTEAD_TEST_WORK/rollback.dump.gpg"
+    if PGDATABASE=signstead_rollback bash ../scripts/restore-database.sh "$SIGNSTEAD_TEST_WORK/rollback.dump.gpg" signstead >"$SIGNSTEAD_TEST_WORK/rollback.log" 2>&1; then
+      exit 1
+    fi
+    grep -Fq 'relation "public.rollback_parent" does not exist' "$SIGNSTEAD_TEST_WORK/rollback.log"
+    test "$(psql -XqAt --dbname=signstead_rollback -v ON_ERROR_STOP=1 -c "
+      SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+    ")" = 0
     SIGNSTEAD_BIN="$SIGNSTEAD_TEST_APP" bash ../scripts/restore-database.sh "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg" signstead
   `],env);
   expect(result.status,result.err).toBe(0);
