@@ -12,7 +12,7 @@ For a custom login host, create a draft with the full DNS name or delegate the d
 2. Relay the record details to the person who manages the external DNS zone so the DNS administrator publishes the generated TXT record and points the exact login host at the instance ingress using the A, AAAA, or CNAME record agreed with the instance administrator.
    - The instance administrator can replace the challenge to invalidate the old value. An older challenge that has no displayed value can also be replaced here.
 3. Once the TXT record is publicly resolvable, notify the instance administrator to click **Verify DNS TXT** in the project overview and confirm domain ownership.
-4. After TXT verification succeeds, configure the exact HTTPS site in Caddy (see [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy)) and confirm the probe through the public route with normal certificate validation:
+4. Ensure the exact HTTPS site is configured in Caddy (see [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy); Caddy can be prepared ahead of time, and Signstead provides the probe value after TXT verification succeeds). Confirm the probe through the public route with normal certificate validation:
 
    ```sh
    curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://id.example1.com/.well-known/signstead-domain-verify'
@@ -20,6 +20,8 @@ For a custom login host, create a draft with the full DNS name or delegate the d
 
 5. Confirm HTTP 200, copy the probe value, and have the instance administrator submit it in the console to activate the issuer.
 6. Remove the TXT record after activation.
+
+Signstead currently matches the incoming `Host` header verbatim. Standard sites do not need extra proxy configuration, but if a client or proxy sends an uppercase hostname or `:443` and receives `404`, pin the lowercase hostname without a port for that site's HTTP upstream.
 
 If you are following the initial setup, continue to [Invite yourself and sign in to your first website](quickstart.md#5-invite-yourself-and-sign-in-to-your-first-website).
 

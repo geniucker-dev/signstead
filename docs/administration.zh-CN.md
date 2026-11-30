@@ -12,7 +12,7 @@
 2. 将记录信息交给管理外部 DNS 区域的人，由 DNS 管理员发布生成的 TXT 记录，并使用与实例管理员商定的 A、AAAA 或 CNAME 记录，将确切的登录主机名指向实例入口。
    - 实例管理员可以更换验证值，使旧值失效；没有可复制值的旧验证记录也可以在这里更换。
 3. 公网解析器能查到记录后，通知实例管理员在项目概览点击**验证 DNS TXT**，确认域名所有权。
-4. TXT 验证通过后，在 Caddy 中为确切的主机名配置 HTTPS 站点（见[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)），并通过公网路由检查探测响应（正常验证证书）：
+4. 确认已在 Caddy 中为确切的主机名配置 HTTPS 站点（见[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)；Caddy 站点可提前准备，TXT 验证成功后 Signstead 才会提供探测值）。通过公网路由检查探测响应（正常验证证书）：
 
    ```sh
    curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://id.example1.com/.well-known/signstead-domain-verify'
@@ -20,6 +20,8 @@
 
 5. 确认返回 HTTP 200 后，复制探测值并由实例管理员在控制台提交以激活签发方（issuer）。
 6. 激活后可删除 TXT 记录。
+
+Signstead 当前按收到的 `Host` 原值精确匹配。常规站点不需要额外配置，但如果请求带入大写域名或 `:443` 导致返回 `404`，可针对该站点向 HTTP 上游固定转发小写、不带端口的 `Host`。
 
 如果你正在进行首次部署，请继续[邀请自己并登录第一个网站](quickstart.zh-CN.md#5-邀请自己并登录第一个网站)。
 

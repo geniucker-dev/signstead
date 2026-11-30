@@ -13,7 +13,7 @@ SIGNSTEAD_ADMIN_HOST=admin.example.org
 SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 ```
 
-仅将需要通过 DNS TXT 验证的域名排除在 `SIGNSTEAD_PROJECT_HOSTS` 之外，其他预留域名可以保留在列表中。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
+部署者自己管理的域名可预先列入 `SIGNSTEAD_PROJECT_HOSTS` 直接确认；其他人提供的域名则由能修改 DNS 的人添加项目专属 TXT 记录来确认绑定。两种方式可同时使用，最后都需要完成 HTTPS 检查。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
 
 安装 Docker Compose，然后在仓库根目录生成一次数据库凭据和密钥加密密钥（KEK）并启动服务。这些密钥只生成一次，重启或升级时切勿覆写，直接复用即可：
 
@@ -51,29 +51,19 @@ done
 SH
 ```
 
-为每个确切的公网主机名配置 [HTTPS 入口](https://caddyserver.com/docs/caddyfile/options#strict_sni_host)，并将两个应用端口（控制台 `8080`、项目登录 `8081`）保持在回环地址上。避免将含敏感信息的查询字符串写入日志。将 `admin.example.org` 和 `id.example1.com` 替换为你控制的主机名。
+在已有 `Caddyfile` 中加入以下两段站点配置，并将两个应用端口（控制台 `8080`、项目登录 `8081`）保持在回环地址上。避免将含敏感信息的查询字符串写入日志，将 `admin.example.org` 和 `id.example1.com` 替换为你控制的主机名。Caddy 的 HTTP 上游默认保留 `Host`（见 [`reverse_proxy` 默认行为](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)）。
 
 ```caddyfile
-{
-    servers {
-        strict_sni_host on
-    }
-}
-
 admin.example.org {
-    reverse_proxy 127.0.0.1:8080 {
-        header_up Host admin.example.org
-    }
+    reverse_proxy 127.0.0.1:8080
 }
 
 id.example1.com {
-    reverse_proxy 127.0.0.1:8081 {
-        header_up Host id.example1.com
-    }
+    reverse_proxy 127.0.0.1:8081
 }
 ```
 
-如果使用 DNS TXT 验证自定义项目域名，请等 TXT 验证通过后再在 Caddy 中启用该项目的 HTTPS 站点。
+对于自定义项目域名，配置 Caddy 站点和验证 DNS TXT 可以分别准备；TXT 验证成功后，Signstead 才会提供用于 HTTPS 激活的探测值。
 
 ## 3. 认领控制台
 

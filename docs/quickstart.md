@@ -13,7 +13,7 @@ SIGNSTEAD_ADMIN_HOST=admin.example.org
 SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 ```
 
-Only exclude hostnames that will use DNS TXT verification from `SIGNSTEAD_PROJECT_HOSTS`; you can keep other pre-reserved hostnames in the list. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
+Domains you manage yourself can be pre-confirmed in `SIGNSTEAD_PROJECT_HOSTS`. For domains provided by someone else, the person who controls DNS adds a project-specific TXT record to confirm binding. Both modes can be used at the same time, and both still finish with an HTTPS check. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
 
 Install Docker Compose, then generate the database credentials and key encryption key (KEK) once from the repository root and start the stack. Generate these secrets only once—do not overwrite them on restarts or upgrades:
 
@@ -51,29 +51,19 @@ done
 SH
 ```
 
-Configure the [HTTPS edge](https://caddyserver.com/docs/caddyfile/options#strict_sni_host) for each exact public hostname and keep both application ports (`8080` for console, `8081` for project auth) on loopback. Avoid logging sensitive query strings. Replace `admin.example.org` and `id.example1.com` with hostnames you control.
+Add these two site blocks to your existing `Caddyfile` and keep both application ports (`8080` for console, `8081` for project auth) on loopback. Avoid logging sensitive query strings, and replace `admin.example.org` and `id.example1.com` with hostnames you control. Caddy's HTTP upstream preserves `Host` by default ([`reverse_proxy` defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)).
 
 ```caddyfile
-{
-    servers {
-        strict_sni_host on
-    }
-}
-
 admin.example.org {
-    reverse_proxy 127.0.0.1:8080 {
-        header_up Host admin.example.org
-    }
+    reverse_proxy 127.0.0.1:8080
 }
 
 id.example1.com {
-    reverse_proxy 127.0.0.1:8081 {
-        header_up Host id.example1.com
-    }
+    reverse_proxy 127.0.0.1:8081
 }
 ```
 
-If you are verifying a custom project domain by DNS TXT, wait until TXT verification succeeds before enabling the project's HTTPS site in Caddy.
+For a custom project domain, you can prepare the Caddy site and verify the DNS TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
 
 ## 3. Claim the console
 
