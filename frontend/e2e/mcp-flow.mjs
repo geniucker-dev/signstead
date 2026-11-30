@@ -149,6 +149,12 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
       expect(failure.status).toBe(400);
       expect(await failure.json()).toEqual({error:'invalid_request'});
     }
+    const extensions=new URLSearchParams({token:'unknown',client_id:other.id});
+    expect((await fixtureFetch(primary+'/oauth/'+endpoint,{method:'POST',body:extensions})).status).toBe(401);
+    const unknown=await fixtureFetch(primary+'/oauth/'+endpoint,{method:'POST',
+      headers:{authorization:'Basic '+Buffer.from(entry.id+':'+entry.secret).toString('base64')},body:extensions});
+    expect(unknown.status).toBe(200);
+    if(endpoint==='introspect')expect(await unknown.json()).toEqual({active:false});
   }
   await owner.getByLabel('Resource name',{exact:true}).fill(resourceName);
   await owner.getByLabel('Exact MCP resource URI',{exact:true}).fill(resourceURI);
@@ -416,7 +422,8 @@ async function exerciseOffline({owner,browser,email,region,ageRecords}) {
     expect((await call(first)).status).toBe(401);
     expect(await refresh(first,{mode:'wrong-resource'})).toMatchObject({status:400,body:{error:'invalid_target'}});
     expect(await refresh(first,{mode:'wrong-client'})).toMatchObject({status:400,body:{error:'invalid_grant'}});
-    expect(await refresh(first)).toMatchObject({status:200,body:{scope:bothScopes,expires_in:300}});
+    expect(await refresh(first,{mode:'different-client-id'})).toMatchObject({status:400,body:{error:'invalid_request'}});
+    expect(await refresh(first,{mode:'matching-client-id'})).toMatchObject({status:200,body:{scope:bothScopes,expires_in:300}});
     expect(ageRecords('SELECT f.expires_at'+binding)).toBe(deadline);
     expect((await call(first)).status).toBe(200);
 

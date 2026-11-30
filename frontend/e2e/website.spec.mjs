@@ -196,7 +196,7 @@ async function signIn(page, expectedIssuer, password) {
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
 }
-async function tokenExchange(issuer, credentials, code, verifier, redirect = callback, overrideMethod) {
+async function tokenExchange(issuer, credentials, code, verifier, redirect = callback, overrideMethod, extra = {}) {
   const method = overrideMethod ?? credentials.authMethod;
   const body = new URLSearchParams({grant_type:'authorization_code', code, redirect_uri:redirect});
   const headers = {'content-type':'application/x-www-form-urlencoded'};
@@ -208,6 +208,8 @@ async function tokenExchange(issuer, credentials, code, verifier, redirect = cal
   if (method !== 'client_secret_post') {
     headers.authorization = 'Basic '+Buffer.from(credentials.client+':'+credentials.secret).toString('base64');
   }
+  for (const [key, value] of Object.entries(extra.body ?? {})) body.set(key,value);
+  if (extra.authorization !== undefined) headers.authorization = extra.authorization;
   return fixtureFetch(issuer + '/oauth/token',{method:'POST',headers,body});
 }
 
@@ -475,7 +477,20 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await userinfo(primary,issued.access)).status).toBe(200);
   expect((await userinfo(secondary,issued.access)).status).toBe(401);
   expect((await userinfo(primary,issued.access)).status).toBe(200);
-  const race = await Promise.all([tokenExchange(primary,first,code,inFlight.verifier),tokenExchange(primary,first,code,inFlight.verifier)]);
+  const exchangeWithBasic = extra => tokenExchange(primary,first,code,inFlight.verifier,callback,undefined,extra);
+  for (const body of [{client_id:alternate.client},{client_id:'invalid'},{client_id:first.client,client_secret:''}]) {
+    const rejected = await exchangeWithBasic({body});
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toEqual({error:'invalid_request'});
+  }
+  const malformedBasic = await exchangeWithBasic({body:{client_id:first.client},authorization:'Basic !'});
+  expect(malformedBasic.status).toBe(401);
+  expect(malformedBasic.headers.get('www-authenticate')).toMatch(/^Basic /);
+  expect(await malformedBasic.json()).toEqual({error:'invalid_client'});
+  const race = await Promise.all([
+    exchangeWithBasic({body:{client_id:first.client.toUpperCase()}}),
+    exchangeWithBasic({body:{client_id:first.client}}),
+  ]);
   expect(race.map(response => response.status).sort()).toEqual([200,400]);
   const mailToken = (await race.find(response => response.ok).json()).access_token;
   expect(await (await userinfo(primary,mailToken)).json()).toEqual({sub:original.subject,email,email_verified:false});
@@ -495,7 +510,9 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const legacyRequest = await authRequest({client_id:legacy.client},undefined,true,false);
   const legacyCode = new URL(legacyRequest.result.headers.get('location')).searchParams.get('code');
   expect(legacyCode).toBeTruthy();
-  expect((await tokenExchange(primary,legacy,legacyCode,undefined,callback,'client_secret_basic')).status).toBe(401);
+  expect((await tokenExchange(primary,legacy,legacyCode,undefined,callback,'client_secret_basic',{
+    body:{client_id:legacy.client},
+  })).status).toBe(401);
   expect((await tokenExchange(primary,legacy,legacyCode,undefined,callback,'mixed')).status).toBe(400);
   expect((await tokenExchange(primary,legacy,legacyCode,legacyRequest.verifier)).status).toBe(400);
   const legacyTokens = await tokenExchange(primary,legacy,legacyCode,undefined);

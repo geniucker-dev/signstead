@@ -667,12 +667,21 @@ async fn exchange(
     let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
     let credential = if headers.contains_key(header::AUTHORIZATION) {
         if headers.get_all(header::AUTHORIZATION).iter().count() != 1
-            || input.client_id.is_some()
             || input.client_secret.is_some()
         {
             return Err(Error::bad("invalid_request"));
         }
-        client_credential(&headers).map(|(id, secret)| (id, secret, "client_secret_basic"))
+        let Some((id, secret)) = client_credential(&headers) else {
+            return Ok(invalid_client());
+        };
+        if input
+            .client_id
+            .as_deref()
+            .is_some_and(|body_id| body_id.parse::<Uuid>().ok() != Some(id))
+        {
+            return Err(Error::bad("invalid_request"));
+        }
+        Some((id, secret, "client_secret_basic"))
     } else {
         input
             .client_id

@@ -264,7 +264,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     if(wrongMethod.status!==401||(await wrongMethod.json()).error!=='invalid_client'){
       return respond(502,{error:'registered_authentication_method_not_enforced'});
     }
-    const exchange=await exchangeCode({});
+    const exchange=await exchangeCode(offline?{client_id:config.clientID}:{});
     const result=await exchange.json();
     if(!exchange.ok||result.token_type!=='Bearer'||result.scope!==scope||!result.access_token||result.id_token||(!offline&&result.refresh_token)){
       return respond(502,{error:'exchange_failed'});
@@ -288,6 +288,8 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     const exchange=async()=>{
       const fields={grant_type:'refresh_token',refresh_token:using,
         resource:mode==='wrong-resource'?alternateResource(session.config.uri):session.config.uri};
+      if(mode==='matching-client-id') fields.client_id=config.clientID;
+      if(mode==='different-client-id') fields.client_id=clients.get('independent').clientID;
       const narrowed=url.searchParams.get('scope');
       if(narrowed) fields.scope=narrowed;
       const response=await fixtureFetch(session.metadata.token_endpoint,{
