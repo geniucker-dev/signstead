@@ -102,28 +102,42 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 To restore:
 
 1. Record the time between the backup and the incident. Keep public ingress closed and all Signstead processes for the restore database stopped. Use a separate PostgreSQL instance and a new database, and run the matching Signstead build from a directory with the isolated configuration.
-2. Set `RESTORE_HOST`, `RESTORE_PORT`, `RESTORE_ADMIN_ROLE` (a role allowed to create the database for `RESTORE_ROLE`), `RESTORE_ROLE`, `RESTORE_DATABASE`, and `RESTORE_DATABASE_URL_FILE`. For password authentication, `export PGPASSFILE` with entries for both `RESTORE_ADMIN_ROLE` on the maintenance database (`postgres`) and `RESTORE_ROLE` on `RESTORE_DATABASE`. Before streaming, verify that `RESTORE_DATABASE_URL_FILE` points to the same isolated host, port, database, and role:
+2. In a controlled subshell targeting the **new** isolated database, set `PGHOST` (a single TCP host or an absolute socket directory), `PGPORT` (1–65535), `PGUSER` (the application role), `PGDATABASE` (a literal database name), `RESTORE_ADMIN_ROLE` (a maintenance role allowed to create the database for `PGUSER`), and `PGSSLMODE` if applicable. For password authentication, `export PGPASSFILE` pointing to a private file (`0600`) with entries for `RESTORE_ADMIN_ROLE` on `postgres` and `PGUSER` on `PGDATABASE` (do not put passwords in command arguments or logs). Clear unrelated connection variables, run the preflight checks, create the new database, restore the archive, migrate, and revoke restored runtime state:
 
    ```bash
    set -euo pipefail
-   export DATABASE_URL_FILE="$RESTORE_DATABASE_URL_FILE"
-   export PGHOST="$RESTORE_HOST" PGPORT="$RESTORE_PORT"
+   umask 077
+   unset DATABASE_URL DATABASE_URL_FILE PGHOSTADDR PGSERVICE PGSERVICEFILE PGPASSWORD PGOPTIONS
+
+   : "${PGHOST:?Set PGHOST}" "${PGPORT:?Set PGPORT}" "${PGUSER:?Set PGUSER}" "${PGDATABASE:?Set PGDATABASE}" "${RESTORE_ADMIN_ROLE:?Set RESTORE_ADMIN_ROLE}"
+   [[ $PGHOST != *,* && $PGHOST != *[[:space:]]* ]]
+   [[ $PGHOST == /* || $PGHOST =~ ^[[:alnum:].:-]+$ ]]
+   [[ $PGPORT =~ ^[0-9]{1,5}$ ]]
+   (( 10#$PGPORT >= 1 && 10#$PGPORT <= 65535 ))
+   [[ $PGDATABASE =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+   [[ $PGUSER =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $RESTORE_ADMIN_ROLE =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+   case ${PGSSLMODE-prefer} in
+     disable|allow|prefer|require|verify-ca|verify-full) ;;
+     *) exit 1 ;;
+   esac
+   export PGHOST PGPORT PGUSER PGDATABASE PGSSLMODE PGPASSFILE
+
+   psql -X --dbname=postgres --username="$RESTORE_ADMIN_ROLE" -v ON_ERROR_STOP=1 -c 'SELECT 1'
    gpg --decrypt "$BACKUP_FILE" >/dev/null
-   createdb --maintenance-db=postgres --username="$RESTORE_ADMIN_ROLE" --owner="$RESTORE_ROLE" -- "$RESTORE_DATABASE"
+   createdb --maintenance-db=postgres --username="$RESTORE_ADMIN_ROLE" --owner="$PGUSER" -- "$PGDATABASE"
    gpg --decrypt "$BACKUP_FILE" |
-     pg_restore --exit-on-error --single-transaction --no-owner --no-acl \
-       --username="$RESTORE_ROLE" --dbname="$RESTORE_DATABASE"
-   signstead migrate
-   signstead recovery revoke-runtime
+     pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname="$PGDATABASE"
+   signstead --pg-env migrate
+   signstead --pg-env recovery revoke-runtime
    ```
 
-   `signstead recovery revoke-runtime` acts on the entire selected database (verify you are not targeting production). It drops restored Signstead sessions, passkey ceremonies, OIDC requests, codes and access tokens, MCP requests, consents, codes and access/refresh tokens, and pending claim and password recovery proofs, and revokes outstanding member and administrator invitations while keeping their history. The command reports whether anything changed and records a secret-free instance audit event when it makes a change. If it fails or the result is uncertain, retry while all Signstead processes are still stopped; a successful retry against the cleared database reports `"changed":false`.
+   An existing target database is an error, and any authentication or import failure must stop with public ingress closed. `--pg-env` skips `.env` and uses the same `PG*` target for `migrate` and `recovery revoke-runtime`. `signstead --pg-env recovery revoke-runtime` acts on the entire selected database: it drops restored Signstead sessions, passkey ceremonies, OIDC requests, codes and access tokens, MCP requests, consents, codes and access/refresh tokens, and pending claim and password recovery proofs; it revokes outstanding member and administrator invitations while keeping their history; and it invalidates pending TXT and HTTPS probes in draft or paused projects, releasing temporary draft holds while preserving paused frozen domains, issuer, and verification method. The command reports whether anything changed and records a secret-free instance audit event when it makes a change (including domain-only changes). If it fails or the result is uncertain, retry while all Signstead processes are still stopped; a successful retry against the cleared database reports `"changed":false`.
 
-3. Mount the matching KEK read-only through `SIGNSTEAD_KEK_DIR` or the original version-1 `SIGNSTEAD_KEK_FILE` (see [Rewrap encrypted storage with a new KEK version](#rewrap-encrypted-storage-with-a-new-kek-version)), and start Signstead with the same restore configuration on unused loopback ports:
+3. Mount the matching KEK read-only through `SIGNSTEAD_KEK_DIR` or the original version-1 `SIGNSTEAD_KEK_FILE` (see [Rewrap encrypted storage with a new KEK version](#rewrap-encrypted-storage-with-a-new-kek-version)), supply the isolated domain and key settings, and start Signstead in the **same target `PG*` environment** on unused loopback ports:
 
    ```sh
    SIGNSTEAD_ADMIN_LISTEN=127.0.0.1:18080 SIGNSTEAD_AUTH_LISTEN=127.0.0.1:18081 \
-     SIGNSTEAD_OPS_LISTEN=127.0.0.1:18082 signstead serve
+     SIGNSTEAD_OPS_LISTEN=127.0.0.1:18082 signstead --pg-env serve
    ```
 
    From another terminal, run `curl --fail http://127.0.0.1:18082/readyz` (for Compose deployments, see [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy)). Verify the retained issuers and JWKS, and use a private HTTPS route with the original exact hostnames to check console and member sign-in, OIDC, and MCP. Use `recovery reset-console EMAIL` for an existing instance administrator if necessary.

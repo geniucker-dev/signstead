@@ -102,28 +102,42 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 恢复步骤：
 
 1. 记录备份时间与故障发生时间之间的间隔。保持公网入口关闭，停止该恢复数据库对应的所有 Signstead 进程。使用独立的 PostgreSQL 实例和新建数据库，并在隔离配置目录中运行匹配版本的 Signstead。
-2. 设置 `RESTORE_HOST`、`RESTORE_PORT`、`RESTORE_ADMIN_ROLE`（须有权为 `RESTORE_ROLE` 创建数据库）、`RESTORE_ROLE`、`RESTORE_DATABASE` 和 `RESTORE_DATABASE_URL_FILE`。使用密码认证时，通过 `export PGPASSFILE` 提供管理角色在维护库（`postgres`）以及应用角色在目标库（`RESTORE_DATABASE`）的两条记录。导入前，先核对 `RESTORE_DATABASE_URL_FILE` 确实指向同一隔离 `host`、`port`、数据库和角色：
+2. 在指向**新建**隔离数据库的受控子 shell 中，设置 `PGHOST`（单个 TCP 主机或绝对路径的 Unix 套接字目录）、`PGPORT`（1–65535）、`PGUSER`（应用角色）、`PGDATABASE`（字面数据库名）、`RESTORE_ADMIN_ROLE`（须有权为 `PGUSER` 创建数据库的维护角色）以及适用的 `PGSSLMODE`。使用密码认证时，通过 `export PGPASSFILE` 指向权限为 `0600` 的私有文件（包含 `RESTORE_ADMIN_ROLE` 在 `postgres` 库以及 `PGUSER` 在 `PGDATABASE` 库的条目；不要将口令放入命令行参数或日志）。清除无关连接变量，先做预检，再建库、导入、迁移并撤销恢复出的运行时状态：
 
    ```bash
    set -euo pipefail
-   export DATABASE_URL_FILE="$RESTORE_DATABASE_URL_FILE"
-   export PGHOST="$RESTORE_HOST" PGPORT="$RESTORE_PORT"
+   umask 077
+   unset DATABASE_URL DATABASE_URL_FILE PGHOSTADDR PGSERVICE PGSERVICEFILE PGPASSWORD PGOPTIONS
+
+   : "${PGHOST:?Set PGHOST}" "${PGPORT:?Set PGPORT}" "${PGUSER:?Set PGUSER}" "${PGDATABASE:?Set PGDATABASE}" "${RESTORE_ADMIN_ROLE:?Set RESTORE_ADMIN_ROLE}"
+   [[ $PGHOST != *,* && $PGHOST != *[[:space:]]* ]]
+   [[ $PGHOST == /* || $PGHOST =~ ^[[:alnum:].:-]+$ ]]
+   [[ $PGPORT =~ ^[0-9]{1,5}$ ]]
+   (( 10#$PGPORT >= 1 && 10#$PGPORT <= 65535 ))
+   [[ $PGDATABASE =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+   [[ $PGUSER =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $RESTORE_ADMIN_ROLE =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+   case ${PGSSLMODE-prefer} in
+     disable|allow|prefer|require|verify-ca|verify-full) ;;
+     *) exit 1 ;;
+   esac
+   export PGHOST PGPORT PGUSER PGDATABASE PGSSLMODE PGPASSFILE
+
+   psql -X --dbname=postgres --username="$RESTORE_ADMIN_ROLE" -v ON_ERROR_STOP=1 -c 'SELECT 1'
    gpg --decrypt "$BACKUP_FILE" >/dev/null
-   createdb --maintenance-db=postgres --username="$RESTORE_ADMIN_ROLE" --owner="$RESTORE_ROLE" -- "$RESTORE_DATABASE"
+   createdb --maintenance-db=postgres --username="$RESTORE_ADMIN_ROLE" --owner="$PGUSER" -- "$PGDATABASE"
    gpg --decrypt "$BACKUP_FILE" |
-     pg_restore --exit-on-error --single-transaction --no-owner --no-acl \
-       --username="$RESTORE_ROLE" --dbname="$RESTORE_DATABASE"
-   signstead migrate
-   signstead recovery revoke-runtime
+     pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname="$PGDATABASE"
+   signstead --pg-env migrate
+   signstead --pg-env recovery revoke-runtime
    ```
 
-   `signstead recovery revoke-runtime` 作用于整个选定数据库（务必确认未指向线上库）。它会清除恢复库中的 Signstead 会话、通行密钥流程状态、OIDC 请求、授权码与访问令牌、MCP 请求、授权同意记录、MCP 授权码、访问令牌与刷新令牌以及待处理的认领和密码恢复凭据，并撤销未接受的成员和管理员邀请（保留历史记录）。该命令会报告是否发生变更，并在实际变更时记录一条不含秘密数据的实例审计事件。如果失败或结果不确定，在所有 Signstead 进程保持停止的状态下重试；对已清理的数据库重试成功时会返回 `"changed":false`。
+   目标库若已存在会直接报错，任何认证或导入失败都必须保持公网入口关闭并停止操作。`--pg-env` 会跳过 `.env`，并对 `migrate` 与 `recovery revoke-runtime` 使用同一组 `PG*` 目标。`signstead --pg-env recovery revoke-runtime` 作用于整个选定数据库：它会清除恢复库中的 Signstead 会话、通行密钥流程状态、OIDC 请求、授权码与访问令牌、MCP 请求、授权同意记录、MCP 授权码、访问令牌与刷新令牌以及待处理的认领和密码恢复凭据；撤销未接受的成员和管理员邀请（保留历史记录）；同时作废草稿或已暂停项目中待验证的 TXT 和 HTTPS 探测，释放草稿的临时域名预留，并保留已暂停项目的冻结域名、签发方和验证方式。该命令会报告是否发生变更，并在实际变更时（包括仅域名变更）记录一条不含秘密数据的实例审计事件。如果失败或结果不确定，在所有 Signstead 进程保持停止的状态下重试；对已清理的数据库重试成功时会返回 `"changed":false`。
 
-3. 通过 `SIGNSTEAD_KEK_DIR` 或原始版本 1 的 `SIGNSTEAD_KEK_FILE` 以只读方式挂载匹配的 KEK（见[使用新 KEK 版本重加密存储](#使用新-kek-版本重加密存储)），使用同一套恢复配置在未占用的回环端口上启动 Signstead：
+3. 通过 `SIGNSTEAD_KEK_DIR` 或原始版本 1 的 `SIGNSTEAD_KEK_FILE` 以只读方式挂载匹配的 KEK（见[使用新 KEK 版本重加密存储](#使用新-kek-版本重加密存储)），传入隔离的域名与密钥配置，并在**同一目标 `PG*` 环境**下于未占用的回环端口启动 Signstead：
 
    ```sh
    SIGNSTEAD_ADMIN_LISTEN=127.0.0.1:18080 SIGNSTEAD_AUTH_LISTEN=127.0.0.1:18081 \
-     SIGNSTEAD_OPS_LISTEN=127.0.0.1:18082 signstead serve
+     SIGNSTEAD_OPS_LISTEN=127.0.0.1:18082 signstead --pg-env serve
    ```
 
    在另一个终端运行 `curl --fail http://127.0.0.1:18082/readyz`（Compose 部署见[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)）。验证保留的签发方和 JWKS，并通过使用原始确切主机名的私有 HTTPS 路由检查控制台与成员登录、OIDC 和 MCP。如有需要，使用 `recovery reset-console EMAIL` 重置已有实例管理员的密码。
