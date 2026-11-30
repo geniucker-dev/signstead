@@ -117,7 +117,14 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
 
   await openProject(owner,'Personal');
   const resource=await registerResource(owner,resourceName,resourceURI);
+  await openProject(owner,'Second');
+  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+  await expect(owner.getByText(resource.id,{exact:true})).toHaveCount(0);
+  await openProject(owner,'Personal');
+  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
   const region=owner.getByRole('region',{name:resourceName,exact:true});
+  const resourceID=await region.getByText(resource.id,{exact:true}).innerText();
+  await expect(owner.getByLabel('Resource secret')).toHaveCount(0);
   await region.getByLabel('MCP client name',{exact:true}).fill('Local sample reader');
   await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
   await region.getByRole('checkbox',{name:/sample.read /}).check();
@@ -125,7 +132,7 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
   await region.getByRole('button',{name:'Register MCP client',exact:true}).click();
   const client=await delivery(owner,'MCP client secret');
   const subject=await directory(owner,'Personal',email);
-  expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:resourceURI,resourceID:resource.id,
+  expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:resourceURI,resourceID,
     resourceSecret:resource.secret,clientID:client.id,clientSecret:client.secret,token_auth_method:client.token_auth_method,owner:subject})).status).toBe(204);
 
   const metadata=await (await fixtureFetch(primary+'/.well-known/oauth-authorization-server')).json();

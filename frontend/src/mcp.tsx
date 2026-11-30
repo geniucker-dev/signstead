@@ -46,6 +46,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
           change('/mcp/status',{kind,id:object.id,enabled:!object.enabled});
         return <section className="panel" aria-label={resource.name} key={resource.id}>
           <h3>{resource.name}</h3>
+          <dl><dt>{t('Resource ID','资源 ID')}</dt><dd><code>{resource.id}</code></dd></dl>
           <p><code>{resource.uri}</code> · {resource.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</p>
           <ul className="rows">{resource.scopes.map(scope=>
             <li key={scope.scope}><code>{scope.scope}</code> · {scope.description}</li>)}</ul>
