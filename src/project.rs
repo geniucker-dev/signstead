@@ -350,6 +350,10 @@ async fn logout(
     tx.commit().await?;
     Ok(security::signed_out(COOKIE))
 }
+pub(crate) const SESSION_VALID: &str = "s.digest=$1 AND s.project_id=$2
+    AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'
+    AND (s.project_id,s.user_id)=(u.project_id,u.id) AND u.disabled_at IS NULL";
+
 pub async fn session(
     tx: &mut Tx<'_>,
     headers: &HeaderMap,
@@ -358,15 +362,12 @@ pub async fn session(
     let Some(value) = security::cookie(headers, COOKIE) else {
         return Ok(None);
     };
-    Ok(sqlx::query_as(
-        "UPDATE project_sessions SET last_seen=clock_timestamp()
-        WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() AND last_seen>clock_timestamp()-interval '7 days'
-        AND EXISTS (SELECT 1 FROM project_users u
-            WHERE (u.project_id,u.id)=(project_sessions.project_id,project_sessions.user_id) AND u.disabled_at IS NULL)
-        RETURNING user_id,digest",
-    )
-    .bind(project)
+    Ok(sqlx::query_as(&format!(
+        "UPDATE project_sessions AS s SET last_seen=clock_timestamp()
+           FROM project_users u WHERE {SESSION_VALID} RETURNING s.user_id,s.digest"
+    ))
     .bind(digest(&value))
+    .bind(project)
     .fetch_optional(&mut **tx)
     .await?)
 }

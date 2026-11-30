@@ -34,7 +34,6 @@ pub fn router() -> Router<App> {
         )
         .route("/api/console/claim", post(claim))
         .route("/api/console/login", post(login))
-        .route("/api/console/reauthenticate", post(reauthenticate))
         .route("/api/console/logout", post(logout))
         .route("/api/console/projects", get(list).post(domains::create))
         .route("/api/console/audit", get(audit_log::instance))
@@ -172,58 +171,6 @@ async fn login(
     issue_session(tx, &headers, id).await
 }
 
-#[derive(Deserialize)]
-struct Reauthentication {
-    password: String,
-    account_id: Option<Uuid>,
-    current_session_id: Option<Uuid>,
-}
-
-async fn reauthenticate(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(input): Json<Reauthentication>,
-) -> Result<StatusCode> {
-    let mut tx = app.0.db.begin().await?;
-    let (id, email) = actor(&mut tx, &headers, false).await?;
-    if let Some(expected) = input.account_id {
-        passkeys::check_account(id, expected)?;
-    }
-    if let Some(expected) = input.current_session_id {
-        passkeys::check_console_session(&mut tx, &headers, id, expected).await?;
-    }
-    app.limit(None, "console.reauthenticate", &email)?;
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM console_users WHERE id=$1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !password(&app, input.password, Some(hash)).await? {
-        return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
-    }
-    let proof = security::cookie(&headers, COOKIE).ok_or_else(Error::unauthorized)?;
-    let updated = sqlx::query(
-        "UPDATE console_sessions SET authenticated_at=clock_timestamp()
-        WHERE digest=$1 AND expires_at>clock_timestamp()",
-    )
-    .bind(digest(&proof))
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if updated != 1 {
-        return Err(Error::unauthorized());
-    }
-    audit(
-        &mut tx,
-        None,
-        Some(id),
-        "console.reauthenticated",
-        &id.to_string(),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub(crate) async fn issue_session(
     mut tx: Tx<'_>,
     headers: &HeaderMap,
@@ -262,7 +209,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
     Ok(security::signed_out(COOKIE))
 }
 
-const SESSION_VALID: &str = "s.user_id=u.id AND u.disabled_at IS NULL AND s.digest=$1
+pub(crate) const SESSION_VALID: &str = "s.user_id=u.id AND u.disabled_at IS NULL AND s.digest=$1
     AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '12 hours'";
 
 pub(crate) async fn actor(

@@ -15,6 +15,7 @@ const MAX_KEYS: usize = 8;
 
 pub fn router(prefix: &str) -> Router<App> {
     let routes = Router::new()
+        .route("/reauthenticate", post(reauthenticate))
         .route("/passkeys", get(list))
         .route("/sessions/revoke", post(account_security::revoke_session))
         .route("/password", post(account_security::change_password))
@@ -23,14 +24,7 @@ pub fn router(prefix: &str) -> Router<App> {
         .route("/passkeys/assert/start", post(assert_start))
         .route("/passkeys/assert/finish", post(assert_finish))
         .route("/passkeys/change", post(change));
-    if prefix == "/api/project" {
-        Router::new().nest(
-            prefix,
-            routes.route("/reauthenticate", post(project_password)),
-        )
-    } else {
-        Router::new().nest(prefix, routes)
-    }
+    Router::new().nest(prefix, routes)
 }
 
 #[derive(Clone)]
@@ -87,6 +81,18 @@ impl Scope {
                 Ok(tx)
             }
             Self::Project(project) => project::changing_session(app, project).await,
+        }
+    }
+
+    async fn password_transaction(&self, app: &App, confirm: bool) -> Result<Tx<'static>> {
+        match self {
+            Self::Console => {
+                let mut tx = app.0.db.begin().await?;
+                console::authority_lock(&mut tx, false).await?;
+                Ok(tx)
+            }
+            Self::Project(project) if confirm => project::changing_session(app, project).await,
+            Self::Project(project) => project::active(app, project).await,
         }
     }
 
@@ -274,15 +280,6 @@ pub(crate) fn check_account(actual: Uuid, expected: Uuid) -> Result<()> {
         return Err(Error::conflict("passkey_account_changed"));
     }
     Ok(())
-}
-
-pub(crate) async fn check_console_session(
-    tx: &mut Tx<'_>,
-    headers: &HeaderMap,
-    user: Uuid,
-    expected: Uuid,
-) -> Result<()> {
-    check_session(&Scope::Console, tx, headers, user, expected).await
 }
 
 async fn register_start(
@@ -700,37 +697,77 @@ struct PasswordInput {
     current_session_id: Option<Uuid>,
 }
 
-async fn project_password(
+async fn reauthenticate(
     State(app): State<App>,
-    Extension(project): Extension<Project>,
+    extension: Option<Extension<Project>>,
     headers: HeaderMap,
     Json(input): Json<PasswordInput>,
 ) -> Result<StatusCode> {
-    let scope = Scope::Project(Box::new(project));
-    let mut tx = scope.lock(&app).await?;
-    let (user, email) = scope.actor(&mut tx, &headers, false).await?;
+    let scope = Scope::from(extension);
+    let proof = scope
+        .session_digest(&headers)
+        .ok_or_else(Error::unauthorized)?;
+    let (sessions, users, valid, rate, event) = match &scope {
+        Scope::Console => (
+            "console_sessions",
+            "console_users",
+            Cow::Owned(format!("$2::uuid IS NULL AND {}", console::SESSION_VALID)),
+            "console.reauthenticate",
+            "console.reauthenticated",
+        ),
+        Scope::Project(_) => (
+            "project_sessions",
+            "project_users",
+            Cow::Borrowed(project::SESSION_VALID),
+            "project.reauthenticate",
+            "member.reauthenticated",
+        ),
+    };
+    let mut tx = scope.password_transaction(&app, false).await?;
+    let (user, session, email, hash): (Uuid, Uuid, String, String) = sqlx::query_as(&format!(
+        "SELECT u.id,s.id,u.email,u.password_hash FROM {sessions} s,{users} u WHERE {valid}"
+    ))
+    .bind(&proof)
+    .bind(scope.project())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::unauthorized)?;
     if let Some(expected) = input.account_id {
         check_account(user, expected)?;
     }
-    if let Some(expected) = input.current_session_id {
-        check_session(&scope, &mut tx, &headers, user, expected).await?;
+    if input
+        .current_session_id
+        .is_some_and(|expected| session != expected)
+    {
+        return Err(Error::conflict("security_session_changed"));
     }
-    app.limit(scope.project(), "project.reauthenticate", &email)?;
-    let hash: String =
-        sqlx::query_scalar("SELECT password_hash FROM project_users WHERE project_id=$1 AND id=$2")
-            .bind(scope.id())
-            .bind(user)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !password(&app, input.password, Some(hash)).await? {
+    app.limit(scope.project(), rate, &email)?;
+    tx.rollback().await?;
+
+    if !password(&app, input.password, Some(hash.clone())).await? {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    scope.confirm(&mut tx, &headers).await?;
+    let mut tx = scope.password_transaction(&app, true).await?;
+    let updated = sqlx::query(&format!(
+        "UPDATE {sessions} AS s SET last_seen=clock_timestamp(),authenticated_at=clock_timestamp()
+         FROM {users} u WHERE {valid} AND s.id=$3 AND u.id=$4 AND u.password_hash=$5"
+    ))
+    .bind(proof)
+    .bind(scope.project())
+    .bind(session)
+    .bind(user)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(Error::conflict("security_session_changed"));
+    }
     audit(
         &mut tx,
         scope.project(),
         Some(user),
-        "member.reauthenticated",
+        event,
         &user.to_string(),
     )
     .await?;

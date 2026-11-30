@@ -159,5 +159,38 @@ test('stale account security forms cannot modify a replacement session or its pa
     await otherTab.getByRole('checkbox',{name:'Confirm removal',exact:true}).check();
     await otherTab.getByRole('button',{name:'Remove passkey',exact:true}).click();
     await expect(otherTab.getByText('No passkeys registered yet.')).toBeVisible();
+
+    const current=proof(await ok(otherTab,base+'/passkeys'));
+    const session=current.current_session_id;
+    const event=origin===admin?'console.reauthenticated':'member.reauthenticated';
+    const changes=()=>sql(`SELECT last_seen,authenticated_at FROM ${table} WHERE id='${session}'`);
+    const audits=()=>sql(`SELECT count(*) FROM audit_events WHERE action='${event}' AND actor_id='${current.account_id}'`);
+    const prior=changes();
+    const auditCount=audits();
+    expect((await api(otherTab,base+'/reauthenticate',{password:'wrong password'})).body.error).toBe('invalid_credentials');
+    expect(changes()).toBe(prior);
+    expect(audits()).toBe(auditCount);
+
+    // The higher cost on this synthetic hash gives the other connection time
+    // to take the authority lock after observing the read transaction close.
+    const slow='$argon2id$v=19$m=32768,t=8,p=1$c2lnbnN0ZWFkLXRlc3Qtc2FsdA$rlypRemQsHyrxPG8BKvOyIAQ5IG5c75ZvYk+pePMSNE';
+    const users=origin===admin?'console_users':'project_users';
+    const account=`id='${current.account_id}'`;
+    const hash=sql(`SELECT password_hash FROM ${users} WHERE ${account}`);
+    sql(`UPDATE ${users} SET password_hash='${slow}' WHERE ${account}`);
+    const started=sql('SELECT clock_timestamp()');
+    const pending=api(otherTab,base+'/reauthenticate',{password:oldPassword});
+    await expect.poll(()=>sql(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE query='ROLLBACK' AND state='idle' AND query_start>'${started}')`)).toBe('t');
+    const exclusive=origin===admin
+      ? 'SELECT pg_advisory_xact_lock(732402178)'
+      : `SELECT id FROM projects WHERE id=(SELECT project_id FROM project_sessions WHERE id='${session}') FOR UPDATE`;
+    const mutate=origin===admin
+      ? `UPDATE console_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE id='${session}'`
+      : `UPDATE project_users SET password_hash='${hash}' WHERE ${account}`;
+    sql(`BEGIN; SET LOCAL lock_timeout='500ms'; ${exclusive}; ${mutate}; COMMIT;`);
+    expect(await pending).toEqual({status:409,body:{error:'security_session_changed'}});
+    expect(changes()).toBe(prior);
+    expect(audits()).toBe(auditCount);
   }
 });
