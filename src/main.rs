@@ -278,6 +278,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Use --pg-env with migrate, recovery revoke-runtime or serve".into());
     }
+    if action == "key" && args.next_if(|arg| arg == "check-files").is_some() {
+        kek::check_files(args)?;
+        println!("Configured KEK files are readable.");
+        return Ok(());
+    }
     let pool = PgPoolOptions::new()
         .max_connections(20)
         .acquire_timeout(Duration::from_secs(5));

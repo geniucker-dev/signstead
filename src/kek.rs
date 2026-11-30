@@ -5,16 +5,48 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Keyring(BTreeMap<i32, Zeroizing<[u8; 32]>>);
 
+pub(crate) fn check_files(
+    versions: impl Iterator<Item = String>,
+) -> std::result::Result<(), String> {
+    let usage = "Usage: signstead key check-files VERSION [VERSION ...]";
+    let mut versions = versions
+        .map(|raw| {
+            raw.parse::<i32>()
+                .ok()
+                .filter(|version| *version > 0)
+                .ok_or(usage)
+        })
+        .peekable();
+    if versions.peek().is_none() {
+        return Err(usage.into());
+    }
+    let ring = Keyring::load()?;
+    for version in versions {
+        let version = version?;
+        if !ring.0.contains_key(&version) {
+            return Err(format!(
+                "KEK version {version} is missing from the configured keyring"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Keyring {
-    pub(crate) fn load() -> std::result::Result<Self, &'static str> {
+    pub(crate) fn load() -> std::result::Result<Self, String> {
         let mut ring = Self(BTreeMap::new());
         if let Some(file) = std::env::var_os("SIGNSTEAD_KEK_FILE") {
             ring.insert(1, Path::new(&file))?;
         }
         if let Some(dir) = std::env::var_os("SIGNSTEAD_KEK_DIR") {
-            for entry in std::fs::read_dir(dir).map_err(|_| "Could not read KEK directory")? {
+            let dir = Path::new(&dir);
+            for entry in std::fs::read_dir(dir)
+                .map_err(|_| format!("Could not enumerate KEK directory {}", dir.display()))?
+            {
                 let path = entry
-                    .map_err(|_| "Could not read KEK directory entry")?
+                    .map_err(|_| {
+                        format!("Could not read an entry in KEK directory {}", dir.display())
+                    })?
                     .path();
                 if path.extension().is_none_or(|extension| extension != "key") {
                     continue;
@@ -27,27 +59,40 @@ impl Keyring {
                             .ok()
                             .filter(|v| *v > 0 && v.to_string() == stem)
                     })
-                    .ok_or("KEK files must be named VERSION.key with a positive version number")?;
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid KEK filename {}; expected VERSION.key",
+                            path.display()
+                        )
+                    })?;
                 ring.insert(version, &path)?;
             }
         }
         if ring.0.is_empty() {
-            return Err("Set SIGNSTEAD_KEK_FILE or SIGNSTEAD_KEK_DIR");
+            return Err("No KEK files found. Set SIGNSTEAD_KEK_FILE or SIGNSTEAD_KEK_DIR".into());
         }
         Ok(ring)
     }
 
-    fn insert(&mut self, version: i32, path: &Path) -> std::result::Result<(), &'static str> {
-        let raw = Zeroizing::new(std::fs::read(path).map_err(|_| "Could not read a KEK file")?);
-        let bytes: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| "KEK files must contain exactly 32 raw bytes")?;
+    fn insert(&mut self, version: i32, path: &Path) -> std::result::Result<(), String> {
+        let raw = Zeroizing::new(
+            std::fs::read(path)
+                .map_err(|_| format!("Could not read KEK file {}", path.display()))?,
+        );
+        let bytes: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+            format!(
+                "KEK file {} must contain exactly 32 raw bytes",
+                path.display()
+            )
+        })?;
         let bytes = Zeroizing::new(bytes);
         if let Some(existing) = self.0.get(&version)
             && !security::equal(&existing[..], &bytes[..])
         {
-            return Err("Conflicting KEK files for one version");
+            return Err(format!(
+                "Conflicting KEK file {} for version {version}",
+                path.display()
+            ));
         }
         self.0.insert(version, bytes);
         Ok(())
