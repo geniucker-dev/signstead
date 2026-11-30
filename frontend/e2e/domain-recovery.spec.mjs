@@ -12,6 +12,7 @@ const oldTxt='signstead-v1=old-local-proof-value';
 const oldDigest=createHash('sha256').update(oldTxt).digest('hex');
 const rows=[
   ['waiting',host,'draft',true,false,expire,`decode('${oldDigest}','hex')`,'NULL',''],
+  ['legacy','legacy.signstead.test','draft',true,false,expire,`decode('${oldDigest}','hex')`,'NULL',''],
   ['checked','checked.signstead.test','draft',true,true,expire,'NULL','NULL','old-probe'],
   ['reserved','reserved.signstead.test','draft',false,true,expire,'NULL','NULL','old-reserved-probe'],
   ['paused','paused.signstead.test','suspended',true,true,expire,'NULL','NULL','old-paused-probe'],
@@ -86,7 +87,9 @@ test('runtime recovery clears pending domain proofs and keeps domain ownership r
   expect(applied.exitCode,applied.stderr.toString()).toBe(0);
   expect(JSON.parse(applied.stdout.toString())).toMatchObject({changed:true});
   const after=snapshot();
-  for(const name of ['waiting','checked','reserved','paused']){
+  expect(original.legacy.domain_txt_digest).not.toBeNull();
+  expect(original.legacy.domain_txt_envelope).toBeNull();
+  for(const name of ['waiting','legacy','checked','reserved','paused']){
     expect(after[name]).toMatchObject({
       id:original[name].id,candidate_host:original[name].candidate_host,issuer:original[name].issuer,
       state:original[name].state,activated_at:original[name].activated_at,domain_external:original[name].domain_external,
@@ -115,7 +118,11 @@ test('runtime recovery clears pending domain proofs and keeps domain ownership r
 
   const project=base+'/'+after.waiting.id;
   expect((await fixtureFetch(secondary+probe)).status).toBe(404);
-  expect((await request(page,project+'/activate',{probe:'old-probe'})).status).toBe(400);
+  for(const [name,endpoint] of [['checked','activate'],['paused','domain/resume']]){
+    const stale=await request(page,base+'/'+after[name].id+'/'+endpoint,{probe:original[name].probe});
+    expect(stale).toEqual({status:400,body:{error:'domain_check_expired'}});
+  }
+  expect(snapshot()).toEqual(after);
   expect((await request(page,project+'/domain/proposal',{name:'waiting',host})).status).toBe(204);
   const refreshed=(await request(page,project)).body.project;
   const reserve=await request(page,project+'/domain/reserve',{host,revision:refreshed.domain_revision,operation:'start'});
