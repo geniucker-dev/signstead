@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 BUN=${BUN:-bun}
 PG_BIN=${PG_BIN:-$(pg_config --bindir)}
+export PG_BIN
 work=$(mktemp -d "${SIGNSTEAD_TEST_TMPDIR:-/tmp}/signstead-e2e.XXXXXXXX")
 fixture_pid=
 cleanup() {

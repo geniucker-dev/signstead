@@ -106,27 +106,29 @@ Restart with the destination key available, check readiness, sign in to a relyin
 
 Take a daily encrypted PostgreSQL archive and record its timestamp, Signstead version, and active KEK version from `signstead key kek-status`. Make a fresh archive during a write pause so the database and recorded KEK version agree. Save the matching original KEK bytes offline, separately from the archive and its encryption passphrase. Also save the deployment configuration, console and project host bindings, HTTPS edge and DNS configuration, and any CDN routing parameters. Limit access to these records.
 
-Run the following with Bash. Set `SOURCE_DATABASE_URL` to the source database connection and `BACKUP_FILE` to a new archive path. Store the OpenPGP passphrase in your offline recovery materials.
+Run the following with Bash on a machine that can reach PostgreSQL. Set `SOURCE_HOST`, `SOURCE_PORT`, `SOURCE_ROLE` and `SOURCE_DATABASE` to the source host (or Unix socket directory), port, login role and database name. Set `BACKUP_FILE` to a new archive path. For password authentication, point `PGPASSFILE` at a private file owned by the operator (mode `0600`) with matching `host:port:database:user:password` entries. Set its path in the environment for both backup and restore. Keep the OpenPGP passphrase in your offline recovery materials.
 
 ```bash
 set -euo pipefail
 umask 077
-pg_dump --format=custom --no-owner --no-acl --dbname="$SOURCE_DATABASE_URL" |
+pg_dump --host="$SOURCE_HOST" --port="$SOURCE_PORT" --username="$SOURCE_ROLE" \
+  --dbname="$SOURCE_DATABASE" --format=custom --no-owner --no-acl |
   gpg --symmetric --cipher-algo AES256 --output "$BACKUP_FILE.partial"
 mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 ```
 
 1. Record the time between the backup and the incident. Keep public ingress closed and all Signstead processes for the restore database stopped. Use a separate PostgreSQL instance and a new database. Run the matching Signstead build from a directory with the isolated configuration.
-2. Set `RESTORE_MAINTENANCE_URL` to the target cluster's administrative connection, `RESTORE_ROLE` to the target application role, `RESTORE_DATABASE` to the new database name, and `RESTORE_DATABASE_URL_FILE` to a private file containing the application connection URL for that database. Check both target connections before running the commands. Verify the archive before streaming it into the new database.
+2. Set `RESTORE_HOST` and `RESTORE_PORT` to the isolated target cluster, `RESTORE_ADMIN_ROLE` to a role allowed to create the database for `RESTORE_ROLE`, and `RESTORE_DATABASE` to the new database name. For password authentication, the passfile needs an entry for the administrative role on the maintenance database (`postgres`) and one for the application role on the new database. Point `RESTORE_DATABASE_URL_FILE` at the private connection file that Signstead will read. Check that it names the same target host, port, database and application role. Verify the archive before streaming it into the new database.
 
    ```bash
    set -euo pipefail
    export DATABASE_URL_FILE="$RESTORE_DATABASE_URL_FILE"
-   restore_url=$(cat "$DATABASE_URL_FILE")
+   export PGHOST="$RESTORE_HOST" PGPORT="$RESTORE_PORT"
    gpg --decrypt "$BACKUP_FILE" >/dev/null
-   createdb --maintenance-db="$RESTORE_MAINTENANCE_URL" --owner="$RESTORE_ROLE" "$RESTORE_DATABASE"
+   createdb --maintenance-db=postgres --username="$RESTORE_ADMIN_ROLE" --owner="$RESTORE_ROLE" -- "$RESTORE_DATABASE"
    gpg --decrypt "$BACKUP_FILE" |
-     pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname="$restore_url"
+     pg_restore --exit-on-error --single-transaction --no-owner --no-acl \
+       --username="$RESTORE_ROLE" --dbname="$RESTORE_DATABASE"
    signstead migrate
    signstead recovery revoke-runtime
    ```
