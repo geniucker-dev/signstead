@@ -16,8 +16,10 @@ need() {
 }
 
 check_generation_tools() {
-  need openssl mkdir chmod cat ln rm
+  need openssl mkdir chmod cat python3
   openssl version >/dev/null || fail 'OpenSSL is unavailable. No files were changed.'
+  python3 -c 'import os; raise SystemExit(not (callable(os.link) and callable(os.unlink)))' ||
+    fail 'Python 3 file publication is unavailable. No files were changed.'
 }
 
 # Publish the last file in each layout only after it is complete and readable.
@@ -27,8 +29,17 @@ publish_readonly() {
   shift
   "$@" > "$path.new"
   chmod 0444 "$path.new"
-  ln -T -- "$path.new" "$path"
-  rm -- "$path.new"
+  python3 - "$path" <<'PY'
+import os, sys
+
+target = sys.argv[1]
+pending = target + ".new"
+try:
+    os.link(pending, target)
+    os.unlink(pending)
+except OSError as error:
+    sys.exit(f"Could not publish {target}: {error.strerror}. Inspect {pending} before retrying.")
+PY
 }
 
 database_url_text() {
@@ -55,6 +66,15 @@ check_secrets_directory() {
     fail 'secrets must have no group or other permissions. Review its host permissions before retrying; no files were changed.'
 }
 
+check_pending_file() {
+  local path=$1 pending=$1.new
+  [[ -e $pending || -L $pending ]] || return 0
+  if [[ -f $pending && ! -L $pending && -f $path && ! -L $path && $pending -ef $path ]]; then
+    fail "Pending file $pending is a hard link to $path. When no preparation is running, remove only $pending and retry. No files changed."
+  fi
+  fail "Pending file $pending could not be confirmed as a hard link to $path. Inspect both paths before retrying. No files changed."
+}
+
 check_initial_files() {
   private_file secrets/postgres_password || fail 'Missing or invalid secrets/postgres_password. Recover the original file.'
   private_file secrets/database_url ||
@@ -78,7 +98,15 @@ print(name)
 }
 
 [[ -f compose.yaml ]] || fail 'Run from the deployment directory containing compose.yaml.'
-if [[ -e secrets || -L secrets ]]; then check_secrets_directory; fi
+if [[ -e secrets || -L secrets ]]; then
+  check_secrets_directory
+  check_pending_file secrets/database_url
+  check_pending_file secrets/signing_kek
+  if [[ -d secrets/kek && ! -L secrets/kek ]]; then
+    check_pending_file secrets/kek/1.key
+    check_pending_file secrets/kek/2.key
+  fi
+fi
 
 case ${1:-} in
   init)

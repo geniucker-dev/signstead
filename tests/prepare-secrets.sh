@@ -29,7 +29,7 @@ chmod +x bin/docker
 export PATH="$work/bin:$PATH"
 
 reject() {
-  if bash "$prepare" "$1" > rejected.log 2>&1; then
+  if bash "$prepare" "$@" > rejected.log 2>&1; then
     printf 'Expected %s to fail\n' "$1" >&2
     exit 1
   fi
@@ -39,7 +39,8 @@ printf 'synthetic-password' > secrets/postgres_password
 cp secrets/postgres_password password.original
 reject init
 cmp secrets/postgres_password password.original
-test ! -e secrets/database_url && test ! -e secrets/signing_kek
+test ! -e secrets/database_url
+test ! -e secrets/signing_kek
 
 printf 'postgres://signstead:synthetic-password@postgres/signstead' > secrets/database_url
 openssl rand 32 > secrets/signing_kek
@@ -76,6 +77,52 @@ cmp secrets/signing_kek v1.original
 cmp secrets/kek/1.key v1.original
 cmp secrets/kek/2.key v2.original
 
+# Model interruption after publishing the legacy v1 file and the ring v1 file.
+for published in secrets/signing_kek secrets/kek/1.key; do
+  ln -- "$published" "$published.new"
+  for phase in init prepare-kek-directory check-kek-directory; do
+    args=("$phase")
+    if [[ $phase == check-kek-directory ]]; then args+=(2); fi
+    reject "${args[@]}"
+    grep -Fq "$published.new is a hard link to $published" rejected.log
+    test "$published" -ef "$published.new"
+    cmp "$published.new" v1.original
+  done
+  rm -f -- "$published.new"
+done
+printf 'unverified pending bytes' > secrets/kek/2.key.new
+cp secrets/kek/2.key.new pending.original
+reject check-kek-directory 2
+grep -Fq 'secrets/kek/2.key.new could not be confirmed' rejected.log
+cmp secrets/kek/2.key.new pending.original
+cmp secrets/kek/2.key v2.original
+rm -- secrets/kek/2.key.new
+
+if (( EUID != 0 )); then
+  mkdir pty
+  (
+    cd pty
+    touch compose.yaml
+    mkdir incompatible
+    printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > incompatible/ln
+    chmod +x incompatible/ln
+    export PATH="$PWD/incompatible:$PATH"
+    export SIGNSTEAD_TEST_PREPARE="$prepare" VOLUME_FIXTURE=missing
+    for phase in init prepare-kek-directory; do
+      export SIGNSTEAD_TEST_PREPARE_PHASE=$phase
+      timeout 15 script -qec 'test -t 0 && exec bash "$SIGNSTEAD_TEST_PREPARE" "$SIGNSTEAD_TEST_PREPARE_PHASE"' /dev/null </dev/null >pty.log
+      if grep -Eq 'write-protected|[.]new' pty.log; then cat pty.log >&2; exit 1; fi
+    done
+    for published in secrets/{database_url,signing_kek,kek/1.key,kek/2.key}; do
+      test -s "$published"
+      test ! -e "$published.new"
+    done
+    bash "$prepare" init
+    bash "$prepare" prepare-kek-directory
+    printf 'PASS: non-root PTY initial setup and rotation left no pending file.\n'
+  )
+fi
+
 rm secrets/kek/1.key
 dd if=/dev/zero of=secrets/kek/1.key bs=32 count=1 status=none
 chmod 0444 secrets/kek/1.key
@@ -111,7 +158,7 @@ for scenario in present failure missing; do
 done
 # Supply every needed command except OpenSSL, without reaching real Docker.
 mkdir no-openssl
-for tool in bash stat wc docker python3 tr mkdir chmod cat ln rm cmp; do
+for tool in bash stat wc docker python3 tr mkdir chmod cat cmp; do
   ln -s "$(command -v "$tool")" "no-openssl/$tool"
 done
 (
@@ -127,6 +174,22 @@ done
   cd missing-tool
   touch compose.yaml
   export PATH="$work/no-openssl"
+  reject init
+  test ! -e secrets
+)
+mkdir bad-python bad-python-install
+cat > bad-python/python3 <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x bad-python/python3
+(
+  export PATH="$work/bad-python:$PATH"
+  reject prepare-kek-directory
+  test ! -e secrets/kek
+  cmp secrets/signing_kek v1.original
+  cd bad-python-install
+  touch compose.yaml
   reject init
   test ! -e secrets
 )
