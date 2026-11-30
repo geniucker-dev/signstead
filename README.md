@@ -81,7 +81,7 @@ Online access still uses five-minute resource tokens. To offer offline access, e
 
 An approved client sends `grant_type=refresh_token`, the current refresh token and the same `resource` to the token endpoint using HTTP Basic. Replace the stored refresh token after every successful response and serialize refreshes. Reuse of a consumed value revokes that connection and its access tokens. The family expires 30 days after the initial exchange. The client may send a subset of operations for the new access token. Disabling offline requests revokes the client’s offline connections while preserving its online connections. [OAuth refresh](https://www.rfc-editor.org/rfc/rfc6749.html#section-6) · [Rotation and replay](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2) · [Resource indicators](https://www.rfc-editor.org/rfc/rfc8707.html#section-2.2)
 
-The local test runner uses a synthetic read-only MCP resource. Production tool integrations, ChatGPT configuration and dynamic registration are separate milestones.
+The local MCP tests use a synthetic read-only resource. For a private website, register its exact OIDC callback in the project and assign access only to approved members.
 
 ### New API rc.52
 
