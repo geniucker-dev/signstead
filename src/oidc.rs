@@ -754,15 +754,21 @@ async fn exchange(
             .fetch_one(&mut *tx)
             .await?;
     let expiry = now + signing_keys::TOKEN_LIFETIME;
-    let (kid, envelope): (Uuid, Vec<u8>) = sqlx::query_as(
+    let (kid, version, envelope): (Uuid, i32, Vec<u8>) = sqlx::query_as(
         "UPDATE signing_keys SET last_token_expires=GREATEST(last_token_expires,$2)
-            WHERE project_id=$1 AND state='active' RETURNING kid,encrypted_key",
+            WHERE project_id=$1 AND state='active' RETURNING kid,kek_version,encrypted_key",
     )
     .bind(project.id)
     .bind(expiry)
     .fetch_one(&mut *tx)
     .await?;
-    let der = security::decrypt(&app.0.kek, project.id, kid, &envelope)?;
+    let der = security::decrypt(
+        app.0.keys.key(version)?,
+        version,
+        project.id,
+        kid,
+        &envelope,
+    )?;
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = Some(kid.to_string());
     let mut claims =

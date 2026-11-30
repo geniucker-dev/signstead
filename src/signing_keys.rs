@@ -8,13 +8,14 @@ const CLOCK_SKEW: i64 = 60;
 struct Key {
     state: String,
     encrypted_key: Option<Vec<u8>>,
+    kek_version: i32,
     ready: bool,
     retire_after: Option<i64>,
 }
 
 async fn get(tx: &mut Tx<'_>, project: Uuid, kid: Uuid) -> Result<Option<Key>> {
     Ok(sqlx::query_as(
-        "SELECT state,encrypted_key,retire_after,
+        "SELECT state,encrypted_key,kek_version,retire_after,
             published_at+$3*interval '1 second'<=clock_timestamp() AS ready
          FROM signing_keys WHERE project_id=$1 AND kid=$2",
     )
@@ -25,9 +26,9 @@ async fn get(tx: &mut Tx<'_>, project: Uuid, kid: Uuid) -> Result<Option<Key>> {
     .await?)
 }
 
-async fn active_key(tx: &mut Tx<'_>, project: Uuid) -> Result<(Uuid, Vec<u8>)> {
+async fn active_key(tx: &mut Tx<'_>, project: Uuid) -> Result<(Uuid, i32, Vec<u8>)> {
     Ok(sqlx::query_as(
-        "SELECT kid,encrypted_key FROM signing_keys WHERE project_id=$1 AND state='active'",
+        "SELECT kid,kek_version,encrypted_key FROM signing_keys WHERE project_id=$1 AND state='active'",
     )
     .bind(project)
     .fetch_one(&mut **tx)
@@ -54,40 +55,44 @@ async fn status(tx: &mut Tx<'_>, project: Uuid) -> Result<Value> {
     Ok(json!({"project":project,"project_state":state,"issuer":issuer,"keys":keys}))
 }
 
-pub(crate) fn load_legacy_kek() -> std::result::Result<[u8; 32], &'static str> {
-    let path = std::env::var_os("SIGNSTEAD_KEK_FILE").ok_or("SIGNSTEAD_KEK_FILE is required")?;
-    std::fs::read(path)
-        .map_err(|_| "Could not read KEK file")?
-        .try_into()
-        .map_err(|_| "KEK file must contain exactly 32 raw bytes")
-}
-
 pub(crate) async fn cli(
     db: &PgPool,
     args: Vec<String>,
 ) -> std::result::Result<Value, Box<dyn std::error::Error>> {
-    let usage = "Usage: signstead key status PROJECT | signstead key rotate PROJECT publish|activate|retire KID";
-    let project = args
-        .get(1)
-        .and_then(|id| id.parse::<Uuid>().ok())
-        .ok_or(usage)?;
+    let usage = "Usage: signstead key status PROJECT | key rotate PROJECT publish|activate|retire KID | key kek-status | key rewrap FROM TO";
     let result = match args.as_slice() {
-        [command, _] if command == "status" => {
+        [command, project] if command == "status" => {
+            let project = project.parse::<Uuid>().map_err(|_| usage)?;
             let mut tx = db.begin().await.map_err(|_| "Database unavailable")?;
             status(&mut tx, project).await
         }
-        [command, _, operation, key] if command == "rotate" => {
+        [command, project, operation, key] if command == "rotate" => {
+            let project = project.parse::<Uuid>().map_err(|_| usage)?;
             let kid = key.parse::<Uuid>().map_err(|_| usage)?;
-            let kek = match operation.as_str() {
-                "publish" | "activate" => Some(load_legacy_kek()?),
+            let ring = match operation.as_str() {
+                "publish" | "activate" => Some(kek::Keyring::load()?),
                 "retire" => None,
                 _ => return Err(usage.into()),
             };
-            rotate(db, project, operation, kid, kek).await
+            rotate(db, project, operation, kid, ring.as_ref()).await
+        }
+        [command] if command == "kek-status" => kek::status(db).await,
+        [command, from, to] if command == "rewrap" => {
+            let from = from
+                .parse::<i32>()
+                .ok()
+                .filter(|version| *version > 0)
+                .ok_or(usage)?;
+            let to = to
+                .parse::<i32>()
+                .ok()
+                .filter(|version| *version > 0 && *version != from)
+                .ok_or(usage)?;
+            kek::rewrap(db, &kek::Keyring::load()?, from, to).await
         }
         _ => return Err(usage.into()),
     };
-    result.map_err(|e| e.1.into())
+    result.map_err(|error| error.1.into())
 }
 
 async fn rotate(
@@ -95,9 +100,13 @@ async fn rotate(
     project: Uuid,
     operation: &str,
     kid: Uuid,
-    kek: Option<[u8; 32]>,
+    keys: Option<&kek::Keyring>,
 ) -> Result<Value> {
     let mut tx = db.begin().await?;
+    let version = match keys {
+        Some(keys) => kek::write_version(&mut tx, keys).await?,
+        None => kek::lock_policy(&mut tx, false).await?,
+    };
     let project_state: String =
         sqlx::query_scalar("SELECT state FROM projects WHERE id=$1 FOR UPDATE")
             .bind(project)
@@ -120,16 +129,24 @@ async fn rotate(
             if next {
                 return Err(Error::conflict("signing_key_already_pending"));
             }
-            let kek = kek.ok_or_else(Error::internal)?;
-            let (current, envelope) = active_key(&mut tx, project).await?;
-            security::decrypt(&kek, project, current, &envelope)?;
-            let (envelope, jwk) = security::signing_key(kek, project, kid).await?;
+            let keys = keys.ok_or_else(Error::internal)?;
+            let (current, old_version, envelope) = active_key(&mut tx, project).await?;
+            security::decrypt(
+                keys.key(old_version)?,
+                old_version,
+                project,
+                current,
+                &envelope,
+            )?;
+            let (envelope, jwk) =
+                security::signing_key(keys.key(version)?, version, project, kid).await?;
             sqlx::query(
                 "INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk,state)
-                VALUES ($1,$2,1,$3,$4,'next')",
+                VALUES ($1,$2,$3,$4,$5,'next')",
             )
             .bind(project)
             .bind(kid)
+            .bind(version)
             .bind(envelope)
             .bind(jwk)
             .execute(&mut *tx)
@@ -144,9 +161,10 @@ async fn rotate(
             if !next.ready {
                 return Err(Error::conflict("signing_key_cache_window"));
             }
-            let kek = kek.ok_or_else(Error::internal)?;
+            let keys = keys.ok_or_else(Error::internal)?;
             security::decrypt(
-                &kek,
+                keys.key(next.kek_version)?,
+                next.kek_version,
                 project,
                 kid,
                 &next.encrypted_key.ok_or_else(Error::internal)?,

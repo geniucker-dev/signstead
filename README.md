@@ -86,6 +86,20 @@ signstead key rotate PROJECT_UUID retire OLD_KID
 
 After publishing, check that the project's public JWKS contains both keys. Activation opens after the 60-second JWKS freshness window. Resuming a paused project restarts the window for any pending key. During the overlap existing tokens verify with the old public key. Retire it only after the CLI's reported retention deadline, which covers old ID token expiry and 60 seconds of clock skew. Configure the edge and relying parties to respect the advertised JWKS freshness deadline. The CLI reports key IDs, phases and deadlines.
 
+### Rewrap encrypted storage with a new KEK version
+
+The original `SIGNSTEAD_KEK_FILE` is version 1. For rotation, mount a read-only key directory and set `SIGNSTEAD_KEK_DIR`. Each `VERSION.key` file contains exactly 32 random bytes. The original version 1 file can remain mounted with the legacy variable during the transition. Keep each version bound to its original bytes and retain the source copy in offline backup.
+
+Use a maintenance window. Stop any server running a build older than this migration before changing the active KEK version. Install both versions for the operator CLI and run the following commands against the same database.
+
+```sh
+signstead key kek-status
+signstead key rewrap 1 2
+signstead key kek-status
+```
+
+Rewrap updates all encrypted signing keys, pending DNS challenges and the active version in one transaction. If it fails, restore any missing or damaged source material before retrying the same command. A retry after success verifies the destination without re-encrypting it. Restart with the destination key available, check readiness, sign in to a relying party and confirm any pending TXT handoff. Remove the source from the online mount after verification. A deliberate rollback uses both original files and the opposite explicit versions. Never substitute unrelated bytes under an existing version number.
+
 ### Member invitations and offboarding
 
 Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Resending requires confirming the status shown in the invitation list. Existing members confirm their current password before accepting additional group membership with the same account.

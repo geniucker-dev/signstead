@@ -1,5 +1,6 @@
 mod console;
 mod domain_dns;
+mod kek;
 mod mcp;
 mod member_management;
 mod oidc;
@@ -41,7 +42,8 @@ struct Config {
     admin: String,
     reserved: HashSet<String>,
     domain_dns: Option<std::net::SocketAddr>,
-    kek: [u8; 32],
+    keys: kek::Keyring,
+    passkey_decoy_key: zeroize::Zeroizing<[u8; 32]>,
     dummy_hash: String,
     password_slots: tokio::sync::Semaphore,
     key_slots: tokio::sync::Semaphore,
@@ -223,9 +225,11 @@ fn static_files(router: Router<App>, area: &str, paths: &[&str]) -> Router<App> 
 }
 
 async fn ready(State(app): State<App>) -> Result<StatusCode> {
-    sqlx::query("SELECT 1 FROM signing_keys LIMIT 1")
-        .execute(&app.0.db)
-        .await?;
+    let mut tx = app.0.db.begin().await?;
+    kek::write_version(&mut tx, &app.0.keys)
+        .await
+        .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "kek_unavailable"))?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -303,14 +307,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if reserved.contains(&admin) {
         return Err("The admin host cannot be allocated to projects".into());
     }
-    let kek = signing_keys::load_legacy_kek()?;
-    let keys = sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>)>(
-        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE projects.state IN ('active','suspended') AND encrypted_key IS NOT NULL")
-        .fetch_all(&db).await?;
-    for (project, kid, envelope) in keys {
-        security::decrypt(&kek, project, kid, &envelope)
-            .map_err(|_| "Could not open an active project signing key")?;
-    }
+    let keys = kek::Keyring::load()?;
+    let version = kek::initialize(&db, &keys).await.map_err(|error| error.1)?;
+    let passkey_decoy_key = keys.decoy_key(version).map_err(|error| error.1)?;
     let dummy_hash = security::hash(security::token())
         .await
         .map_err(|_| "Could not initialize password checks")?;
@@ -326,7 +325,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         admin,
         reserved,
         domain_dns,
-        kek,
+        keys,
+        passkey_decoy_key,
         dummy_hash,
         password_slots: tokio::sync::Semaphore::new(4),
         key_slots: tokio::sync::Semaphore::new(1),

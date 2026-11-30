@@ -404,8 +404,8 @@ struct StartAssertion {
 }
 
 fn decoy(app: &App, rp: &str, email: &str, index: usize) -> Vec<u8> {
-    let mut mac =
-        Hmac::<sha2::Sha256>::new_from_slice(&app.0.kek).expect("HMAC accepts a 32-byte key");
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&app.0.passkey_decoy_key[..])
+        .expect("HMAC accepts a 32-byte key");
     mac.update(b"signstead passkey allow list\0");
     mac.update(rp.as_bytes());
     mac.update(b"\0");

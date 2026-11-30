@@ -140,16 +140,26 @@ pub fn email(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
-fn key_aad(project: Uuid, kid: Uuid) -> String {
-    format!("signstead:v1:{project}:{kid}")
+pub(crate) fn key_aad(version: i32, project: Uuid, kid: Uuid) -> String {
+    format!("signstead:v{version}:{project}:{kid}")
 }
 
-pub async fn signing_key(kek: [u8; 32], project: Uuid, kid: Uuid) -> Result<(Vec<u8>, Value)> {
+pub async fn signing_key(
+    kek: &[u8; 32],
+    version: i32,
+    project: Uuid,
+    kid: Uuid,
+) -> Result<(Vec<u8>, Value)> {
+    let kek = zeroize::Zeroizing::new(*kek);
     tokio::task::spawn_blocking(move || {
         let failure = |_| Error::internal();
         let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(failure)?;
         let der = key.to_pkcs1_der().map_err(|_| Error::internal())?;
-        let envelope = seal(&kek, key_aad(project, kid).as_bytes(), der.as_bytes())?;
+        let envelope = seal(
+            &kek,
+            key_aad(version, project, kid).as_bytes(),
+            der.as_bytes(),
+        )?;
         let jwk = json!({"kty":"RSA","use":"sig","alg":"RS256","kid":kid,
             "n":encode(&key.n().to_bytes_be()),"e":encode(&key.e().to_bytes_be())});
         Ok((envelope, jwk))
@@ -158,33 +168,46 @@ pub async fn signing_key(kek: [u8; 32], project: Uuid, kid: Uuid) -> Result<(Vec
     .map_err(|_| Error::internal())?
 }
 
-pub fn decrypt(kek: &[u8; 32], project: Uuid, kid: Uuid, envelope: &[u8]) -> Result<Vec<u8>> {
-    open(kek, key_aad(project, kid).as_bytes(), envelope)
+pub fn decrypt(
+    kek: &[u8; 32],
+    version: i32,
+    project: Uuid,
+    kid: Uuid,
+    envelope: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    open(kek, key_aad(version, project, kid).as_bytes(), envelope).map(zeroize::Zeroizing::new)
 }
 
-pub fn seal_domain_txt(kek: &[u8; 32], project: Uuid, host: &str, value: &str) -> Result<Vec<u8>> {
+pub(crate) fn domain_aad(version: i32, project: Uuid, host: &str) -> String {
+    format!("signstead:domain-txt:v{version}:{project}:{host}")
+}
+
+pub fn seal_domain_txt(
+    kek: &[u8; 32],
+    version: i32,
+    project: Uuid,
+    host: &str,
+    value: &str,
+) -> Result<Vec<u8>> {
     seal(
         kek,
-        format!("signstead:domain-txt:v1:{project}:{host}").as_bytes(),
+        domain_aad(version, project, host).as_bytes(),
         value.as_bytes(),
     )
 }
 
 pub fn open_domain_txt(
     kek: &[u8; 32],
+    version: i32,
     project: Uuid,
     host: &str,
     envelope: &[u8],
 ) -> Result<String> {
-    let value = open(
-        kek,
-        format!("signstead:domain-txt:v1:{project}:{host}").as_bytes(),
-        envelope,
-    )?;
+    let value = open(kek, domain_aad(version, project, host).as_bytes(), envelope)?;
     String::from_utf8(value).map_err(|_| Error::internal())
 }
 
-fn seal(kek: &[u8; 32], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn seal(kek: &[u8; 32], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     let nonce = random::<12>();
     let mut envelope = nonce.to_vec();
     envelope.extend(
@@ -195,7 +218,7 @@ fn seal(kek: &[u8; 32], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     Ok(envelope)
 }
 
-fn open(kek: &[u8; 32], aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn open(kek: &[u8; 32], aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>> {
     let (nonce, msg) = envelope.split_at_checked(12).ok_or_else(Error::internal)?;
     Aes256Gcm::new(kek.into())
         .decrypt(nonce.into(), Payload { msg, aad })

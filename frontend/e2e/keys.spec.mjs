@@ -1,6 +1,7 @@
 import {test,expect} from '@playwright/test';
-import {createHash,createPublicKey,randomUUID,verify} from 'node:crypto';
-import {primary,secondary,rp,fixtureFetch} from './network.mjs';
+import {createHash,createPublicKey,randomBytes,randomUUID,verify} from 'node:crypto';
+import {writeFileSync} from 'node:fs';
+import {primary,secondary,external,rp,fixtureFetch} from './network.mjs';
 
 const email='key-owner@example.test';
 const password='synthetic key project password';
@@ -47,8 +48,8 @@ async function jwks(origin) {
   return (await response.json()).keys;
 }
 
-function cli(args,expected) {
-  const result=Bun.spawnSync([process.env.SIGNSTEAD_TEST_APP,'key',...args]);
+function cli(args,expected,env=process.env) {
+  const result=Bun.spawnSync([process.env.SIGNSTEAD_TEST_APP,'key',...args],{env});
   if(expected) {
     expect(result.exitCode).toBe(1);
     expect(result.stdout.toString()).toBe('');
@@ -77,7 +78,7 @@ function signedBy(jwt,keys) {
   return {kid:data.kid,claims:JSON.parse(Buffer.from(body,'base64url').toString())};
 }
 
-test('project signing keys overlap safely and leave the second project independent',async({page,browser})=>{
+test('signing rotation, KEK rewrap and project isolation',async({page,browser})=>{
   test.setTimeout(180_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill(email);
@@ -149,7 +150,69 @@ test('project signing keys overlap safely and leave the second project independe
     const audit=auditState.events.filter(event=>event.action.startsWith('signing_key.'));
     expect(audit.map(event=>event.action).sort()).toEqual(['signing_key.activated','signing_key.published','signing_key.retired']);
     expect(audit.every(event=>[oldKey.kid,next].includes(event.target))).toBe(true);
+    await exerciseKek({page,browserMember:member,project,path,account,website,issue,otherKeys:unaffected,fixtureHeaders});
+
   } finally {
     await member.context().close();
   }
 });
+
+
+async function exerciseKek({page,browserMember,project,path,account,website,issue,otherKeys,fixtureHeaders}) {
+  expect(cli(['kek-status'])).toMatchObject({version:1,registered_versions:[1]});
+  const pending=randomUUID();
+  cli(['rotate',project,'publish',pending]);
+  const published=await jwks(primary);
+  expect(published.some(key=>key.kid===pending)).toBe(true);
+  const host=new URL(external).hostname;
+  const draft=await checked(page,'/api/console/projects',{name:'Pending external TXT',host});
+  const draftPath='/api/console/projects/'+draft.id;
+  const {project:claim}=await api(page,draftPath);
+  await checked(page,draftPath+'/domain/reserve',{host,revision:claim.domain_revision,operation:'start'});
+  const disclosed=(await api(page,draftPath)).domain_record;
+  expect(disclosed.value).toMatch(/^signstead-v1=/);
+  const keyDir=process.env.SIGNSTEAD_TEST_KEK_DIR;
+  writeFileSync(keyDir+'/2.key',randomBytes(32),{mode:0o400,flag:'wx'});
+  const env={...process.env,SIGNSTEAD_KEK_DIR:keyDir};
+
+  // The signer is rewrapped before the deliberately damaged second envelope
+  // is opened. PostgreSQL must roll that earlier write back as well.
+  sql("CREATE TABLE rewrap_before AS SELECT project_id,kid,encrypted_key FROM signing_keys WHERE encrypted_key IS NOT NULL");
+  sql("CREATE TABLE rewrap_txt_before AS SELECT id,domain_txt_envelope FROM projects WHERE id='"+draft.id+"'");
+  sql("UPDATE projects SET domain_txt_envelope=decode('01','hex') WHERE id='"+draft.id+"'");
+  cli(['rewrap','1','2'],'kek_envelope_authentication_failed',env);
+  expect(cli(['kek-status'])).toMatchObject({version:1,registered_versions:[1],signing_envelopes:3,domain_txt_envelopes:1});
+  expect(sql("SELECT count(*) FROM signing_keys k JOIN rewrap_before b USING (project_id,kid) WHERE k.kek_version=1 AND k.encrypted_key=b.encrypted_key")).toBe('3');
+  sql("UPDATE projects p SET domain_txt_envelope=b.domain_txt_envelope FROM rewrap_txt_before b WHERE p.id=b.id");
+  const wrapped=cli(['rewrap','1','2'],undefined,env);
+  expect(wrapped).toEqual({version:2,signing_envelopes:3,domain_txt_envelopes:1,changed:true});
+  expect(cli(['rewrap','1','2'],undefined,env)).toEqual({...wrapped,changed:false});
+  expect(sql("SELECT count(*) FROM signing_keys k JOIN rewrap_before b USING (project_id,kid) WHERE k.kek_version=2 AND k.encrypted_key<>b.encrypted_key")).toBe('3');
+  expect(sql("SELECT count(*) FROM projects p JOIN rewrap_txt_before b USING(id) WHERE p.domain_txt_kek_version=2 AND p.domain_txt_envelope<>b.domain_txt_envelope")).toBe('1');
+  const ops='http://127.0.0.1:'+process.env.SIGNSTEAD_TEST_OPS_PORT;
+  expect((await fetch(ops+'/readyz')).status).toBe(503);
+  expect((await fixtureFetch(rp+'/fixture/restart-keyring',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
+  expect((await fetch(ops+'/readyz')).status).toBe(204);
+  expect((await api(page,draftPath)).domain_record).toEqual(disclosed);
+  expect(await jwks(primary)).toEqual(published);
+  expect(await jwks(secondary)).toEqual(otherKeys);
+  expect(signedBy(await issue(),published).claims).toMatchObject({iss:primary,sub:account.id,aud:website.id});
+  await browserMember.goto(primary+'/account');
+  expect((await api(browserMember,'/api/project/account')).id).toBe(account.id);
+  const versioned={...env};
+  delete versioned.SIGNSTEAD_KEK_FILE;
+  expect(cli(['rewrap','1','2'],undefined,versioned)).toEqual({...wrapped,changed:false});
+
+  const wrong=process.env.SIGNSTEAD_TEST_KEK_DIR+'/wrong-legacy';
+  writeFileSync(wrong,randomBytes(32),{mode:0o400,flag:'wx'});
+  cli(['rewrap','2','1'],'kek_version_key_mismatch',{...env,SIGNSTEAD_KEK_FILE:wrong});
+  expect(cli(['kek-status'])).toMatchObject({version:2,registered_versions:[1,2]});
+  expect(cli(['rewrap','2','1'],undefined,env)).toEqual({...wrapped,version:1});
+  expect(cli(['rewrap','1','2'],undefined,env)).toEqual(wrapped);
+  expect((await api(page,draftPath)).domain_record).toEqual(disclosed);
+  expect(signedBy(await issue(),published).claims.sub).toBe(account.id);
+  const status=await api(page,path);
+  expect(status.project.issuer).toBe(primary);
+  const events=sql("SELECT count(*) FROM audit_events WHERE action='kek.rewrapped' AND project_id IS NULL AND actor_id IS NULL");
+  expect(events).toBe('3');
+}

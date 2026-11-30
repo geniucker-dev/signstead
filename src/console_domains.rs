@@ -158,15 +158,16 @@ async fn begin_check(
     id: Uuid,
     host: &str,
     external: bool,
+    version: i32,
 ) -> Result<Option<String>> {
     let challenge = external.then(|| format!("signstead-v1={}", token()));
     let envelope = challenge
         .as_deref()
-        .map(|value| security::seal_domain_txt(&app.0.kek, id, host, value))
+        .map(|value| security::seal_domain_txt(app.0.keys.key(version)?, version, id, host, value))
         .transpose()?;
     sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),host=$2,domain_external=$3,domain_verified=NOT $3,
-        domain_expires_at=clock_timestamp()+interval '24 hours',domain_txt_digest=$4,probe=$5,domain_txt_envelope=$6
+        domain_expires_at=clock_timestamp()+interval '24 hours',domain_txt_digest=$4,probe=$5,domain_txt_envelope=$6,domain_txt_kek_version=$7
         WHERE id=$1",
     )
     .bind(id)
@@ -175,6 +176,7 @@ async fn begin_check(
     .bind(challenge.as_deref().map(digest))
     .bind(if external { String::new() } else { token() })
     .bind(envelope)
+    .bind(version)
     .execute(&mut **tx)
     .await?;
     Ok(challenge)
@@ -225,6 +227,7 @@ async fn reserve(
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     namespace(&mut tx).await?;
+    let version = kek::write_version(&mut tx, &app.0.keys).await?;
     let project = locked_project(&mut tx, id).await?;
     let expected = input
         .host
@@ -244,7 +247,7 @@ async fn reserve(
     }
     free_expired(&mut tx, host).await?;
     let external = project.domain_external || !app.0.reserved.contains(host);
-    let challenge = begin_check(&app, &mut tx, id, host, external).await?;
+    let challenge = begin_check(&app, &mut tx, id, host, external, version).await?;
     audit(
         &mut tx,
         Some(id),
@@ -301,14 +304,15 @@ async fn release(
 
 // Called by the scoped project-details route with the project read-locked.
 pub(super) async fn dns_record(app: &App, tx: &mut Tx<'_>, id: Uuid) -> Result<Option<Value>> {
-    let record: Option<(String,Vec<u8>)> = sqlx::query_as(
-        "SELECT host,domain_txt_envelope FROM projects WHERE id=$1 AND state IN ('draft','suspended')
+    let record: Option<(String,i32,Vec<u8>)> = sqlx::query_as(
+        "SELECT host,domain_txt_kek_version,domain_txt_envelope FROM projects WHERE id=$1 AND state IN ('draft','suspended')
          AND domain_external AND NOT domain_verified AND domain_expires_at>clock_timestamp()
          AND domain_txt_envelope IS NOT NULL")
         .bind(id).fetch_optional(&mut **tx).await?;
     record
-        .map(|(host, envelope)| {
-            let value = security::open_domain_txt(&app.0.kek, id, &host, &envelope)?;
+        .map(|(host, version, envelope)| {
+            let value =
+                security::open_domain_txt(app.0.keys.key(version)?, version, id, &host, &envelope)?;
             Ok(json!({"name":format!("_signstead.{host}"),"type":"TXT","value":value}))
         })
         .transpose()
@@ -396,6 +400,7 @@ async fn activate(
 ) -> Result<StatusCode> {
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let version = kek::write_version(&mut tx, &app.0.keys).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state == "active" {
         tx.commit().await?;
@@ -407,10 +412,11 @@ async fn activate(
     let host = check_probe(&app, &project, &input.probe)?;
     let _permit = app.0.key_slots.try_acquire().map_err(|_| Error::busy())?;
     let kid = Uuid::new_v4();
-    let (envelope, jwk) = security::signing_key(app.0.kek, id, kid).await?;
-    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
+    let (envelope, jwk) = security::signing_key(app.0.keys.key(version)?, version, id, kid).await?;
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,$3,$4,$5)")
         .bind(id)
         .bind(kid)
+        .bind(version)
         .bind(envelope)
         .bind(jwk)
         .execute(&mut *tx)
@@ -491,6 +497,7 @@ async fn recheck(
 ) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let version = kek::write_version(&mut tx, &app.0.keys).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state != "suspended" {
         return Err(Error::bad("domain_not_paused"));
@@ -507,7 +514,7 @@ async fn recheck(
     if external && host.len() > 242 {
         return Err(Error::bad("invalid_host"));
     }
-    let challenge = begin_check(&app, &mut tx, id, host, external).await?;
+    let challenge = begin_check(&app, &mut tx, id, host, external, version).await?;
     audit(
         &mut tx,
         Some(id),

@@ -31,9 +31,14 @@ const flowCookie = '__Host-test-flow';
 
 const appPath=process.env.SIGNSTEAD_TEST_APP;
 const readiness='http://'+process.env.SIGNSTEAD_OPS_LISTEN+'/readyz';
-const startApp=hosts=>Bun.spawn([appPath,'serve'],{
-  env:{...process.env,SIGNSTEAD_PROJECT_HOSTS:hosts},stdout:'inherit',stderr:'inherit',
-});
+const startApp=(hosts,versioned=false)=>{
+  const env={...process.env,SIGNSTEAD_PROJECT_HOSTS:hosts};
+  if(versioned){
+    delete env.SIGNSTEAD_KEK_FILE;
+    env.SIGNSTEAD_KEK_DIR=process.env.SIGNSTEAD_TEST_KEK_DIR;
+  }
+  return Bun.spawn([appPath,'serve'],{env,stdout:'inherit',stderr:'inherit'});
+};
 let backend=startApp(process.env.SIGNSTEAD_PROJECT_HOSTS);
 let restarting=false;
 let stopping=false;
@@ -44,7 +49,7 @@ process.on('SIGTERM',async()=>{
   process.exit(0);
 });
 
-async function restartBackend() {
+async function restartBackend({keyring=false}={}) {
   if (restarting || stopping) return false;
   restarting=true;
   try {
@@ -53,7 +58,8 @@ async function restartBackend() {
     if (stopping) return false;
     // This test profile keeps primary preconfigured, drops secondary and
     // adds the existing TXT-verified external host to the operator list.
-    backend=startApp([primary,external].map(origin=>new URL(origin).hostname).join(','));
+    const hosts=keyring?process.env.SIGNSTEAD_PROJECT_HOSTS:[primary,external].map(origin=>new URL(origin).hostname).join(',');
+    backend=startApp(hosts,keyring);
     for (let attempt=0;attempt<100;attempt++) {
       const live=await fetch(readiness,{signal:AbortSignal.timeout(500)}).catch(()=>null);
       if (live?.ok) return true;
@@ -70,6 +76,10 @@ async function website(req, res) {
   res.setHeader('Referrer-Policy','no-referrer');
   const url = new URL(req.url, rp);
   if (await mcpFixture(req,res,url,{send,cookie,setCookie,redirect})) return;
+  if (url.pathname === '/fixture/restart-keyring' && req.method === 'POST') {
+    if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
+    return send(res,await restartBackend({keyring:true})?200:503,{});
+  }
   if (url.pathname === '/fixture/restart' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
     return send(res,await restartBackend()?200:503,{});
