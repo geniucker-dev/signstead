@@ -55,49 +55,73 @@ async fn status(tx: &mut Tx<'_>, project: Uuid) -> Result<Value> {
     Ok(json!({"project":project,"project_state":state,"issuer":issuer,"keys":keys}))
 }
 
-pub(crate) async fn cli(
-    db: &PgPool,
-    args: Vec<String>,
-) -> std::result::Result<Value, Box<dyn std::error::Error>> {
-    let usage = "Usage: signstead key status PROJECT | key rotate PROJECT publish|activate|retire KID | key kek-status | key rewrap FROM TO EXPECTED_REVISION";
-    let result = match args.as_slice() {
-        [command, project] if command == "status" => {
-            let project = project.parse::<Uuid>().map_err(|_| usage)?;
-            let mut tx = db.begin().await.map_err(|_| "Database unavailable")?;
-            status(&mut tx, project).await
+pub(crate) enum KeyCommand {
+    CheckFiles(Vec<i32>),
+    Status(Uuid),
+    Rotate(Uuid, String, Uuid),
+    KekStatus,
+    Rewrap(i32, i32, i64),
+}
+
+impl KeyCommand {
+    pub(crate) fn parse(args: &[&str]) -> std::result::Result<Self, &'static str> {
+        let usage = "Usage: signstead key check-files VERSION [VERSION ...] | key status PROJECT | key rotate PROJECT publish|activate|retire KID | key kek-status | key rewrap FROM TO EXPECTED_REVISION";
+        let version = |value: &str| value.parse::<i32>().ok().filter(|v| *v > 0).ok_or(usage);
+        let id = |value: &str| value.parse::<Uuid>().map_err(|_| usage);
+        match args {
+            ["check-files", versions @ ..] if !versions.is_empty() => Ok(Self::CheckFiles(
+                versions
+                    .iter()
+                    .map(|v| version(v))
+                    .collect::<std::result::Result<_, _>>()?,
+            )),
+            ["status", project] => Ok(Self::Status(id(project)?)),
+            ["rotate", project, operation, key]
+                if matches!(*operation, "publish" | "activate" | "retire") =>
+            {
+                Ok(Self::Rotate(id(project)?, (*operation).into(), id(key)?))
+            }
+            ["kek-status"] => Ok(Self::KekStatus),
+            ["rewrap", from, to, revision] => {
+                let from = version(from)?;
+                let to = version(to)?;
+                let revision = revision
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v >= 0)
+                    .ok_or(usage)?;
+                if from == to {
+                    return Err(usage);
+                }
+                Ok(Self::Rewrap(from, to, revision))
+            }
+            _ => Err(usage),
         }
-        [command, project, operation, key] if command == "rotate" => {
-            let project = project.parse::<Uuid>().map_err(|_| usage)?;
-            let kid = key.parse::<Uuid>().map_err(|_| usage)?;
-            let ring = match operation.as_str() {
-                "publish" | "activate" => Some(kek::Keyring::load()?),
-                "retire" => None,
-                _ => return Err(usage.into()),
-            };
-            rotate(db, project, operation, kid, ring.as_ref()).await
-        }
-        [command] if command == "kek-status" => kek::status(db).await,
-        [command, from, to, revision] if command == "rewrap" => {
-            let from = from
-                .parse::<i32>()
-                .ok()
-                .filter(|version| *version > 0)
-                .ok_or(usage)?;
-            let to = to
-                .parse::<i32>()
-                .ok()
-                .filter(|version| *version > 0 && *version != from)
-                .ok_or(usage)?;
-            let revision = revision
-                .parse::<i64>()
-                .ok()
-                .filter(|revision| *revision >= 0)
-                .ok_or(usage)?;
-            kek::rewrap(db, &kek::Keyring::load()?, from, to, revision).await
-        }
-        _ => return Err(usage.into()),
-    };
-    result.map_err(|error| error.1.into())
+    }
+
+    pub(crate) async fn run(
+        self,
+        db: &PgPool,
+    ) -> std::result::Result<Value, Box<dyn std::error::Error>> {
+        let result = match self {
+            Self::CheckFiles(_) => return Err("Key file checks do not use the database".into()),
+            Self::Status(project) => {
+                let mut tx = db.begin().await.map_err(|_| "Database unavailable")?;
+                status(&mut tx, project).await
+            }
+            Self::Rotate(project, operation, kid) => {
+                let ring = (operation != "retire")
+                    .then(kek::Keyring::load)
+                    .transpose()?;
+                rotate(db, project, &operation, kid, ring.as_ref()).await
+            }
+            Self::KekStatus => kek::status(db).await,
+            Self::Rewrap(from, to, revision) => {
+                kek::rewrap(db, &kek::Keyring::load()?, from, to, revision).await
+            }
+        };
+        result.map_err(|error| error.1.into())
+    }
 }
 
 async fn rotate(

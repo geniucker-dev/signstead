@@ -247,40 +247,79 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+enum Command {
+    Serve,
+    Migrate,
+    Bootstrap,
+    RevokeRuntime,
+    ResetConsole {
+        email: String,
+        revoke_passkeys: bool,
+    },
+    CheckTarget {
+        maintenance_role: Option<String>,
+    },
+    Key(signing_keys::KeyCommand),
+}
+
+impl Command {
+    fn parse(args: &[&str]) -> std::result::Result<(bool, Self), &'static str> {
+        let (pg_env, args) = match args {
+            ["--pg-env", rest @ ..] => (true, rest),
+            _ => (false, args),
+        };
+        if args.contains(&"--pg-env") {
+            return Err("--pg-env must appear once, before the command");
+        }
+        let command = match args {
+            [] | ["serve"] => Self::Serve,
+            ["migrate"] => Self::Migrate,
+            ["bootstrap-token"] if !pg_env => Self::Bootstrap,
+            ["recovery", "revoke-runtime"] => Self::RevokeRuntime,
+            ["recovery", "reset-console", email]
+            | ["recovery", "reset-console", email, "--revoke-passkeys"] => Self::ResetConsole {
+                email: security::email(email).map_err(|_| "Invalid administrator email")?,
+                revoke_passkeys: args.len() == 4,
+            },
+            ["recovery", "check-target"] if pg_env => Self::CheckTarget {
+                maintenance_role: None,
+            },
+            ["recovery", "check-target", role] if pg_env => Self::CheckTarget {
+                maintenance_role: Some((*role).into()),
+            },
+            ["key", args @ ..] if !pg_env => Self::Key(signing_keys::KeyCommand::parse(args)?),
+            _ => {
+                return Err(
+                    "Usage: signstead serve | migrate | bootstrap-token | recovery reset-console EMAIL [--revoke-passkeys] | recovery revoke-runtime | key ...; --pg-env supports serve, migrate and recovery commands",
+                );
+            }
+        };
+        Ok((pg_env, command))
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1).peekable();
-    let pg_env = args.next_if(|arg| arg == "--pg-env").is_some();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (pg_env, command) = Command::parse(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    if matches!(command, Command::Bootstrap | Command::ResetConsole { .. })
+        && !std::io::stdout().is_terminal()
+    {
+        return Err(
+            "Run bootstrap-token or recovery reset-console in an interactive terminal".into(),
+        );
+    }
     if !pg_env {
         dotenvy::dotenv().ok();
     }
-    let action = args.next().unwrap_or_else(|| "serve".into());
-    if !matches!(
-        action.as_str(),
-        "serve" | "migrate" | "bootstrap-token" | "recovery" | "key"
-    ) {
-        return Err(
-            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL|recovery revoke-runtime|key ...]"
-                .into(),
-        );
-    }
-    let recovery_action = if action == "recovery" {
-        args.next()
-    } else {
-        None
-    };
-    if recovery_action.as_deref() == Some("revoke-runtime") && args.next().is_some() {
-        return Err("Usage: signstead recovery revoke-runtime".into());
-    }
-    if pg_env
-        && !(matches!(action.as_str(), "migrate" | "serve") && args.peek().is_none()
-            || recovery_action.as_deref() == Some("revoke-runtime"))
-    {
-        return Err("Use --pg-env with migrate, recovery revoke-runtime or serve".into());
-    }
-    if action == "key" && args.next_if(|arg| arg == "check-files").is_some() {
-        kek::check_files(args)?;
+    if let Command::Key(signing_keys::KeyCommand::CheckFiles(versions)) = &command {
+        kek::check_files(versions)?;
         println!("Configured KEK files are readable.");
+        return Ok(());
+    }
+    if let Command::CheckTarget { maintenance_role } = &command {
+        recovery_database::check(maintenance_role.as_deref()).await?;
+        println!("Recovery database connection checked.");
         return Ok(());
     }
     let pool = PgPoolOptions::new()
@@ -297,20 +336,26 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     .map_err(|_| "Database connection failed")?;
     sqlx::migrate!().run(&db).await?;
-    if action == "migrate" {
-        return Ok(());
-    }
-    if action == "key" {
-        println!("{}", signing_keys::cli(&db, args.collect()).await?);
-        return Ok(());
-    }
-    if recovery_action.as_deref() == Some("revoke-runtime") {
-        let result = runtime_recovery::revoke(&db)
-            .await
-            .map_err(|error| error.1)?;
-        println!("{result}");
-        return Ok(());
-    }
+    let bootstrap = matches!(command, Command::Bootstrap);
+    let reset = match command {
+        Command::Migrate => return Ok(()),
+        Command::Key(action) => {
+            println!("{}", action.run(&db).await?);
+            return Ok(());
+        }
+        Command::RevokeRuntime => {
+            let result = runtime_recovery::revoke(&db)
+                .await
+                .map_err(|error| error.1)?;
+            println!("{result}");
+            return Ok(());
+        }
+        Command::ResetConsole {
+            email,
+            revoke_passkeys,
+        } => Some((email, revoke_passkeys)),
+        _ => None,
+    };
     let admin = security::host(&std::env::var("SIGNSTEAD_ADMIN_HOST")?)
         .map_err(|_| "Invalid SIGNSTEAD_ADMIN_HOST")?;
     let reserved = std::env::var("SIGNSTEAD_PROJECT_HOSTS")
@@ -333,30 +378,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if domain_allocated {
         return Err("The admin host is already allocated to a project".into());
     }
-    if action == "bootstrap-token" {
-        if !std::io::stdout().is_terminal() {
-            return Err("Bootstrap requires an interactive terminal".into());
-        }
+    if bootstrap {
         let token = console::bootstrap(&db)
             .await
             .map_err(|_| "Bootstrap unavailable")?;
         println!("https://{admin}/console/claim#token={token}");
         return Ok(());
     }
-    if action == "recovery" {
-        if !std::io::stdout().is_terminal() || recovery_action.as_deref() != Some("reset-console") {
-            return Err(
-                "Run signstead recovery reset-console EMAIL in an interactive terminal".into(),
-            );
-        }
-        let email = args
-            .next()
-            .ok_or("Recovery requires the existing instance administrator email")?;
-        let revoke_passkeys = match args.next().as_deref() {
-            None => false,
-            Some("--revoke-passkeys") if args.next().is_none() => true,
-            _ => return Err("Unexpected recovery arguments".into()),
-        };
+    if let Some((email, revoke_passkeys)) = reset {
         let token = console::issue_recovery(&db, &email, revoke_passkeys)
             .await
             .map_err(|_| "Recovery unavailable for this administrator")?;

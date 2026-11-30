@@ -5,25 +5,10 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Keyring(BTreeMap<i32, Zeroizing<[u8; 32]>>);
 
-pub(crate) fn check_files(
-    versions: impl Iterator<Item = String>,
-) -> std::result::Result<(), String> {
-    let usage = "Usage: signstead key check-files VERSION [VERSION ...]";
-    let mut versions = versions
-        .map(|raw| {
-            raw.parse::<i32>()
-                .ok()
-                .filter(|version| *version > 0)
-                .ok_or(usage)
-        })
-        .peekable();
-    if versions.peek().is_none() {
-        return Err(usage.into());
-    }
+pub(crate) fn check_files(versions: &[i32]) -> std::result::Result<(), String> {
     let ring = Keyring::load()?;
     for version in versions {
-        let version = version?;
-        if !ring.0.contains_key(&version) {
+        if !ring.0.contains_key(version) {
             return Err(format!(
                 "KEK version {version} is missing from the configured keyring"
             ));

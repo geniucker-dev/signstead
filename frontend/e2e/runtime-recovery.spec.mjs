@@ -83,22 +83,24 @@ function backupAndRestore() {
   mkdirSync(env.GNUPGHOME,{mode:0o700});
   writeFileSync(work+'/archive-passphrase',randomBytes(32).toString('hex'),{mode:0o600});
   mkdirSync(work+'/offline-keys',{mode:0o700});
+  mkdirSync(work+'/recovery-tools',{mode:0o700});
   mkdirSync(work+'/restored-socket',{mode:0o700});
+  writeFileSync(work+'/recovery-tools/gpg',`#!/usr/bin/env bash
+exec "$SIGNSTEAD_TEST_REAL_GPG" --batch --pinentry-mode loopback --no-symkey-cache \
+  --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" "$@"
+`,{mode:0o700});
   copyFileSync(process.env.SIGNSTEAD_KEK_FILE,work+'/offline-keys/1.key');
   const result=command(['bash','-euo','pipefail','-c',`
     umask 077
     "$PG_BIN/pg_dump" --format=custom --no-owner --no-acl --dbname="$SIGNSTEAD_TEST_SOURCE_URL" |
       gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
         --symmetric --cipher-algo AES256 --output "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg"
-    gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
-      --decrypt "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg" >/dev/null
     "$PG_BIN/initdb" -A trust -U signstead -D "$SIGNSTEAD_TEST_WORK/restored-pg" >"$SIGNSTEAD_TEST_WORK/restored-initdb.log"
     "$PG_BIN/pg_ctl" -D "$SIGNSTEAD_TEST_WORK/restored-pg" -l "$SIGNSTEAD_TEST_WORK/restored-postgres.log" -w start \
       -o "-c listen_addresses='' -k '$SIGNSTEAD_TEST_WORK/restored-socket'"
-    "$PG_BIN/createdb" --maintenance-db=postgres --username=signstead --owner="$PGUSER" -- "$PGDATABASE"
-    gpg --batch --pinentry-mode loopback --no-symkey-cache --passphrase-file "$SIGNSTEAD_TEST_WORK/archive-passphrase" \
-      --decrypt "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg" |
-      "$PG_BIN/pg_restore" --exit-on-error --single-transaction --no-owner --no-acl --dbname="$PGDATABASE"
+    export SIGNSTEAD_TEST_REAL_GPG=$(command -v gpg)
+    export PATH="$SIGNSTEAD_TEST_WORK/recovery-tools:$PG_BIN:$PATH"
+    SIGNSTEAD_BIN="$SIGNSTEAD_TEST_APP" bash ../scripts/restore-database.sh "$SIGNSTEAD_TEST_WORK/recovery.dump.gpg" signstead
   `],env);
   expect(result.status,result.err).toBe(0);
   copyFileSync(work+'/offline-keys/1.key',work+'/restored-kek');
@@ -283,6 +285,12 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
     expect(snapshot(destination)).toBe(persistent);
 
     const app=process.env.SIGNSTEAD_TEST_APP;
+    writeFileSync(work+'/.env','DATABASE_URL='+source+'\n',{mode:0o600});
+    for(const args of ['migrate --pg-env','serve --pg-env','migrate extra','recovery revoke-runtime extra']){
+      const invalid=command(['bash','-ec','cd "$SIGNSTEAD_TEST_WORK"; exec "$SIGNSTEAD_TEST_APP" '+args],restoreEnv);
+      expect(invalid.status).toBe(1);
+      expect(invalid.err).toMatch(/--pg-env must appear once|Usage: signstead/);
+    }
     const appliedEnv={...restoreEnv};
     delete appliedEnv.SIGNSTEAD_ADMIN_HOST;
     delete appliedEnv.SIGNSTEAD_KEK_FILE;
@@ -370,6 +378,15 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
     await connect();
     expect((await call()).status).toBe(200);
     expect((await refresh()).status).toBe(200);
+    const reset=command(['script','-qec',
+      'cd "$SIGNSTEAD_TEST_WORK" && exec "$SIGNSTEAD_TEST_APP" --pg-env recovery reset-console '+administrator,
+      '/dev/null'],restoreEnv);
+    expect(reset.status).toBe(0);
+    expect(reset.out.startsWith(admin+'/console/recovery#token=')).toBe(true);
+    expect((await api(page,consolePath)).status).toBe(401);
+    expect((await api(page,'/api/console/recovery/preview',{token:token(reset.out)})).status).toBe(200);
+    expect(counts(source,runtime)).toEqual(populated);
+    expect(snapshot(source)).toBe(persistent);
   } finally {
     await member.context().close();
     await guest.context().close();
