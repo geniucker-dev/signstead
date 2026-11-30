@@ -110,6 +110,15 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
     email:'audit-peer@example.test',instance_admin:false,project_ids:[project],
   });
   const instance=await ok(page,consoleApi+'/audit?action=console.invite_created&result=succeeded');
+  const instanceAudit=consoleApi+'/audit';
+  const projectAudit=first+'/audit';
+  for(const endpoint of [instanceAudit,instanceAudit+'/export',projectAudit,projectAudit+'/export']) {
+    for(const query of ['correlation=bad-id','before=bad-cursor','action=domain.&action=account.']) {
+      expect(await api(page,endpoint+'?'+query)).toEqual({status:400,body:{error:'invalid_audit_filter'}});
+    }
+  }
+  expect((await api(page,projectAudit+'/export?before='+legacy.next)).body.error).toBe('invalid_audit_filter');
+  expect((await ok(page,instanceAudit+'/export?correlation='+instance.events[0].correlation_id)).events).toHaveLength(1);
   const scoped=await ok(page,first+'/audit?action=console.delegation_invited');
   expect(instance.events[0].correlation_id).toBe(scoped.events[0].correlation_id);
   expect(Boolean(scoped.events[0].correlation_id)).toBe(true);
@@ -161,13 +170,23 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
     expect(JSON.stringify(scopeExport)).not.toContain('sample.');
     expect(JSON.stringify(scopeExport)).not.toContain(resource.id);
 
+    await peer.goto(admin+'/console');
+    for(const endpoint of [instanceAudit,instanceAudit+'/export',projectAudit,projectAudit+'/export']) {
+      expect(await api(peer,endpoint+'?correlation=bad-id')).toEqual(await api(peer,endpoint));
+      expect((await api(peer,endpoint+'?before=bad-cursor')).status).toBe(401);
+    }
     await peer.goto(role.url);
     await peer.getByLabel('New password',{exact:true}).fill(password);
     await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
     await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await expect(peer.getByRole('link',{name:'Instance events',exact:true})).toHaveCount(0);
-    for(const endpoint of [consoleApi+'/audit',consoleApi+'/audit/export']) expect((await api(peer,endpoint)).status).toBe(403);
-    for(const endpoint of [second+'/audit',second+'/audit/export']) expect((await api(peer,endpoint)).status).toBe(404);
+    for(const [scope,status] of [[instanceAudit,403],[second+'/audit',404]]) {
+      for(const endpoint of [scope,scope+'/export']) {
+        const existing=await api(peer,endpoint);
+        expect(existing.status).toBe(status);
+        expect(await api(peer,endpoint+'?correlation=bad-id&before=bad-cursor')).toEqual(existing);
+      }
+    }
 
     await peer.getByRole('button',{name:'Audit A',exact:true}).click();
     await peer.getByRole('button',{name:'Audit',exact:true}).click();
@@ -243,8 +262,12 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
     await page.getByRole('link',{name:'Instance events',exact:true}).click();
     await expect(page).toHaveURL(admin+'/console/events');
     await expect(page.getByRole('heading',{name:'Instance events',exact:true})).toBeVisible();
+    await page.getByLabel('Correlation ID',{exact:true}).fill('bad-id');
+    await page.getByRole('button',{name:'Filter events',exact:true}).click();
+    await expect(page.getByRole('alert')).toContainText('correlation ID format (UUID)');
     await page.getByLabel('Correlation ID',{exact:true}).fill(instance.events[0].correlation_id);
     await page.getByRole('button',{name:'Filter events',exact:true}).click();
+    await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page.getByText('console.invite_created',{exact:true})).toHaveCount(1);
     await expect(page.getByText('console.delegation_invited',{exact:true})).toHaveCount(0);
   } finally {

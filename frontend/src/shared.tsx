@@ -76,7 +76,7 @@ export const errorText: Record<string, [string, string]> = {
   passkey_cancelled: ['The passkey operation did not complete. Try again or use your password.', '通行密钥操作未完成，请重试或使用密码。'],
   passkey_duplicate: ['This authenticator already holds a passkey for this account.', '此验证器已保存此账号的通行密钥。'],
   passkey_limit: ['You can keep up to eight passkeys for this sign-in address.', '此登录地址最多可保留八枚通行密钥。'],
-  invalid_audit_filter: ['Check the audit filters and use a valid UTC date range.', '请核对筛选条件，并使用有效的 UTC 日期范围。'],
+  invalid_audit_filter: ['Check the audit filters, especially the correlation ID format (UUID) and UTC date range.', '请核对审计筛选条件，尤其是关联 ID 的 UUID 格式和 UTC 日期范围。'],
   audit_export_too_large: ['Limit the date range or narrow the filters to export at most 10,000 events.', '请缩小日期或筛选范围，每次最多导出 10,000 条事件。'],
   invalid_profile_name: ['Use a display name of 1–100 characters.', '请输入 1–100 个字符的显示名。'],
   invalid_profile_username: ['Enter a username using the listed format.', '请输入符合格式的用户名。'],

@@ -1,5 +1,6 @@
 use crate::*;
-use axum::extract::{Path, Query};
+use axum::extract::{OriginalUri, Path, Query};
+use axum::http::Uri;
 
 const PAGE_SIZE: usize = 50;
 const EXPORT_LIMIT: usize = 10_000;
@@ -252,7 +253,7 @@ async fn respond(
     app: &App,
     headers: &HeaderMap,
     project: Option<Uuid>,
-    filter: Filters,
+    uri: &Uri,
     export: bool,
 ) -> Result<Response> {
     let mut tx = app.0.db.begin().await?;
@@ -262,6 +263,8 @@ async fn respond(
     } else {
         console::instance_actor(&mut tx, headers, false).await?;
     }
+    let Query(filter) =
+        Query::<Filters>::try_from_uri(uri).map_err(|_| Error::bad("invalid_audit_filter"))?;
     filter.validate(&mut tx).await?;
     if export && filter.before.is_some() {
         return Err(Error::bad("invalid_audit_filter"));
@@ -303,33 +306,33 @@ async fn respond(
 pub(crate) async fn instance(
     State(app): State<App>,
     headers: HeaderMap,
-    Query(filter): Query<Filters>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Response> {
-    respond(&app, &headers, None, filter, false).await
+    respond(&app, &headers, None, &uri, false).await
 }
 
 pub(crate) async fn instance_export(
     State(app): State<App>,
     headers: HeaderMap,
-    Query(filter): Query<Filters>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Response> {
-    respond(&app, &headers, None, filter, true).await
+    respond(&app, &headers, None, &uri, true).await
 }
 
 pub(crate) async fn project(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(filter): Query<Filters>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Response> {
-    respond(&app, &headers, Some(id), filter, false).await
+    respond(&app, &headers, Some(id), &uri, false).await
 }
 
 pub(crate) async fn project_export(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(filter): Query<Filters>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Response> {
-    respond(&app, &headers, Some(id), filter, true).await
+    respond(&app, &headers, Some(id), &uri, true).await
 }
