@@ -266,11 +266,9 @@ The browser test requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `s
 
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-tests/run-e2e.sh
-tests/run-e2e.sh e2e/members.spec.mjs
-tests/run-e2e.sh e2e/keys.spec.mjs
-tests/run-e2e.sh e2e/client-secrets.spec.mjs
-tests/run-e2e.sh e2e/runtime-recovery.spec.mjs
+for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context; do
+  CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
+done
 ```
 
-The first invocation runs the website suite. Run each suite separately so it can claim a fresh instance. The recovery suite also requires GnuPG. It encrypts a real dump, restores it to a second private PostgreSQL cluster, and switches the test fixture to that database after runtime revocation. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.
+Run each suite in its own invocation so it can claim a fresh instance. For just the website suite, run `tests/run-e2e.sh` without arguments. The recovery suite also requires GnuPG. It encrypts a real dump, restores it to a second private PostgreSQL cluster, and switches the test fixture to that database after runtime revocation. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.
