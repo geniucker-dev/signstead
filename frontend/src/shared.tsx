@@ -4,13 +4,14 @@ import * as Label from '@radix-ui/react-label';
 import './style.css';
 
 let csrf = '';
-export async function api<T>(path: string, body?: unknown): Promise<T> {
-  return send<T>(path, body, true);
+export async function api<T>(path: string, body?: unknown, deliverySession?: string): Promise<T> {
+  return send<T>(path, body, true, deliverySession);
 }
-async function send<T>(path:string, body:unknown, refresh:boolean): Promise<T> {
+async function send<T>(path:string, body:unknown, refresh:boolean, deliverySession?:string): Promise<T> {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf,
+      ...(deliverySession ? {'X-Signstead-Delivery-Session':deliverySession} : {}) },
     body: JSON.stringify(body)
   });
   if (!response.ok) {
@@ -22,7 +23,7 @@ async function send<T>(path:string, body:unknown, refresh:boolean): Promise<T> {
       await init(console ? '/api/console/csrf' : '/api/project/csrf');
       if (path === '/api/console/login' || path === '/api/console/admin-invite'
         || path === '/api/console/recovery/preview' || path === '/api/project/invite'
-        || path === '/api/project/recover') return send<T>(path, body, false);
+        || path === '/api/project/recover') return send<T>(path, body, false, deliverySession);
       throw new ApiError(response.status, 'csrf_refreshed');
     }
     if (console && ['authentication_required','recent_login_required'].includes(code)) {

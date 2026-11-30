@@ -26,6 +26,26 @@ async function invitation(page, email, projects, instance=false) {
   return url;
 }
 
+async function pauseDeliveryReview(page,path,submit,label) {
+  let posts=0;
+  const onRequest=request=>{
+    if(request.method()==='POST' && new URL(request.url()).pathname===path) posts++;
+  };
+  page.on('request',onRequest);
+  await page.route('**'+path.replace(/\/invite$/,'/delivery-status'),route=>
+    route.fulfill({status:503,json:{error:'server_error'}}),{times:1});
+  const posted=page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===path);
+  await page.getByRole('button',{name:submit}).click();
+  const receipt=await (await posted).json();
+  const dialog=page.getByRole('dialog');
+  await expect(dialog.getByRole('button',{name:'Retry access check'})).toBeVisible();
+  await expect(dialog.getByLabel(label)).toHaveCount(0);
+  return {dialog,receipt,finish:()=>{
+    page.off('request',onRequest);
+    expect(posts).toBe(1);
+  }};
+}
+
 async function join(page, url, password) {
   await page.goto(url);
   await page.getByLabel('New password').fill(password);
@@ -98,7 +118,14 @@ export async function exerciseDelegation({page,browser,email,consolePassword,mem
 
   const delegated=await browser.newPage();
   // Same address as the existing business member. The console password is independent.
-  await join(delegated,await invitation(page,'group-only@example.test',['Personal']),password);
+  const adminDelivery=await pauseDeliveryReview(page,base+'/administrators/invite',
+    'Create administrator invitation','Administrator invitation link');
+  await adminDelivery.dialog.getByRole('button',{name:'Retry access check'}).click();
+  const inviteLink=adminDelivery.dialog.getByLabel('Administrator invitation link');
+  await expect(inviteLink).toHaveValue(adminDelivery.receipt.url);
+  await adminDelivery.dialog.getByRole('button',{name:'Done'}).click();
+  adminDelivery.finish();
+  await join(delegated,adminDelivery.receipt.url,password);
   const directory=async admin=>(await request(admin,base+'/administrators')).body;
   const owner=(await directory(page)).users.find(u=>u.email===email);
   const delegate=(await directory(page)).users.find(u=>u.email==='group-only@example.test');
@@ -171,9 +198,29 @@ export async function exerciseDelegation({page,browser,email,consolePassword,mem
   await expect(oldListing.getByRole('button',{name:'Personal',exact:true})).toBeVisible();
 
   const pending=await invitation(page,delegate.email,['Personal','Second']);
+  const deliveryTab=await fresh.context().newPage();
+  await deliveryTab.goto(new URL('/console',page.url()).href);
+  await deliveryTab.getByRole('button',{name:'Personal',exact:true}).click();
+  await deliveryTab.getByRole('button',{name:'Members & invites',exact:true}).click();
+  await deliveryTab.getByLabel('Member email').fill('retained-delivery@example.test');
+  await deliveryTab.route('**'+base+'/projects/'+personal,route=>
+    route.fulfill({status:503,json:{error:'server_error'}}),{times:1});
+  const retained=await pauseDeliveryReview(deliveryTab,base+'/projects/'+personal+'/invite',
+    'Create invitation','Invitation link');
+  await retained.dialog.getByRole('button',{name:'Retry access check'}).click();
+  await expect(retained.dialog.getByLabel('Invitation link')).toHaveValue(retained.receipt.links[0].url);
+  await retained.dialog.getByRole('button',{name:'Done'}).click();
+  retained.finish();
+  await deliveryTab.getByLabel('Member email').fill('revoked-delivery@example.test');
+  const deniedDelivery=await pauseDeliveryReview(deliveryTab,base+'/projects/'+personal+'/invite',
+    'Create invitation','Invitation link');
   const row=page.locator('li').filter({has:page.getByRole('heading',{name:delegate.email,exact:true})});
   await row.locator('li').filter({hasText:'Personal'}).getByRole('button',{name:'Revoke project access'}).click();
   await expect(row.locator('li').filter({hasText:'Personal'})).toHaveCount(0);
+  await expect(deniedDelivery.dialog).toHaveCount(0);
+  await expect(deliveryTab.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
+  deniedDelivery.finish();
+  await deliveryTab.close();
   expect((await request(delegated,base+'/projects/'+personal)).status).toBe(404);
   expect((await request(delegated,base+'/projects/'+personal+'/groups',{name:'Outside scope'})).status).toBe(404);
   expect((await request(delegated,base+'/projects/'+second)).status).toBe(200);

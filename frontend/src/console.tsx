@@ -3,10 +3,11 @@ import { SecretRotation, type SecretChange, type SecretState } from './secret_ro
 import { McpAdmin, type McpConfiguration, type McpRegistration } from './mcp';
 import { ConfirmPasskey, PasskeyLogin, AccountSecurity } from './passkeys';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
+import { ReviewedDelivery, type DeliverySession } from './console_delivery';
 import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
+import { api, ApiError, Brand, CopyCredential, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
 import * as Label from '@radix-ui/react-label';
 
 type Project = DomainProject;
@@ -20,10 +21,10 @@ type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
 type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; invites:Invitation[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
-type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
+type Listing = DeliverySession & { projects: Project[]; hosts: string[]; instance_admin: boolean };
 type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'website'|'mcp-resource'|'mcp-client'; token_endpoint_auth_method?:string; previous_secret_expires_at?:string };
 type PendingDelivery = {
-  account: string;
+  session: DeliverySession;
   project: Project;
   target: string;
   credential?: Credential;
@@ -58,7 +59,7 @@ function Console() {
   const adminDeliveryLocked = useRef(false);
   const view = useRef(0);
   const authEpoch = useRef(0);
-  const authenticatedEmail = useRef<string | undefined>(undefined);
+  const authenticatedSession = useRef<string | undefined>(undefined);
   const detailsRequest = useRef(0);
   const scopeRequest = useRef(0);
   const selectedProject = useRef('');
@@ -90,9 +91,9 @@ function Console() {
     const request = ++scopeRequest.current;
     const updated = await api<Listing>(base + '/projects');
     if (authEpoch.current !== epoch || request !== scopeRequest.current) return undefined;
-    if (authenticatedEmail.current !== updated.email) {
+    if (authenticatedSession.current !== updated.current_session_id) {
       clearContext();
-      authenticatedEmail.current = updated.email;
+      authenticatedSession.current = updated.current_session_id;
       setError(undefined);
     }
     if (!updated.instance_admin) {
@@ -124,7 +125,7 @@ function Console() {
         setReauthenticated(false);
         setReauthenticate(true);
       } else if (code === 'authentication_required' && listing) {
-        authenticatedEmail.current = undefined;
+        authenticatedSession.current = undefined;
         clearContext();
         setListing(undefined);
         setError(new ApiError(401, code));
@@ -259,85 +260,44 @@ function Console() {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
     deliveryProject.current = project.id;
-    const account = listing.email;
+    const session = {email:listing.email,current_session_id:listing.current_session_id};
     const epoch = authEpoch.current;
-    const pending = {project, target, groups, account};
+    const pending = {project, target, groups, session};
     const projectView = view.current;
     setDelivery(pending);
+    let credential: Credential;
     try {
-      const credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body);
-      if (epoch !== authEpoch.current || projectView !== view.current) return;
-      if (action === '/invite/resend') clearError('invite_status_changed');
-      if (action === '/secrets') clearError('secret_rotation_changed');
-      const current = await refreshList();
-      if (epoch !== authEpoch.current || projectView !== view.current) return;
-      if (current?.email !== account || !current.projects.some(item => item.id === project.id && item.state === 'active')) {
-        closeDelivery();
-        return;
-      }
-      setDelivery({...pending, credential});
-      if (action === '/clients') {
-        setTokenAuthMethod('client_secret_basic');
-        setWebsiteFormVersion(version => version + 1);
-      } else if (action === '/invite') {
-        inviteRequest.current=undefined;
-        setInviteFormVersion(version => version + 1);
-      } else if (action === '/recover') {
-        const key = project.id + '/' + target;
-        setRecoveryFormVersions(versions => ({...versions, [key]: (versions[key] ?? 0) + 1}));
-      }
+      credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body, session.current_session_id);
     } catch (error) {
       if (epoch === authEpoch.current && projectView === view.current) closeDelivery();
+      if (error instanceof ApiError && error.message === 'security_session_changed') await refreshList();
       await projectError(error, projectView);
       throw error;
     }
+    if (epoch !== authEpoch.current || projectView !== view.current) return;
+    if (action === '/invite/resend') clearError('invite_status_changed');
+    if (action === '/secrets') clearError('secret_rotation_changed');
+    setDelivery({...pending, credential});
+    if (action === '/clients') {
+      setTokenAuthMethod('client_secret_basic');
+      setWebsiteFormVersion(version => version + 1);
+    } else if (action === '/invite') {
+      inviteRequest.current=undefined;
+      setInviteFormVersion(version => version + 1);
+    } else if (action === '/recover') {
+      const key = project.id + '/' + target;
+      setRecoveryFormVersions(versions => ({...versions, [key]: (versions[key] ?? 0) + 1}));
+    }
     if (action === '/clients' || action === '/secrets' || action.startsWith('/mcp/') || action.startsWith('/invite')) {
-      try {
-        await refreshDetails(path, projectView);
-      } catch (error) {
-        try {
-          await projectError(error, projectView);
-          report(projectView, error);
-        } catch (refreshError) {
-          report(projectView, refreshError);
-        }
-      }
+      void refreshDetails(path, projectView).catch(error => report(projectView, error));
     }
   }
 
-  useEffect(() => {
-    if (!delivery?.credential) return;
-    const {account,project:delivering}=delivery;
-    const projectView = view.current;
-    let busy = false;
-    async function checkDelivery() {
-      if (busy || view.current !== projectView || deliveryProject.current !== delivering.id) return;
-      busy = true;
-      try {
-        const status=await api<{email:string;state:Project['state']}>(path+'/delivery-status');
-        if (view.current !== projectView || deliveryProject.current !== delivering.id) return;
-        if (status.email !== account) {
-          closeDelivery();
-          await refreshList();
-        } else if (status.state !== 'active') {
-          closeDelivery();
-          await refreshDetails(path, projectView);
-          report(projectView,new ApiError(409,'delivery_project_inactive'));
-        }
-      } catch (error) {
-        try { await projectError(error, projectView); }
-        catch (refreshError) { report(projectView, refreshError); }
-      } finally {
-        busy = false;
-      }
-    }
-    const timer = window.setInterval(checkDelivery, 2000);
-    window.addEventListener('focus', checkDelivery);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', checkDelivery);
-    };
-  }, [delivery?.credential, path]);
+  function loseDelivery(error: unknown) {
+    closeDelivery();
+    setError(error);
+    void refreshList().catch(setError);
+  }
 
   const stateLabel = (state: Project['state']) => ({
     draft: t('Draft','草稿'), active: t('Active','已激活'), suspended: t('Paused','已暂停'), retired: t('Retired','已退役')
@@ -426,7 +386,7 @@ function Console() {
         </nav>
       </aside>
       <main className="content">
-        {showAdministrators && listing.instance_admin && <Administrators projects={listing.projects} zh={zh} lockNavigation={lockAdminDelivery} account={listing.email} refreshScope={refreshList}/>}
+        {showAdministrators && listing.instance_admin && <Administrators projects={listing.projects} zh={zh} lockNavigation={lockAdminDelivery} session={listing} refreshScope={refreshList}/>}
         {!selected && (!showAdministrators || !listing.instance_admin) && <>
           <h1>{t('Projects','项目')}</h1>
           <section className="panel">
@@ -682,9 +642,9 @@ function Console() {
         </>}
       </main>
     </div>}
-    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'links' in credential ? t('Member invitation','成员邀请') : 'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : credential.kind==='mcp-resource'?t('Resource introspection credentials','资源自省凭据'):
+    {listing && delivery?.session.current_session_id === listing.current_session_id && project?.state === 'active' && project.id === delivery.project.id && credential && <ReviewedDelivery path={path+'/delivery-status'} session={delivery.session} requiresActive zh={zh} title={'links' in credential ? t('Member invitation','成员邀请') : 'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : credential.kind==='mcp-resource'?t('Resource introspection credentials','资源自省凭据'):
         credential.kind==='mcp-client'?t('MCP client credentials','MCP 客户端凭据'):t('Client credentials','客户端凭据')}
-      close={closeDelivery} closeLabel={t('Done','完成')}>
+      close={closeDelivery} lose={loseDelivery}>
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
@@ -718,7 +678,7 @@ function Console() {
           </p>}
           <CopyCredential zh={zh} label={credential.kind==='mcp-resource'?t('Resource secret','资源密钥'):
             credential.kind==='mcp-client'?t('MCP client secret','MCP 客户端密钥'):t('Client secret','客户端密钥')} value={credential.secret}/></>}
-    </Delivery>}
+    </ReviewedDelivery>}
   </>;
 }
 

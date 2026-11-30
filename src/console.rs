@@ -49,6 +49,10 @@ pub fn router() -> Router<App> {
             get(delivery_status),
         )
         .route(
+            "/api/console/administrators/delivery-status",
+            get(instance_delivery_status),
+        )
+        .route(
             "/api/console/projects/{id}/recover",
             post(project_recovery::issue),
         )
@@ -217,20 +221,38 @@ pub(crate) async fn actor(
     headers: &HeaderMap,
     recent: bool,
 ) -> Result<(Uuid, String)> {
+    let (id, email, _) = actor_session(tx, headers, recent).await?;
+    Ok((id, email))
+}
+
+async fn actor_session(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    recent: bool,
+) -> Result<(Uuid, String, Uuid)> {
     admins::authority_lock(tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
-    let (id, email, fresh): (Uuid, String, bool) = sqlx::query_as(
+    let (id, email, session, fresh): (Uuid, String, Uuid, bool) = sqlx::query_as(
         &format!("UPDATE console_sessions AS s SET last_seen=clock_timestamp() FROM console_users u
-         WHERE {SESSION_VALID} RETURNING u.id,u.email,s.authenticated_at>clock_timestamp()-interval '10 minutes'"),
+         WHERE {SESSION_VALID} RETURNING u.id,u.email,s.id,s.authenticated_at>clock_timestamp()-interval '10 minutes'"),
     )
     .bind(digest(&proof))
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(Error::unauthorized)?;
+    if let Some(expected) = headers.get("x-signstead-delivery-session")
+        && expected
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<Uuid>().ok())
+            != Some(session)
+    {
+        return Err(Error::conflict("security_session_changed"));
+    }
     if recent && !fresh {
         return Err(Error::bad("recent_login_required"));
     }
-    Ok((id, email))
+    Ok((id, email, session))
 }
 
 pub(crate) async fn instance_actor(
@@ -275,7 +297,7 @@ async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    let (user, email) = actor(&mut tx, &headers, false).await?;
+    let (user, email, session) = actor_session(&mut tx, &headers, false).await?;
     let instance_admin = is_instance(&mut tx, user).await?;
     let projects = sqlx::query_as::<_, Project>(&format!(
         "{PROJECTS} WHERE $1 OR EXISTS(
@@ -294,7 +316,7 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>>
     };
     hosts.sort();
     Ok(Json(
-        json!({"projects":projects,"hosts":hosts,"email":email,"instance_admin":instance_admin}),
+        json!({"projects":projects,"hosts":hosts,"email":email,"current_session_id":session,"instance_admin":instance_admin}),
     ))
 }
 
@@ -304,24 +326,50 @@ async fn delivery_status(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
+    delivery_scope(&app, &headers, Some(id)).await
+}
+
+async fn instance_delivery_status(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    delivery_scope(&app, &headers, None).await
+}
+
+async fn delivery_scope(
+    app: &App,
+    headers: &HeaderMap,
+    project: Option<Uuid>,
+) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
     admins::authority_lock(&mut tx, false).await?;
-    let proof = security::cookie(&headers, COOKIE).ok_or_else(Error::unauthorized)?;
-    let (actor, email): (Uuid, String) = sqlx::query_as(&format!(
-        "SELECT u.id,u.email FROM console_sessions s,console_users u WHERE {SESSION_VALID}"
+    let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
+    let (actor, email, session): (Uuid, String, Uuid) = sqlx::query_as(&format!(
+        "SELECT u.id,u.email,s.id FROM console_sessions s,console_users u WHERE {SESSION_VALID}"
     ))
     .bind(digest(&proof))
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(Error::unauthorized)?;
-    require_project(&mut tx, actor, id).await?;
-    let state: String = sqlx::query_scalar("SELECT state FROM projects WHERE id=$1 FOR SHARE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(Error::missing)?;
+    let state = if let Some(id) = project {
+        require_project(&mut tx, actor, id).await?;
+        Some(
+            sqlx::query_scalar::<_, String>("SELECT state FROM projects WHERE id=$1 FOR SHARE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(Error::missing)?,
+        )
+    } else {
+        if !is_instance(&mut tx, actor).await? {
+            return Err(Error::forbidden());
+        }
+        None
+    };
     tx.commit().await?;
-    Ok(Json(json!({"email":email,"state":state})))
+    Ok(Json(
+        json!({"email":email,"current_session_id":session,"state":state}),
+    ))
 }
 
 async fn details(
