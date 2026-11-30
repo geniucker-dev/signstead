@@ -71,7 +71,7 @@ async fn resource(
 ) -> Result<Json<Value>> {
     let (mut tx, actor, _) = active_admin(&app, &headers, project, true).await?;
     let name = label(&input.name)?;
-    let url = exact_url(&input.uri)?;
+    let url = security::mcp_resource_url(&input.uri).map_err(|_| Error::bad("invalid_mcp_uri"))?;
     if url.query().is_some() || input.scopes.is_empty() || input.scopes.len() > 24 {
         return Err(Error::bad("invalid_mcp_resource"));
     }

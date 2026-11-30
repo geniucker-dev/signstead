@@ -561,6 +561,17 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
 
 
   await switchProject(page,'Second');
+  const navigationName = 'Website with a root login address';
+  await register(page,secondary,'https://'+new URL(rp).hostname.toUpperCase()+':443',{
+    name:navigationName,configure:false,
+  });
+  const navigationApp = page.locator('li').filter({has:page.getByText(navigationName,{exact:true})});
+  await navigationApp.getByRole('button',{name:'Assign website'}).click();
+  await other.goto(secondary+'/account');
+  const navigationLink = other.getByRole('link',{name:navigationName,exact:true});
+  await expect(navigationLink).toHaveAttribute('href',rp+'/');
+  await navigationLink.click();
+  await expect(other).toHaveURL(rp+'/');
   const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];
   expect((await key(secondary)).n).not.toBe((await key(primary)).n);
   const wrongSession = await fixtureFetch(secondary+'/api/project/account',{headers:{cookie:`${projectCookie.name}=${projectCookie.value}`}});

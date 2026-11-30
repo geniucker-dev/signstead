@@ -500,7 +500,7 @@ async fn client(
 ) -> Result<Json<Value>> {
     let name = label(&input.name)?;
     let redirect = security::website_url(&input.redirect_uri)?;
-    let login = security::website_url(&input.login_uri)?;
+    let login = security::navigation_https_url(&input.login_uri)?;
     if !input.trusted
         || (input.allow_no_pkce
             && !matches!(input.token_auth_method, TokenAuthMethod::ClientSecretPost))

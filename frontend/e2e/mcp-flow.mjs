@@ -1,6 +1,6 @@
 import {expect} from '@playwright/test';
 import {fixtureFetch, primary, secondary, rp} from './network.mjs';
-import {resourceURI, otherResourceURI, clientCallback, metadataPath} from './mcp-fixture.mjs';
+import {resourceURI, rootResourceURI, otherResourceURI, clientCallback, metadataPath} from './mcp-fixture.mjs';
 
 const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
 const scope='sample.read';
@@ -265,6 +265,7 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
     await exerciseOffline({owner,browser,email,region,ageRecords});
+    await exerciseRootResource({owner,browser,email,subject});
     await owner.getByRole('button',{name:'Projects',exact:true}).click();
   } finally {
     await browserClient.context().close();
@@ -293,6 +294,39 @@ async function approveOffline(page,client,operations=scope) {
   await expect(choice).not.toBeChecked();
   await choice.check();
   await allow(page,true);
+}
+
+async function exerciseRootResource({owner,browser,email,subject}) {
+  await openProject(owner,'Personal');
+  const name='Root sample resource';
+  const resource=await registerResource(owner,name,rootResourceURI);
+  const trailingSlash=await registerResource(owner,'Root with slash',rootResourceURI+'/');
+  expect(resource.id).not.toBe(trailingSlash.id);
+  const region=owner.getByRole('region',{name,exact:true});
+  await region.getByLabel('MCP client name',{exact:true}).fill('Root sample client');
+  await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
+  await region.getByRole('checkbox',{name:/sample.read /}).check();
+  await region.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true}).check();
+  await region.getByRole('button',{name:'Register MCP client',exact:true}).click();
+  const client=await delivery(owner,'MCP client secret');
+  await applyPermission(region,email);
+  expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:rootResourceURI,slot:'root',
+    resourceID:resource.id,resourceSecret:resource.secret,owner:subject,clientID:client.id,
+    clientSecret:client.secret,token_auth_method:client.token_auth_method})).status).toBe(204);
+  const page=await browser.newPage();
+  try {
+    await connect(page,scope,{client:'root',offline:'1'});
+    await signInForConsent(page,email);
+    await expect(page.getByText(name+' · '+rootResourceURI,{exact:true})).toBeVisible();
+    await page.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
+    await allow(page,true);
+    expect((await call(page)).status).toBe(200);
+    expect(await refresh(page,{mode:'wrong-resource'})).toMatchObject({status:400,body:{error:'invalid_target'}});
+    expect(await refresh(page)).toMatchObject({status:200,body:{scope}});
+    expect((await call(page)).status).toBe(200);
+  } finally {
+    await page.context().close();
+  }
 }
 
 async function exerciseOffline({owner,browser,email,region,ageRecords}) {

@@ -12,7 +12,7 @@ use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use url::{Host, Url};
+use url::{Host, Position, Url};
 use uuid::Uuid;
 
 pub fn random<const N: usize>() -> [u8; N] {
@@ -126,17 +126,65 @@ pub(crate) fn dns_labels(host: &str) -> bool {
         })
 }
 
-pub fn website_url(raw: &str) -> Result<Url> {
+fn https_url(raw: &str) -> Result<Url> {
     let invalid = || Error::bad("invalid_website_url");
+    if raw.len() > 2048 {
+        return Err(invalid());
+    }
     let url = Url::parse(raw).map_err(|_| invalid())?;
-    if raw.len() > 2048
-        || url.scheme() != "https"
+    if url.scheme() != "https"
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || url.as_str() != raw
     {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+pub fn website_url(raw: &str) -> Result<Url> {
+    let url = https_url(raw)?;
+    if url.as_str() != raw {
+        return Err(Error::bad("invalid_website_url"));
+    }
+    Ok(url)
+}
+
+pub fn mcp_resource_url(raw: &str) -> Result<Url> {
+    let url = https_url(raw)?;
+    if url.as_str() != raw
+        && !(url.path() == "/"
+            && url.query().is_none()
+            && url.as_str().strip_suffix('/') == Some(raw))
+    {
+        return Err(Error::bad("invalid_website_url"));
+    }
+    Ok(url)
+}
+
+pub fn navigation_https_url(raw: &str) -> Result<Url> {
+    let invalid = || Error::bad("invalid_website_url");
+    let url = https_url(raw)?;
+    if raw.contains('\\') || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid());
+    }
+    let authority_and_path = raw.strip_prefix("https://").ok_or_else(invalid)?;
+    let boundary = authority_and_path
+        .find(['/', '?'])
+        .unwrap_or(authority_and_path.len());
+    let (authority, path) = authority_and_path.split_at(boundary);
+    let canonical_authority = &url[Position::BeforeHost..Position::AfterPort];
+    let canonical_path = &url[Position::BeforePath..];
+    let matches_authority = authority.eq_ignore_ascii_case(canonical_authority)
+        || (url.port().is_none()
+            && authority
+                .strip_suffix(":443")
+                .is_some_and(|host| host.eq_ignore_ascii_case(canonical_authority)));
+    let matches_path = path == canonical_path
+        || ((path.is_empty() || path.starts_with('?'))
+            && canonical_path.strip_prefix('/') == Some(path));
+    if !matches_authority || !matches_path {
         return Err(invalid());
     }
     Ok(url)
@@ -241,6 +289,51 @@ pub(crate) fn open(kek: &[u8; 32], aad: &[u8], envelope: &[u8]) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_navigation_urls_from_exact_protocol_identifiers() {
+        assert_eq!(
+            navigation_https_url("https://WEBSITE.example.org:443")
+                .ok()
+                .unwrap()
+                .as_str(),
+            "https://website.example.org/"
+        );
+        assert_eq!(
+            navigation_https_url("https://WEBSITE.example.org:8443/login?next=one")
+                .ok()
+                .unwrap()
+                .as_str(),
+            "https://website.example.org:8443/login?next=one"
+        );
+        for value in [
+            " https://website.example.org",
+            "https://website.example.org\\login",
+            "https://website.example.org/a/../login",
+            "https://website.example.org/%2e/login",
+            "https://website.example.org/login#here",
+            "https://user@website.example.org/login",
+            "https://website.example.org/login path",
+        ] {
+            assert!(navigation_https_url(value).is_err(), "{value}");
+        }
+        for root in [
+            "https://website.example.org",
+            "https://website.example.org/",
+        ] {
+            assert!(mcp_resource_url(root).is_ok(), "{root}");
+        }
+        for value in [
+            "https://WEBSITE.example.org",
+            "https://website.example.org:443",
+            "https://website.example.org/a/..",
+            "https://website.example.org?x=1",
+        ] {
+            assert!(mcp_resource_url(value).is_err(), "{value}");
+        }
+        assert!(website_url("https://website.example.org/").is_ok());
+        assert!(website_url("https://website.example.org").is_err());
+    }
 
     #[test]
     fn normalizes_dns_hosts_and_rejects_url_components() {

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { primary, secondary, rp, fixtureFetch } from './network.mjs';
 
 export const resourceURI=rp+'/mcp';
+export const rootResourceURI=rp;
 export const otherResourceURI=rp+'/other-mcp';
 export const clientCallback=rp+'/mcp-client/callback';
 export const metadataPath='/.well-known/oauth-protected-resource';
@@ -61,13 +62,18 @@ function urlIsHttps(value,originOnly=false) {
 function parseClaim(body) {
   if(!body||typeof body!=='object'||Array.isArray(body))return null;
   if(body.active===false)return {active:false};
-  if(body.active!==true||!urlIsHttps(body.iss,true)||!urlIsHttps(body.aud)
+  if(body.active!==true||!urlIsHttps(body.iss,true)||(!urlIsHttps(body.aud)&&!urlIsHttps(body.aud,true))
     ||typeof body.sub!=='string'||!uuid.test(body.sub)
     ||typeof body.client_id!=='string'||!uuid.test(body.client_id)
     ||typeof body.token_type!=='string'||body.token_type.toLowerCase()!=='bearer'
     ||!Number.isSafeInteger(body.exp)||body.exp<=0
     ||typeof body.scope!=='string'||!scopeSyntax.test(body.scope))return null;
   return body;
+}
+
+function alternateResource(uri) {
+  if(uri===rootResourceURI)return uri+'/';
+  return uri===otherResourceURI?resourceURI:otherResourceURI;
 }
 
 function authHeader(config) {
@@ -85,7 +91,7 @@ function bearerDiscovery(headers) {
   }
   const metadata=parameters.get('resource_metadata');
   const minimum=parameters.get('scope');
-  if(![rp+metadataPath+'/mcp',rp+metadataPath+'/other-mcp'].includes(metadata)||!scopeSyntax.test(minimum??'')){
+  if(![rp+metadataPath,rp+metadataPath+'/mcp',rp+metadataPath+'/other-mcp'].includes(metadata)||!scopeSyntax.test(minimum??'')){
     return null;
   }
   return {metadata,minimum};
@@ -118,7 +124,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
   if (path==='/fixture/mcp/config' && req.method==='POST') {
     if (!command) return respond(403,{});
     const config=await readJson(req);
-    if (!((config.uri===resourceURI && config.issuer===primary) ||
+    if (!(([resourceURI,rootResourceURI].includes(config.uri) && config.issuer===primary) ||
       (config.uri===otherResourceURI && config.issuer===secondary))) return respond(400,{});
     if (config.clientID) {
       if(config.token_auth_method!=='client_secret_basic')return respond(400,{});
@@ -144,15 +150,16 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     introspectionAvailable=input.online===true;
     return respond(204,undefined);
   }
-  if(path===metadataPath+'/mcp'||path===metadataPath+'/other-mcp'){
+  if(path===metadataPath||path===metadataPath+'/mcp'||path===metadataPath+'/other-mcp'){
     const uri=rp+path.slice(metadataPath.length);
     const config=authorities.get(uri);
     if(!config)return respond(404,{});
     return respond(200,{resource:uri,authorization_servers:[config.issuer],scopes_supported:[read,summary],
       bearer_methods_supported:['header']});
   }
-  if(path==='/mcp'||path==='/other-mcp'){
-    const config=authorities.get(rp+path);
+  const rootCall=path==='/'&&req.method==='POST'&&authorities.has(rootResourceURI);
+  if(rootCall||path==='/mcp'||path==='/other-mcp'){
+    const config=authorities.get(rootCall?rootResourceURI:rp+path);
     if(!config)return respond(404,{});
     if(req.method!=='POST'){
       res.setHeader('Allow','POST');
@@ -162,7 +169,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     const operation=call.method==='tools/call'?(call.params?.name==='summarize_sample'?summary:read):null;
     const challenge=(status,error)=>{
       const reason=error?', error="'+error+'"':'';
-      res.setHeader('WWW-Authenticate',`Bearer resource_metadata="${rp+metadataPath+path}", scope="${operation??read}"${reason}`);
+      res.setHeader('WWW-Authenticate',`Bearer resource_metadata="${rp+metadataPath+(rootCall?'':path)}", scope="${operation??read}"${reason}`);
       return respond(status,{error:error??'authentication_required'});
     };
     const access=/^Bearer (\S+)$/i.exec(req.headers.authorization??'')?.[1];
@@ -244,7 +251,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
       body:new URLSearchParams({grant_type:'authorization_code',redirect_uri:clientCallback,code,
         code_verifier:verifier,resource:resourceURI,...overrides}),
     });
-    const elsewhere=resourceURI===otherResourceURI?rp+'/mcp':otherResourceURI;
+    const elsewhere=alternateResource(resourceURI);
     const wrongResource=await exchangeCode({resource:elsewhere});
     const wrongProof=await exchangeCode({code_verifier:'x'.repeat(43)});
     const wrongCallback=await exchangeCode({redirect_uri:clientCallback+'?different=1'});
@@ -280,7 +287,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     const using=mode==='previous'?session.previous:session.refresh;
     const exchange=async()=>{
       const fields={grant_type:'refresh_token',refresh_token:using,
-        resource:mode==='wrong-resource'?(session.config.uri===otherResourceURI?resourceURI:otherResourceURI):session.config.uri};
+        resource:mode==='wrong-resource'?alternateResource(session.config.uri):session.config.uri};
       const narrowed=url.searchParams.get('scope');
       if(narrowed) fields.scope=narrowed;
       const response=await fixtureFetch(session.metadata.token_endpoint,{
