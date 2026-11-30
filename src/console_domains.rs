@@ -602,7 +602,7 @@ async fn cancel_draft(
         None,
         Some(actor),
         "domain.draft_released",
-        project.candidate_host.as_deref().unwrap_or(&project.name),
+        &id.to_string(),
     )
     .await?;
     tx.commit().await?;

@@ -1,3 +1,4 @@
+mod audit_log;
 mod console;
 mod domain_dns;
 mod kek;
@@ -148,18 +149,7 @@ impl Project {
         self.issuer.as_deref().ok_or_else(Error::missing)
     }
 }
-async fn audit(
-    tx: &mut Tx<'_>,
-    project: Option<Uuid>,
-    actor: Option<Uuid>,
-    action: &str,
-    target: &str,
-) -> Result<()> {
-    sqlx::query("INSERT INTO audit_events (id, project_id, actor_id, action, target) VALUES ($1,$2,$3,$4,$5)")
-        .bind(Uuid::new_v4()).bind(project).bind(actor).bind(action).bind(target)
-        .execute(&mut **tx).await?;
-    Ok(())
-}
+use audit_log::record as audit;
 fn authority(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::HOST).iter();
     let first = values.next()?.to_str().ok()?;
@@ -359,6 +349,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "/console/invite",
             "/console/recovery",
             "/console/security",
+            "/console/events",
         ],
     )
     .route("/", get(async || Redirect::to("/console")))

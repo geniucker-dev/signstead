@@ -1,3 +1,4 @@
+import { AuditPanel } from './audit';
 import { SecretRotation, type SecretChange, type SecretState } from './secret_rotation';
 import { McpAdmin, type McpConfiguration, type McpRegistration } from './mcp';
 import { ConfirmPasskey, PasskeyLogin, AccountSecurity } from './passkeys';
@@ -29,6 +30,7 @@ type PendingDelivery = {
   groups?: string[];
 };
 type Section = 'overview'|'members'|'groups'|'websites'|'mcp'|'audit';
+const instanceEventsPage = location.pathname === '/console/events';
 const securityPage = location.pathname === '/console/security';
 const claimPage = location.pathname.endsWith('/claim');
 const base = '/api/console';
@@ -36,6 +38,7 @@ const base = '/api/console';
 function Console() {
   const { t, zh, switcher } = useLanguage();
   const claimToken = useLinkToken();
+  const consoleHome=instanceEventsPage?'/console/events':securityPage?'/console/security':'/console';
   const [listing, setListing] = useState<Listing>();
   const [inviteFormVersion, setInviteFormVersion] = useState(0);
   const inviteRequest = useRef<{fingerprint:string;id:string}|undefined>(undefined);
@@ -358,11 +361,11 @@ function Console() {
     {!ready && !error && <main className="center"><p role="status">{t('Loading…','加载中…')}</p></main>}
     {ready && !listing && <main className="center"><section className="panel auth-panel">
       <h1>{claimPage ? t('Claim Signstead','认领 Signstead') : t('Sign in to the console','登录管理控制台')}</h1>
-      {!claimPage && <PasskeyLogin base={base} zh={zh} done={()=>location.assign(securityPage?'/console/security':'/console')}/>}
+      {!claimPage && <PasskeyLogin base={base} zh={zh} done={()=>location.assign(consoleHome)}/>}
       <Form zh={zh} submit={claimPage ? t('Create administrator','创建管理员') : t('Sign in','登录')}
         action={async fields => {
           await api(base + (claimPage ? '/claim' : '/login'), claimPage ? {...fields, token: claimToken} : fields);
-          location.assign(securityPage?'/console/security':'/console');
+          location.assign(consoleHome);
         }}>
         <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
         <Field name="password" type="password" label={t('Password','密码')}
@@ -392,7 +395,12 @@ function Console() {
       }}/>
     </section>}
     {listing && reauthenticated && <p className="banner" role="status">{t('Password confirmed. Retry the change.','密码已确认，请重试操作。')}</p>}
-    {listing && !securityPage && <div className="workspace">
+    {listing && instanceEventsPage && <main className="center">
+      <a href="/console">{t('Back to the console','返回控制台')}</a>
+      <h1>{t('Instance events','实例事件')}</h1>
+      {listing.instance_admin ? <AuditPanel path={base+'/audit'} zh={zh}/> : <p role="alert">{t('Access denied.','无权访问。')}</p>}
+    </main>}
+    {listing && !securityPage && !instanceEventsPage && <div className="workspace">
       <aside>
         <nav aria-label={t('Console navigation','控制台导航')}>
           {!(delivery || adminDelivery) && <a className="nav-button" href="/console/security">{t('Account security','账号安全')}</a>}
@@ -407,6 +415,7 @@ function Console() {
             if (deliveryLocked.current) return;
             void openAdministrators();
           }}>{t('Administrators','管理员')}</button>}
+          {listing.instance_admin && !(delivery || adminDelivery) && <a className="nav-button" href="/console/events">{t('Instance events','实例事件')}</a>}
           {selected && <>
             <Label.Root htmlFor="project-switch" className="nav-heading">{t('Current project','当前项目')}</Label.Root>
             <select id="project-switch" value={selected} disabled={Boolean(delivery) || adminDelivery} onChange={e => selectProject(e.target.value)}>
@@ -669,9 +678,7 @@ function Console() {
             active={project.state==='active'} zh={zh} change={changeProject}
             changeSecret={(name,body)=>changeSecret(project,name,body)}
             register={(name,endpoint,body)=>prepareDelivery(project,name,endpoint,body)}/>}
-          {section === 'audit' && <section className="panel"><table><thead><tr>
-            <th>{t('Actor','操作者')}</th><th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
-          </tr></thead><tbody>{details.events.map((event, i) => <tr key={i}><td>{event.actor ?? '—'}</td><td>{event.action}</td><td>{event.target}</td><td>{new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}</td></tr>)}</tbody></table></section>}
+          {section === 'audit' && <AuditPanel key={project.id} path={path+'/audit'} zh={zh}/>}
         </>}
       </main>
     </div>}

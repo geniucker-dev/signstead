@@ -36,6 +36,13 @@ pub fn router() -> Router<App> {
         .route("/api/console/reauthenticate", post(reauthenticate))
         .route("/api/console/logout", post(logout))
         .route("/api/console/projects", get(list).post(domains::create))
+        .route("/api/console/audit", get(audit_log::instance))
+        .route("/api/console/audit/export", get(audit_log::instance_export))
+        .route("/api/console/projects/{id}/audit", get(audit_log::project))
+        .route(
+            "/api/console/projects/{id}/audit/export",
+            get(audit_log::project_export),
+        )
         .route("/api/console/projects/{id}", get(details))
         .route(
             "/api/console/projects/{id}/delivery-status",
@@ -274,7 +281,7 @@ pub(crate) async fn actor(
     Ok((id, email))
 }
 
-async fn instance_actor(
+pub(crate) async fn instance_actor(
     tx: &mut Tx<'_>,
     headers: &HeaderMap,
     recent: bool,
@@ -295,7 +302,7 @@ async fn is_instance(tx: &mut Tx<'_>, user: Uuid) -> Result<bool> {
     )
 }
 
-async fn require_project(tx: &mut Tx<'_>, user: Uuid, project: Uuid) -> Result<()> {
+pub(crate) async fn require_project(tx: &mut Tx<'_>, user: Uuid, project: Uuid) -> Result<()> {
     let allowed: bool = sqlx::query_scalar(
         "SELECT instance_admin OR EXISTS(SELECT 1 FROM project_admins WHERE user_id=$1 AND project_id=$2)
          FROM console_users WHERE id=$1",
@@ -419,15 +426,7 @@ async fn details(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    let events = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('action',a.action,'target',a.target,'at',a.created_at,
-        'actor',COALESCE(u.email,a.actor_id::text))
-        FROM audit_events a LEFT JOIN console_users u ON u.id=a.actor_id
-        WHERE a.project_id=$1 ORDER BY a.created_at DESC,a.id LIMIT 50",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let events = audit_log::recent(&mut tx, Some(id)).await?;
     let domain_record = domains::dns_record(&app, &mut tx, id).await?;
     let mcp = mcp::admin::configuration(&mut tx, id).await?;
     let invites = member_management::invitations(&mut tx, id).await?;

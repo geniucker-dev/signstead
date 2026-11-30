@@ -1,0 +1,160 @@
+import {test,expect} from '@playwright/test';
+import {createHash,randomBytes} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
+import {resourceURI,clientCallback} from './mcp-fixture.mjs';
+
+const password='synthetic audit password';
+const consoleApi='/api/console';
+const projectApi='/api/project';
+const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
+
+async function api(page,path,body) {
+  return page.evaluate(async ({path,body})=>{
+    let options;
+    if(body!==undefined){
+      const base=path.startsWith('/api/console')?'/api/console':'/api/project';
+      const {csrf}=await navigator.locks.request('signstead-csrf',async()=> (await fetch(base+'/csrf')).json());
+      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
+    }
+    const response=await fetch(path,options);
+    return {status:response.status,body:response.status===204?null:await response.json()};
+  },{path,body});
+}
+
+async function ok(page,path,body) {
+  const result=await api(page,path,body);
+  expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
+  return result.body;
+}
+
+function sql(statement) {
+  const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-XqAt','-v','ON_ERROR_STOP=1','-c',statement]);
+  expect(result.exitCode,result.stderr.toString()).toBe(0);
+  return result.stdout.toString().trim();
+}
+
+async function activate(page,name,origin) {
+  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByLabel('Project name').fill(name);
+  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
+  await page.getByRole('button',{name:'Create project'}).click();
+  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
+  await page.getByRole('button',{name:'Confirm and activate'}).click();
+  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
+}
+
+async function accept(operator,target,path,recipient) {
+  const {url}=await ok(operator,path+'/invite',{email:recipient});
+  await target.goto(url);
+  await target.getByLabel('New password',{exact:true}).fill(password);
+  await target.getByRole('button',{name:'Accept invitation',exact:true}).click();
+  await expect(target).toHaveURL(new URL(url).origin+'/account');
+  return ok(target,projectApi+'/account');
+}
+
+
+test('audit history, correlation, redacted exports, pagination and delegated access',async({page,browser})=>{
+  test.setTimeout(125_000);
+  await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
+  await page.getByLabel('Email').fill('audit-owner@example.test');
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button',{name:'Create administrator'}).click();
+  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  const first=await activate(page,'Audit A',primary);
+  const second=await activate(page,'Audit B',secondary);
+  const project=first.split('/').at(-1);
+  const synthetics='https://sandbox.test/invite#token=synthetic_audit_secret';
+
+  // Start with v18-compatible audit rows, including a historical free-form target.
+  sql(`DROP INDEX audit_events_scope_order;
+    ALTER TABLE audit_events DROP COLUMN result,DROP COLUMN correlation_id,DROP COLUMN project_ref;
+    DELETE FROM _sqlx_migrations WHERE version=19;
+    INSERT INTO audit_events (id,project_id,action,target,created_at)
+    SELECT gen_random_uuid(),'${project}','legacy.synthetic','${synthetics}','2025-01-02T23:59:59Z'
+    FROM generate_series(1,55)`);
+  expect((await fixtureFetch(rp+'/fixture/restart?keep-hosts=1',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
+
+  const legacy=await ok(page,first+'/audit?action=legacy.&result=unknown&from=2025-01-02&through=2025-01-02');
+  expect(legacy.events).toHaveLength(50);
+  expect(legacy.events.every(row=>row.result===null&&row.correlation_id===null&&row.target===null&&row.project_id===project)).toBe(true);
+  const tail=await ok(page,first+'/audit?action=legacy.&before='+legacy.next);
+  expect(tail.events).toHaveLength(5);
+  expect(tail.next).toBeNull();
+  expect(new Set([...legacy.events,...tail.events].map(row=>row.id)).size).toBe(55);
+  expect((await ok(page,first+'/audit?action=legacy.&from=2025-01-03')).events).toEqual([]);
+  expect((await api(page,first+'/audit?from=2025-02-30')).body.error).toBe('invalid_audit_filter');
+  expect((await api(page,first+'/audit?from=2025-02-04&through=2025-02-03')).status).toBe(400);
+
+  const role=await ok(page,consoleApi+'/administrators/invite',{
+    email:'audit-peer@example.test',instance_admin:false,project_ids:[project],
+  });
+  const instance=await ok(page,consoleApi+'/audit?action=console.invite_created&result=succeeded');
+  const scoped=await ok(page,first+'/audit?action=console.delegation_invited');
+  expect(instance.events[0].correlation_id).toBe(scoped.events[0].correlation_id);
+  expect(Boolean(scoped.events[0].correlation_id)).toBe(true);
+  expect((await ok(page,first+'/audit?correlation='+scoped.events[0].correlation_id)).events).toHaveLength(1);
+  expect((await ok(page,second+'/audit?correlation='+scoped.events[0].correlation_id)).events).toEqual([]);
+
+  await ok(page,first+'/groups',{name:synthetics});
+  const group=await ok(page,first+'/audit?action=group.created');
+  expect(group.events[0].target).toMatch(/^[0-9a-f-]{36}$/);
+  expect(Number(sql("SELECT count(*) FROM audit_events WHERE target LIKE '%synthetic_audit_secret%'"))).toBe(55);
+
+  const member=await browser.newPage();
+  const peer=await browser.newPage({acceptDownloads:true});
+  try {
+    const subject=await accept(page,member,first,'audit-member@example.test');
+    const resource=await ok(page,first+'/mcp/resources',{name:'Audit local tool',uri:resourceURI,
+      scopes:[{scope:'sample.read',description:'Read synthetic sample'}]});
+    const client=await ok(page,first+'/mcp/clients',{name:'Audit local client',resource:resource.id,
+      scopes:['sample.read'],redirect_uri:clientCallback});
+    await ok(page,first+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:subject.id,allow:true});
+    const verifier=randomBytes(32).toString('base64url');
+    await member.goto(primary+'/oauth/authorize?'+new URLSearchParams({client_id:client.id,redirect_uri:clientCallback,
+      response_type:'code',state:randomBytes(16).toString('base64url'),resource:resourceURI,scope:'sample.read',
+      code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'}));
+    await member.getByRole('button',{name:'Deny connection',exact:true}).click();
+    await expect(member).toHaveURL(url=>url.pathname==='/mcp-client/callback'&&url.searchParams.get('error')==='access_denied');
+    const denied=await ok(page,first+'/audit?result=denied');
+    expect(denied.events.map(event=>event.action)).toEqual(['mcp.consent_denied']);
+
+    await peer.goto(role.url);
+    await peer.getByLabel('New password',{exact:true}).fill(password);
+    await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
+    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await expect(peer.getByRole('link',{name:'Instance events',exact:true})).toHaveCount(0);
+    for(const endpoint of [consoleApi+'/audit',consoleApi+'/audit/export']) expect((await api(peer,endpoint)).status).toBe(403);
+    for(const endpoint of [second+'/audit',second+'/audit/export']) expect((await api(peer,endpoint)).status).toBe(404);
+
+    await peer.getByRole('button',{name:'Audit A',exact:true}).click();
+    await peer.getByRole('button',{name:'Audit',exact:true}).click();
+    await peer.getByLabel('Action prefix',{exact:true}).fill('legacy.');
+    await peer.getByRole('button',{name:'Filter events',exact:true}).click();
+    await expect(peer.getByText('legacy.synthetic',{exact:true})).toHaveCount(50);
+    await peer.getByRole('button',{name:'Load older events',exact:true}).click();
+    await expect(peer.getByText('legacy.synthetic',{exact:true})).toHaveCount(55);
+    await expect(peer.getByText(synthetics,{exact:true})).toHaveCount(0);
+    const downloaded=peer.waitForEvent('download');
+    await peer.getByRole('button',{name:'Export redacted events',exact:true}).click();
+    const exportFile=await downloaded;
+    const data=readFileSync(await exportFile.path(),'utf8');
+    expect(data.includes('synthetic_audit_secret')).toBe(false);
+    const exported=JSON.parse(data).events;
+    expect(exported).toHaveLength(55);
+    expect(Object.keys(exported[0]).sort()).toEqual(['action','at','correlation_id','id','project_id','result']);
+
+    await page.getByRole('link',{name:'Instance events',exact:true}).click();
+    await expect(page).toHaveURL(admin+'/console/events');
+    await expect(page.getByRole('heading',{name:'Instance events',exact:true})).toBeVisible();
+    await page.getByLabel('Correlation ID',{exact:true}).fill(instance.events[0].correlation_id);
+    await page.getByRole('button',{name:'Filter events',exact:true}).click();
+    await expect(page.getByText('console.invite_created',{exact:true})).toHaveCount(1);
+    await expect(page.getByText('console.delegation_invited',{exact:true})).toHaveCount(0);
+  } finally {
+    await member.context().close();
+    await peer.context().close();
+  }
+});

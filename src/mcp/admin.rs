@@ -250,10 +250,7 @@ async fn access(
             } else {
                 "mcp.scope_removed"
             },
-            &format!(
-                "{}/{}/{}/{}",
-                input.resource, input.scope, column, input.subject
-            ),
+            &format!("{}/{}", input.resource, input.subject),
         )
         .await?;
     }

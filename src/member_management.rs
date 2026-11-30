@@ -166,10 +166,10 @@ async fn issue(
     .await?;
     let secret = security::token();
     let proof = security::digest(&secret);
-    let expires_at: String = sqlx::query_scalar(
+    let (id, expires_at): (Uuid, String) = sqlx::query_as(
         "INSERT INTO invites (project_id,digest,email,days,expires_at)
         VALUES ($1,$2,$3,$4,clock_timestamp()+$4*interval '24 hours')
-        RETURNING to_jsonb(expires_at)#>>'{}'",
+        RETURNING id,to_jsonb(expires_at)#>>'{}'",
     )
     .bind(project.id)
     .bind(&proof)
@@ -186,14 +186,21 @@ async fn issue(
     .bind(groups)
     .execute(&mut **tx)
     .await?;
-    audit(tx, Some(project.id), Some(actor), "member.invited", email).await?;
+    audit(
+        tx,
+        Some(project.id),
+        Some(actor),
+        "member.invited",
+        &id.to_string(),
+    )
+    .await?;
     for group in groups {
         audit(
             tx,
             Some(project.id),
             Some(actor),
             "group.invite_selected",
-            &format!("{group}/{email}"),
+            &format!("{group}/{id}"),
         )
         .await?;
     }
@@ -214,9 +221,9 @@ async fn revoke(
     Json(input): Json<InviteId>,
 ) -> Result<StatusCode> {
     let (mut tx, actor, _) = console::active_admin(&app, &headers, project, false).await?;
-    let email: String = sqlx::query_scalar("UPDATE invites SET revoked_at=clock_timestamp()
+    let revoked: Uuid = sqlx::query_scalar("UPDATE invites SET revoked_at=clock_timestamp()
         WHERE project_id=$1 AND id=$2 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced
-        AND expires_at>clock_timestamp() RETURNING email")
+        AND expires_at>clock_timestamp() RETURNING id")
         .bind(project).bind(input.id).fetch_optional(&mut *tx).await?
         .ok_or_else(invite_changed)?;
     audit(
@@ -224,7 +231,7 @@ async fn revoke(
         Some(project),
         Some(actor),
         "member.invite_revoked",
-        &email,
+        &revoked.to_string(),
     )
     .await?;
     tx.commit().await?;
@@ -283,7 +290,7 @@ async fn resend(
         Some(id),
         Some(actor),
         "member.invite_resent",
-        &email,
+        &input.id.to_string(),
     )
     .await?;
     tx.commit().await?;

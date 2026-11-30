@@ -120,11 +120,6 @@ export function Administrators({ projects, zh, lockNavigation, account, refreshS
           }}/>
         </li>)}</ul>
       </section>
-      <section className="panel"><h2>{t('Instance audit','实例审计')}</h2>
-        <ul className="rows">{directory.events.map((event,index) => <li key={index}>
-          {event.action} · {event.actor ?? t('Host operator','主机操作者')} · {event.target} · {new Date(event.at).toLocaleString(zh?'zh-CN':'en')}
-        </li>)}</ul>
-      </section>
     </>}
     {delivery && <Delivery title={t('Administrator invitation','管理员邀请')} closeLabel={t('Done','完成')} close={() => {
       setDelivery(undefined);

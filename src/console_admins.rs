@@ -51,11 +51,7 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>>
     )
     .fetch_all(&mut *tx)
     .await?;
-    let events = sqlx::query_scalar::<_,Value>(
-        "SELECT jsonb_build_object('actor',u.email,'action',a.action,'target',a.target,'at',a.created_at)
-         FROM audit_events a LEFT JOIN console_users u ON u.id=a.actor_id
-         WHERE a.project_id IS NULL ORDER BY a.created_at DESC,a.id LIMIT 50",
-    ).fetch_all(&mut *tx).await?;
+    let events = audit_log::recent(&mut tx, None).await?;
     tx.commit().await?;
     Ok(Json(
         json!({"users":users,"invites":invites,"events":events}),

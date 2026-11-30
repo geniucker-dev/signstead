@@ -232,6 +232,34 @@ The tested build uses `client_secret_post` and sends no PKCE challenge. Register
 
 Signstead marks invitation email addresses with `email_verified: false`. The tested New API build accepts that address for initial account creation and uses `sub` as its local OIDC binding. Keep its configured issuer stable. If changing providers, verify existing bindings before changing the issuer.
 
+## Audit events and retention
+
+Instance administrators can open **Instance events** for instance-scoped events. Use **Audit** in a project for that project's events. Delegated administrators can query and export the projects they manage. Filter by action prefix, outcome, inclusive UTC dates or correlation ID. The JSON export includes up to 10,000 matching events and omits actors and targets. Narrow the filters for larger exports.
+
+New events record the outcome of the logged operation and a random correlation ID shared by writes in the same database transaction. A denied request is shown when the application records that decision, such as denied MCP consent. Older events keep unknown outcomes and correlation IDs. The correlation links recorded events from one transaction. It does not track a user across separate requests. Views expose structured target identifiers and withhold free-form historical targets.
+
+Audit retention is indefinite by default. Choose a retention period for your installation and use a fixed UTC cutoff. Before deleting anything, verify a protected backup and export required history in bounded date ranges. Use a maintenance window and connect as the PostgreSQL operator to the intended database. To preview, replace the example cutoff and run:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v cutoff=2025-01-01T00:00:00Z <<'SQL'
+SELECT project_ref, count(*)
+FROM audit_events WHERE created_at < :'cutoff'::timestamptz GROUP BY project_ref;
+SQL
+```
+
+When the preview matches your chosen policy, use the same connection and cutoff in a transaction. Record the cutoff and affected count in your maintenance record. Use `ROLLBACK` if the count is unexpected.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v cutoff=2025-01-01T00:00:00Z
+```
+
+At the prompt, run the deletion and review the affected count before committing.
+
+```sql
+BEGIN;
+DELETE FROM audit_events WHERE created_at < :'cutoff'::timestamptz;
+```
+
 ## Local verification
 
 The browser test requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `script`. Bun runs both the test runner and the local relying party. Install the pinned Playwright browser, then run the test from the checkout.

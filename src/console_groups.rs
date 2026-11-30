@@ -46,7 +46,7 @@ async fn create(
         Some(id),
         Some(actor),
         "group.created",
-        &format!("{group}/{name}"),
+        &group.to_string(),
     )
     .await?;
     tx.commit().await?;
@@ -76,7 +76,7 @@ async fn rename(
         Some(id),
         Some(actor),
         "group.renamed",
-        &format!("{group}/{name}"),
+        &group.to_string(),
     )
     .await?;
     tx.commit().await?;
@@ -89,30 +89,30 @@ async fn delete(
     Path((id, group)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode> {
     let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
-    let cancelled: Vec<String> = sqlx::query_scalar(
+    let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE invites i SET revoked_at=COALESCE(i.revoked_at,clock_timestamp()),replaced=true FROM invite_groups g
          WHERE i.project_id=$1 AND g.project_id=i.project_id AND g.invite_digest=i.digest
-         AND g.group_id=$2 AND i.consumed_at IS NULL AND NOT i.replaced RETURNING i.email",
+         AND g.group_id=$2 AND i.consumed_at IS NULL AND NOT i.replaced RETURNING i.id",
     )
     .bind(id)
     .bind(group)
     .fetch_all(&mut *tx)
     .await?;
-    let name: String = sqlx::query_scalar(
-        "DELETE FROM project_groups WHERE project_id=$1 AND id=$2 RETURNING name",
+    sqlx::query_scalar::<_, Uuid>(
+        "DELETE FROM project_groups WHERE project_id=$1 AND id=$2 RETURNING id",
     )
     .bind(id)
     .bind(group)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(Error::missing)?;
-    for email in cancelled {
+    for invite in cancelled {
         audit(
             &mut tx,
             Some(id),
             Some(actor),
             "member.invite_cancelled_by_group",
-            &format!("{group}/{email}"),
+            &format!("{group}/{invite}"),
         )
         .await?;
     }
@@ -123,7 +123,7 @@ async fn delete(
         Some(id),
         Some(actor),
         "group.deleted",
-        &format!("{group}/{name}"),
+        &group.to_string(),
     )
     .await?;
     tx.commit().await?;
