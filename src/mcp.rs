@@ -469,9 +469,20 @@ pub(crate) async fn exchange(
     method: &str,
     input: &oidc::Exchange,
 ) -> Result<Response> {
-    let Some((expected, resource_id, uri, enabled, allow_offline)): Option<(Vec<u8>, Uuid, String, bool, bool)> =
+    #[derive(sqlx::FromRow)]
+    struct ClientCredential {
+        #[sqlx(flatten)]
+        secrets: secret_rotation::SecretDigests,
+        resource_id: Uuid,
+        uri: String,
+        enabled: bool,
+        allow_offline: bool,
+    }
+    let Some(ClientCredential { secrets, resource_id, uri, enabled, allow_offline }) =
         sqlx::query_as(
-            "SELECT c.secret_digest,r.id,r.uri,c.enabled AND r.enabled,c.allow_offline FROM mcp_clients c
+            "SELECT c.secret_digest,
+        CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_digest END AS previous_secret_digest,
+        r.id AS resource_id,r.uri,c.enabled AND r.enabled AS enabled,c.allow_offline FROM mcp_clients c
         JOIN mcp_resources r ON (c.project_id,c.resource_id)=(r.project_id,r.id)
         WHERE c.project_id=$1 AND c.id=$2",
         )
@@ -482,7 +493,7 @@ pub(crate) async fn exchange(
     else {
         return Ok(oidc::invalid_client());
     };
-    if method != TOKEN_AUTH_METHOD || !security::equal(&expected, &digest(secret)) {
+    if method != TOKEN_AUTH_METHOD || !secrets.matches(secret) {
         return Ok(oidc::invalid_client());
     }
     if !matches!(
@@ -623,15 +634,23 @@ async fn introspect(
         return Ok(oidc::invalid_client());
     };
     let mut tx = project::active(&app, &project).await?;
-    let registered: Option<(Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT secret_digest,enabled FROM mcp_resources WHERE project_id=$1 AND id=$2",
+    #[derive(sqlx::FromRow)]
+    struct ResourceCredential {
+        #[sqlx(flatten)]
+        secrets: secret_rotation::SecretDigests,
+        enabled: bool,
+    }
+    let registered: Option<ResourceCredential> = sqlx::query_as(
+        "SELECT secret_digest,
+        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
+        enabled FROM mcp_resources WHERE project_id=$1 AND id=$2",
     )
     .bind(project.id)
     .bind(resource)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((_, enabled)) =
-        registered.filter(|(expected, _)| security::equal(expected, &digest(&secret)))
+    let Some(ResourceCredential { enabled, .. }) =
+        registered.filter(|credential| credential.secrets.matches(&secret))
     else {
         return Ok(oidc::invalid_client());
     };
@@ -678,13 +697,16 @@ async fn revoke(
         return Ok(oidc::invalid_client());
     };
     let mut tx = project::changing_session(&app, &project).await?;
-    let expected: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT secret_digest FROM mcp_clients WHERE project_id=$1 AND id=$2")
-            .bind(project.id)
-            .bind(client)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if !expected.is_some_and(|expected| security::equal(&expected, &digest(&secret))) {
+    let expected: Option<secret_rotation::SecretDigests> = sqlx::query_as(
+        "SELECT secret_digest,
+        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest
+        FROM mcp_clients WHERE project_id=$1 AND id=$2",
+    )
+    .bind(project.id)
+    .bind(client)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !expected.is_some_and(|secrets| secrets.matches(&secret)) {
         return Ok(oidc::invalid_client());
     }
     if input.token.len() == 43

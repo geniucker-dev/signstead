@@ -18,10 +18,12 @@ pub fn router() -> Router<App> {
 
 pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
     let resources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled,
+        'secret_revision',COALESCE(r.secret_revision,r.id),'previous_secret_expires_at',CASE WHEN r.previous_secret_expires_at>clock_timestamp() THEN r.previous_secret_expires_at END,
         'scopes',(SELECT jsonb_agg(jsonb_build_object('scope',s.scope,'description',s.description) ORDER BY s.scope)
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)))
         FROM mcp_resources r WHERE r.project_id=$1 ORDER BY r.name,r.id").bind(id).fetch_all(&mut **tx).await?;
     let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,'resource_id',c.resource_id,
+        'secret_revision',COALESCE(c.secret_revision,c.id),'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
         'enabled',c.enabled,'token_endpoint_auth_method',$2::text,'allow_offline',c.allow_offline,'redirect_uri',c.redirect_uri,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
         WHERE (s.project_id,s.client_id)=(c.project_id,c.id) ORDER BY s.scope))
         FROM mcp_clients c WHERE c.project_id=$1 ORDER BY c.name,c.id").bind(id).bind(TOKEN_AUTH_METHOD).fetch_all(&mut **tx).await?;

@@ -7,6 +7,7 @@ mod oidc;
 mod passkeys;
 mod project;
 mod project_recovery;
+mod secret_rotation;
 mod security;
 mod signing_keys;
 mod website_access;

@@ -692,16 +692,28 @@ async fn exchange(
     } else {
         project::active(&app, &project).await?
     };
-    let expected: Option<(Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT secret_digest,allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
+    #[derive(sqlx::FromRow)]
+    struct WebsiteCredential {
+        #[sqlx(flatten)]
+        secrets: secret_rotation::SecretDigests,
+        allow_no_pkce: bool,
+    }
+    let expected: Option<WebsiteCredential> = sqlx::query_as(
+        "SELECT secret_digest,
+        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
+        allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
     ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
-    let Some((expected, allow_no_pkce)) = expected else {
+    let Some(WebsiteCredential {
+        secrets,
+        allow_no_pkce,
+    }) = expected
+    else {
         return mcp::exchange(&project, tx, client, &secret, method, &input).await;
     };
     if input.resource.is_some() {
         return Err(Error::bad("invalid_request"));
     }
-    if !security::equal(&expected, &digest(&secret)) {
+    if !secrets.matches(&secret) {
         return Ok(invalid_client());
     }
     if input.grant_type != "authorization_code" {

@@ -102,6 +102,7 @@ export const errorText: Record<string, [string, string]> = {
   host_unavailable: ['This host is unavailable.', '此域名不可用。'],
   not_found: ['This item is unavailable.', '此项目不可用。'],
   project_not_active: ['Activate the project to continue.', '请先激活项目。'],
+  secret_rotation_changed: ['The rotation state changed. Review the current status before retrying.', '轮换状态已变化。请查看当前状态后重试。'],
   recent_login_required: ['Confirm your password, then retry this change.', '请确认密码后重试此操作。'],
   try_again_later: ['Too many requests. Try again shortly.', '请求过多，请稍后重试。'],
   server_error: ['The request could not be completed. Try again.', '无法完成请求，请重试。'],

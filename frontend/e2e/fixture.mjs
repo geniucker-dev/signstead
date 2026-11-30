@@ -49,7 +49,7 @@ process.on('SIGTERM',async()=>{
   process.exit(0);
 });
 
-async function restartBackend({keyring=false}={}) {
+async function restartBackend({keyring=false,keepHosts=false}={}) {
   if (restarting || stopping) return false;
   restarting=true;
   try {
@@ -58,7 +58,7 @@ async function restartBackend({keyring=false}={}) {
     if (stopping) return false;
     // This test profile keeps primary preconfigured, drops secondary and
     // adds the existing TXT-verified external host to the operator list.
-    const hosts=keyring?process.env.SIGNSTEAD_PROJECT_HOSTS:[primary,external].map(origin=>new URL(origin).hostname).join(',');
+    const hosts=keyring||keepHosts?process.env.SIGNSTEAD_PROJECT_HOSTS:[primary,external].map(origin=>new URL(origin).hostname).join(',');
     backend=startApp(hosts,keyring);
     for (let attempt=0;attempt<100;attempt++) {
       const live=await fetch(readiness,{signal:AbortSignal.timeout(500)}).catch(()=>null);
@@ -82,7 +82,7 @@ async function website(req, res) {
   }
   if (url.pathname === '/fixture/restart' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
-    return send(res,await restartBackend()?200:503,{});
+    return send(res,await restartBackend({keepHosts:url.searchParams.get('keep-hosts')==='1'})?200:503,{});
   }
   if (url.pathname === '/fixture/dns' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
@@ -97,9 +97,10 @@ async function website(req, res) {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
     let body = '';
     for await (const chunk of req) body += chunk;
-    const {issuer, client, secret} = JSON.parse(body);
+    const {issuer, client, secret, method = 'client_secret_basic'} = JSON.parse(body);
     if (![primary,secondary,external].includes(issuer)) return send(res,400,{});
-    const config = await oidc.discovery(new URL(issuer), client, secret, oidc.ClientSecretBasic(secret),
+    const auth = method === 'client_secret_post' ? oidc.ClientSecretPost(secret) : oidc.ClientSecretBasic(secret);
+    const config = await oidc.discovery(new URL(issuer), client, secret, auth,
       { [oidc.customFetch]: fixtureFetch, execute: [oidc.enableNonRepudiationChecks] });
     configs.set(issuer, config);
     return send(res,200,{});

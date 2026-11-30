@@ -1,3 +1,4 @@
+import { SecretRotation, type SecretChange, type SecretState } from './secret_rotation';
 import { McpAdmin, type McpConfiguration, type McpRegistration } from './mcp';
 import { ConfirmPasskey, PasskeyLogin, PasskeySettings } from './passkeys';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
@@ -12,14 +13,14 @@ type Member = { id: string; email: string; disabled: boolean };
 type InviteStatus = 'pending' | 'accepted' | 'expired' | 'revoked' | 'replaced';
 type Invitation = { id:string; email:string; status:InviteStatus; groups:string[]; expires_at:string };
 type InviteLink = { email:string; url:string; expires_at:string };
-type Client = { id: string; name: string; redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
+type Client = SecretState & { redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
 type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
 type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; invites:Invitation[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client'; token_endpoint_auth_method?:string };
+type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'website'|'mcp-resource'|'mcp-client'; token_endpoint_auth_method?:string; previous_secret_expires_at?:string };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -166,7 +167,7 @@ function Console() {
     if (view.current !== projectView) return;
     if (!(error instanceof ApiError)) return;
     if (error.status === 404 || error.message === 'access_denied') await refreshList();
-    if (['invite_batch_already_sent','invite_already_pending','invite_status_changed'].includes(error.message)) {
+    if (['invite_batch_already_sent','invite_already_pending','invite_status_changed','secret_rotation_changed'].includes(error.message)) {
       await refreshDetails(path,projectView);
     }
     if (['project_state_changed','domain_proposal_changed','domain_check_changed','domain_check_expired'].includes(error.message)) {
@@ -212,6 +213,12 @@ function Console() {
     }
   }
 
+  function changeSecret(project: Project, target: string, body: SecretChange) {
+    return body.operation === 'revoke_previous'
+      ? changeProject('/secrets', body)
+      : prepareDelivery(project, target, '/secrets', body);
+  }
+
   async function openAdministrators() {
     selectProject('');
     setShowAdministrators(false);
@@ -237,7 +244,7 @@ function Console() {
     setDelivery(undefined);
   }
 
-  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/invite/resend' | '/clients' | '/recover' | McpRegistration, body: unknown, groups?: string[]) {
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/invite/resend' | '/clients' | '/recover' | '/secrets' | McpRegistration, body: unknown, groups?: string[]) {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
     deliveryProject.current = project.id;
@@ -271,7 +278,7 @@ function Console() {
       await projectError(error, projectView);
       throw error;
     }
-    if (action === '/clients' || action.startsWith('/mcp/') || action.startsWith('/invite')) {
+    if (action === '/clients' || action === '/secrets' || action.startsWith('/mcp/') || action.startsWith('/invite')) {
       try {
         await refreshDetails(path, projectView);
       } catch (error) {
@@ -585,6 +592,8 @@ function Console() {
                   <dt>{t('Token authentication','令牌端点认证')}</dt><dd><code>{client.token_auth_method}</code></dd>
                   <dt>PKCE</dt><dd>{client.allow_no_pkce ? t('S256 when requested, legacy exception enabled','发送 challenge 时使用 S256，已开启旧版兼容') : t('S256 required','必须使用 S256')}</dd>
                 </dl>
+                <SecretRotation object={client} kind="website" active={project.state==='active'} zh={zh}
+                  change={(name,body)=>changeSecret(project,name,body)}/>
                 <ul className="rows">{details.grants.filter(grant => grant.client_id === client.id).map(grant => <li className="assignment" key={grant.user_id}>
                   {details.members.find(member => member.id === grant.user_id)?.email}
                   {project.state === 'active' && <Form zh={zh} secondary submit={t('Remove access','移除准入')} action={() => changeProject('/grant', {...grant, allow: false})}/>}
@@ -648,6 +657,7 @@ function Console() {
           </>}
           {section === 'mcp' && <McpAdmin configuration={details.mcp} members={details.members} groups={details.groups}
             active={project.state==='active'} zh={zh} change={changeProject}
+            changeSecret={(name,body)=>changeSecret(project,name,body)}
             register={(name,endpoint,body)=>prepareDelivery(project,name,endpoint,body)}/>}
           {section === 'audit' && <section className="panel"><table><thead><tr>
             <th>{t('Actor','操作者')}</th><th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
@@ -661,7 +671,7 @@ function Console() {
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
-        <dt>{'url' in credential || 'links' in credential ? t('Recipient','收件人') : credential.kind?t('Registration','登记对象'):t('Website','网站')}</dt><dd>{delivery.target}</dd>
+        <dt>{'url' in credential || 'links' in credential ? t('Recipient','收件人') : credential.kind && credential.kind!=='website'?t('Registration','登记对象'):t('Website','网站')}</dt><dd>{delivery.target}</dd>
         {'url' in credential && credential.recovery && <>
           <dt>{t('Recovery mode','恢复模式')}</dt>
           <dd>{credential.revoke_passkeys
@@ -685,6 +695,10 @@ function Console() {
           <dl><dt>{credential.kind==='mcp-resource'?t('Resource ID','资源 ID'):t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
           {credential.token_endpoint_auth_method&&<dl><dt>{t('Token authentication method','令牌认证方式')}</dt>
             <dd data-token-authentication={credential.token_endpoint_auth_method}>{credential.token_endpoint_auth_method}</dd></dl>}
+          {credential.previous_secret_expires_at && <p>{t('Previous secret expires','旧密钥到期时间')}{' '}
+            <time dateTime={credential.previous_secret_expires_at}>{new Date(credential.previous_secret_expires_at)
+              .toLocaleString(zh?'zh-CN':'en',{dateStyle:'medium',timeStyle:'long'})}</time>
+          </p>}
           <CopyCredential zh={zh} label={credential.kind==='mcp-resource'?t('Resource secret','资源密钥'):
             credential.kind==='mcp-client'?t('MCP client secret','MCP 客户端密钥'):t('Client secret','客户端密钥')} value={credential.secret}/></>}
     </Delivery>}

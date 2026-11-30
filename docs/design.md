@@ -111,7 +111,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 **会话和凭据**。密码采用带盐 Argon2id，部署时按内存与并发调参；随机 session/code/token、客户端及资源 secret 用强随机数，明文只交付一次，库存摘要。会话 cookie 用 `__Host-` 前缀、Secure、HttpOnly、SameSite=Lax、Path=/，无 Domain 属性。管理和项目分别命名，服务端再验会话类型、项目及当前绑定。同一父域的 HTTPS 子域可属于 same-site，SameSite=Lax 不能隔离其间的跨 origin 请求。托管页面及其会话 API 写入须使用 CSRF token 并精确核对相应主机的 Origin，统一托管页面不运行租户脚本；公开协议端点按协议使用客户端认证与事务校验。会话建议控制台空闲 12 小时/最长 7 天，业务空闲 7 天/最长 30 天。密码恢复或禁用可踢出该主体。单次挑战 5 分钟、code 90 秒、AT/ID token 初始 5 分钟。MCP 如需离线延续，客户端与同意显式授权后发绑定 grant 的 refresh 族（绝对 30 天）。刷新锁行、消费、复核、原子签发；已用 token 重放 revoke family，M0/M4 实测并发和网络重试，默认无静默宽限。并行刷新确有问题时再联调经认证的幂等策略。登录、注销、单台设备退出、撤某连接、禁用账号分为不同操作，界面告知影响。
 
-**签名与备份**。每项目独立 RS256 key，版本化 KEK 封装私钥，KEK 作为只读 secret 挂载且独立离线保管。JWKS 先发布 next 公钥，跨过公告缓存期后启签，旧公钥留至最后一个旧 token 过期加时钟偏差；紧急撤钥协调 RP 刷新缓存并更换信任。客户端/自省 secret 轮换允许短期双摘要。批准 CLI 包括 serve、migrate、bootstrap-token、recovery reset-console、recovery revoke-runtime、key rotate 与 key rewrap；长效密钥和链接不得进入镜像、日志、浏览器 referrer 或跟踪系统。认领/邀请/回调页面无第三方脚本、不缓存，日志剔除查询参数及敏感路径。
+**签名与备份**。每项目独立 RS256 key，版本化 KEK 封装私钥，KEK 作为只读 secret 挂载且独立离线保管。JWKS 先发布 next 公钥，跨过公告缓存期后启签，旧公钥留至最后一个旧 token 过期加时钟偏差；紧急撤钥协调 RP 刷新缓存并更换信任。网站客户端、MCP 客户端和 MCP 资源自省 secret 由项目管理员在控制台近期认证后轮换。新值仅在签发时交付，旧值在 24 小时后失效，也可提前撤销。若新值未保存，可在原重叠期内替换新值，旧值到期时间保持不变。批准 CLI 包括 serve、migrate、bootstrap-token、recovery reset-console、recovery revoke-runtime、key rotate 与 key rewrap；长效密钥和链接不得进入镜像、日志、浏览器 referrer 或跟踪系统。认领/邀请/回调页面无第三方脚本、不缓存，日志剔除查询参数及敏感路径。
 
 **部署与恢复**。部署目录由操作者指定，用来保存 compose.yaml、配置、只读 secrets、PostgreSQL 数据卷与受限备份。Bun 构建两份 UI、Cargo 构建发布二进制、运行容器非 root。固定镜像版本，应用只发布至宿主机 loopback，数据库仅 Compose 内网。全新安装从空数据库开始。
 

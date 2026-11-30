@@ -1,11 +1,12 @@
+import { SecretRotation, type SecretChange, type SecretState } from './secret_rotation';
 import { useEffect, useState } from 'react';
 import { api, Brand, Field, Form, init, message, useLanguage } from './shared';
 import { PasskeyLogin } from './passkeys';
 
 const projectApi='/api/project';
 type Scope={scope:string;description:string};
-type Resource={id:string;name:string;uri:string;enabled:boolean;scopes:Scope[]};
-type Client={id:string;name:string;resource_id:string;enabled:boolean;allow_offline:boolean;token_endpoint_auth_method:string;redirect_uri:string;scopes:string[]};
+type Resource=SecretState & {uri:string;enabled:boolean;scopes:Scope[]};
+type Client=SecretState & {resource_id:string;enabled:boolean;allow_offline:boolean;token_endpoint_auth_method:string;redirect_uri:string;scopes:string[]};
 type Source={resource_id:string;scope:string;kind:'member'|'group';subject:string};
 type ManagedConnection={id:string;resource_id:string;member:string;client:string;scopes:string[];offline_until:string|null};
 export type McpConfiguration={resources:Resource[];clients:Client[];sources:Source[];connections:ManagedConnection[]};
@@ -18,7 +19,7 @@ function parseDefinitions(text:string) {
   });
 }
 
-export function McpAdmin({configuration,members,groups,active,zh,register,change}:{
+export function McpAdmin({configuration,members,groups,active,zh,register,change,changeSecret}:{
   configuration:McpConfiguration;
   members:{id:string;email:string}[];
   groups:{id:string;name:string}[];
@@ -26,6 +27,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
   zh:boolean;
   register:(name:string,endpoint:McpRegistration,body:unknown)=>Promise<void>;
   change:(endpoint:string,body:unknown)=>Promise<void>;
+  changeSecret:(name:string,body:SecretChange)=>Promise<void>;
 }) {
   const t=(en:string,cn:string)=>zh?cn:en;
   const [clientFormVersions,setClientFormVersions]=useState<Record<string,number>>({});
@@ -50,6 +52,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
               {t('Disconnect existing grants for this resource.','撤销此资源的现有连接。')}</label>}
           </Form>}
 
+          <SecretRotation object={resource} kind="mcp-resource" active={active} zh={zh} change={changeSecret}/>
           <h4>{t('Permission sources','权限来源')}</h4>
           {!sources.length&&<p>{t('No permissions assigned.','尚未分配权限。')}</p>}
           <ul className="rows">{sources.map(source=>{
@@ -99,6 +102,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
               <dt>{t('Scope ceiling','权限上限')}</dt><dd>{client.scopes.join(' · ')}</dd>
               <dt>{t('Status','状态')}</dt><dd>{client.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</dd>
               <dt>{t('Offline access requests','离线访问请求')}</dt><dd>{client.allow_offline?t('Allowed','允许'):t('Disabled','已停用')}</dd></dl>
+            <SecretRotation object={client} kind="mcp-client" active={active} zh={zh} change={changeSecret}/>
             {active&&<Form zh={zh} secondary key={String(client.allow_offline)}
               submit={client.allow_offline?t('Disable offline access','停用离线访问'):t('Allow offline requests','允许请求离线访问')}
               action={()=>change('/mcp/offline',{id:client.id,allowed:!client.allow_offline})}>

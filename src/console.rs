@@ -45,6 +45,10 @@ pub fn router() -> Router<App> {
             post(project_recovery::issue),
         )
         .route("/api/console/projects/{id}/clients", post(client))
+        .route(
+            "/api/console/projects/{id}/secrets",
+            post(secret_rotation::change),
+        )
         .route("/api/console/projects/{id}/grant", post(grant))
 }
 
@@ -385,6 +389,7 @@ async fn details(
     .fetch_all(&mut *tx)
     .await?;
     let clients = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'name',name,
+        'secret_revision',COALESCE(secret_revision,id),'previous_secret_expires_at',CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_expires_at END,
         'redirect_uri',redirect_uri,'login_uri',login_uri,'token_auth_method',token_auth_method,'allow_no_pkce',allow_no_pkce) FROM clients WHERE project_id=$1 ORDER BY name,id")
         .bind(id).fetch_all(&mut *tx).await?;
     let grants = sqlx::query_scalar::<_, Value>(
