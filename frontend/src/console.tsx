@@ -1,6 +1,6 @@
 import { SecretRotation, type SecretChange, type SecretState } from './secret_rotation';
 import { McpAdmin, type McpConfiguration, type McpRegistration } from './mcp';
-import { ConfirmPasskey, PasskeyLogin, PasskeySettings } from './passkeys';
+import { ConfirmPasskey, PasskeyLogin, AccountSecurity } from './passkeys';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
 import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
@@ -372,7 +372,7 @@ function Console() {
     {listing && securityPage && <main className="center"><section className="panel auth-panel">
       <h1>{t('Account security','账号安全')}</h1>
       <a href="/console">{t('Back to projects','返回项目')}</a>
-      <PasskeySettings key={listing.email} base={base} zh={zh}/>
+      <AccountSecurity key={listing.email} base={base} zh={zh}/>
     </section></main>}
     {listing && !securityPage && reauthenticate && <section className="panel">
       <h2>{t('Confirm your password','确认密码')}</h2>

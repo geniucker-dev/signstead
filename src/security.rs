@@ -76,6 +76,15 @@ pub fn set_cookie(name: &str, value: &str, max_age: i64) -> String {
     format!("{name}={value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
 }
 
+pub(crate) fn signed_out(cookie: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        [(header::SET_COOKIE, set_cookie(cookie, "", 0))],
+        axum::http::StatusCode::NO_CONTENT,
+    )
+        .into_response()
+}
+
 pub fn guard(headers: &HeaderMap, origin: &str) -> Result<()> {
     let csrf = cookie(headers, "__Host-signstead-csrf");
     let supplied = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());

@@ -1,3 +1,6 @@
+#[path = "account_security.rs"]
+mod account_security;
+
 use crate::*;
 use axum::{Extension, routing::post};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -11,6 +14,8 @@ const MAX_KEYS: usize = 8;
 pub fn router(prefix: &str) -> Router<App> {
     let routes = Router::new()
         .route("/passkeys", get(list))
+        .route("/sessions/revoke", post(account_security::revoke_session))
+        .route("/password", post(account_security::change_password))
         .route("/passkeys/register/start", post(register_start))
         .route("/passkeys/register/finish", post(register_finish))
         .route("/passkeys/assert/start", post(assert_start))
@@ -84,11 +89,7 @@ impl Scope {
     }
 
     fn session_digest(&self, headers: &HeaderMap) -> Option<Vec<u8>> {
-        let name = match self {
-            Self::Console => console::COOKIE,
-            Self::Project(_) => project::COOKIE,
-        };
-        security::cookie(headers, name).map(|value| digest(&value))
+        security::cookie(headers, self.cookie_name()).map(|value| digest(&value))
     }
 
     async fn actor(
@@ -259,8 +260,11 @@ async fn list(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let sessions = account_security::sessions(&scope, &mut tx, &headers, id).await?;
     tx.commit().await?;
-    Ok(Json(json!({"account":{"id":id,"email":email},"keys":keys})))
+    Ok(Json(
+        json!({"account":{"id":id,"email":email},"keys":keys,"sessions":sessions}),
+    ))
 }
 
 #[derive(Deserialize)]

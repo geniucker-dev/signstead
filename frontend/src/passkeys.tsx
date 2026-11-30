@@ -3,7 +3,15 @@ import { api, ApiError, Field, Form, message } from './shared';
 
 type Challenge<T> = {id:string; publicKey:T};
 type Key = {id:string; name:string};
-type Security = {account:{id:string;email:string};keys:Key[]};
+type Session = {id:string;current:boolean;last_seen:string;expires_at:string};
+type Security = {account:{id:string;email:string};keys:Key[];sessions:Session[]};
+const currentSession=(value:Security)=>value.sessions.find(session=>session.current)?.id;
+
+function contextChange(initial:Security,value:Security) {
+  if (value.account.id!==initial.account.id) return 'passkey_account_changed';
+  if (currentSession(value)!==currentSession(initial)) return 'security_session_changed';
+  return undefined;
+}
 
 function available() {
   return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' &&
@@ -70,7 +78,7 @@ export function ConfirmPasskey({base,zh,done}:{base:string;zh:boolean;done:()=>v
   }}/>;
 }
 
-export function PasskeySettings({base,zh}:{base:string;zh:boolean}) {
+export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
   const t=(en:string,cn:string)=>zh?cn:en;
   const [snapshot,setSnapshot]=useState<Security>();
   const [error,setError]=useState<unknown>();
@@ -80,6 +88,7 @@ export function PasskeySettings({base,zh}:{base:string;zh:boolean}) {
   const current=useRef<Security|undefined>(undefined);
   const generation=useRef(0);
   const read=()=>api<Security>(base+'/passkeys');
+  const signInPath=base==='/api/console'?'/console':'/login';
 
   function publish(value:Security) {
     current.current=value;
@@ -93,40 +102,51 @@ export function PasskeySettings({base,zh}:{base:string;zh:boolean}) {
     return ()=>{generation.current++;current.current=undefined;};
   },[base]);
 
-  async function act(action:(account:string,before:()=>Promise<Security>)=>Promise<void>) {
+  async function act(action:(account:string,before:()=>Promise<Security>)=>Promise<void>,signOut=false) {
     const initial=current.current;
     if (!initial) return false;
     const started=++generation.current;
     const check=async ()=>{
       const value=await read();
-      if (generation.current!==started || value.account.id!==initial.account.id) {
-        throw new ApiError(409,'passkey_account_changed');
+      const change=contextChange(initial,value);
+      if (generation.current!==started || change) {
+        throw new ApiError(409,change??'security_session_changed');
       }
       return value;
     };
     try {
       await action(initial.account.id,check);
+      if (signOut) {
+        if (generation.current===started) location.replace(signInPath);
+        return true;
+      }
       const value=await check();
       publish(value);
       setError(undefined);
       return true;
     } catch (err) {
       if (generation.current!==started) return false;
+      if (err instanceof ApiError && err.message==='authentication_required') {
+        location.replace(signInPath);
+        return false;
+      }
       if (err instanceof ApiError && [409,400].includes(err.status)) {
         const value=await read();
         if (generation.current!==started) return false;
-        if (value.account.id!==initial.account.id) {
+        const change=contextChange(initial,value);
+        if (change) {
           generation.current++;
           publish(value);
           setConfirm(true);
           setConfirmed(false);
           setVersion(v=>v+1);
-          setError(new ApiError(409,'passkey_account_changed'));
+          setError(new ApiError(409,change));
           return false;
         }
         if (err.message==='recent_login_required') {
           setConfirm(true);
           setConfirmed(false);
+          return false;
         }
       }
       throw err;
@@ -140,12 +160,16 @@ export function PasskeySettings({base,zh}:{base:string;zh:boolean}) {
     }
   }
 
+  const date=(value:string)=>new Date(value).toLocaleString(zh?'zh-CN':'en',{dateStyle:'medium',timeStyle:'medium'});
+  const sessionId=snapshot && currentSession(snapshot);
+  const context=snapshot && sessionId && {account_id:snapshot.account.id,current_session_id:sessionId};
+  const consoleAccount=base==='/api/console';
+
   return <section className="panel">
-    <h2>{t('Passkeys','通行密钥')}</h2>
-    <p>{t('Manage passkeys for this sign-in address. Your password remains available.','管理此登录地址的通行密钥。你仍可使用密码登录。')}</p>
+    <h2>{t('Sign-in and security','登录与安全')}</h2>
     {snapshot&&<p><strong>{snapshot.account.email}</strong></p>}
     {Boolean(error) && <p role="alert">{message(error,zh)}</p>}
-    {snapshot&&<div key={snapshot.account.id}>
+    {snapshot&&<div key={context ? context.account_id+'/'+context.current_session_id : snapshot.account.id}>
       {confirm && <section>
         <h3>{t('Confirm your identity','确认身份')}</h3>
         <Form zh={zh} secondary submit={t('Confirm password','确认密码')} action={fields=>
@@ -156,6 +180,35 @@ export function PasskeySettings({base,zh}:{base:string;zh:boolean}) {
           action={()=>confirmIdentity((account,before)=>assertKey(base,undefined,true,account,before))}/>}
       </section>}
       {confirmed && <p role="status">{t('Identity confirmed. Retry the change.','身份已确认，请重试变更。')}</p>}
+      {context && <>
+        <h3>{t('Signed-in sessions','登录会话')}</h3>
+        {!consoleAccount && <p>{t('Ending a session also ends its website authorization codes and access tokens. Connected apps and website sessions are managed separately.',
+          '结束会话也会使它的网站授权码和访问令牌失效。已连接的应用和网站会话分别管理。')}</p>}
+        <ul className="rows">{snapshot.sessions.map(session=><li key={session.id}>
+          <h4>{session.current?t('This session','当前会话'):t('Other session','其他会话')}</h4>
+          <dl>
+            <dt>{t('Last active','最后活动')}</dt><dd><time dateTime={session.last_seen}>{date(session.last_seen)}</time></dd>
+            <dt>{t('Expires','失效时间')}</dt><dd><time dateTime={session.expires_at}>{date(session.expires_at)}</time></dd>
+          </dl>
+          <Form zh={zh} secondary submit={session.current?t('Sign out of this session','退出当前会话'):t('End this session','结束此会话')}
+            action={async()=>{ await act(()=>api(base+'/sessions/revoke',{...context,id:session.id}),session.current); }}/>
+        </li>)}</ul>
+        <h3>{t('Password','密码')}</h3>
+        <p>{consoleAccount
+          ? t('Changing your password signs you out of all console sessions and cancels your recovery link. Your passkeys remain available.',
+            '修改密码会退出你的所有控制台会话，并作废你的恢复链接。通行密钥仍可使用。')
+          : t('Changing your password signs you out of all sessions in this project, cancels your recovery link and pending sign-ins tied to your account, and disconnects its connected apps. Your passkeys stay available. Websites manage their own sessions.',
+            '修改密码会退出你在本项目的所有会话，作废恢复链接和已绑定到你账号的待用登录授权，并断开已连接的应用。通行密钥仍可使用。网站自行管理其会话。')}</p>
+        <Form zh={zh} disabled={confirm} submit={t('Change password','修改密码')} action={async fields=>{
+          if (fields['new-account-password']!==fields['repeat-account-password']) throw new ApiError(400,'password_mismatch');
+          await act(()=>api(base+'/password',{...context,password:fields['new-account-password']}),true);
+        }}>
+          <Field name="new-account-password" type="password" label={t('New password','新密码')} autocomplete="new-password" minLength={12} maxLength={1024}/>
+          <Field name="repeat-account-password" type="password" label={t('Confirm new password','确认新密码')} autocomplete="new-password" minLength={12} maxLength={1024}/>
+        </Form>
+      </>}
+      <h3>{t('Passkeys','通行密钥')}</h3>
+      <p>{t('Manage passkeys for this sign-in address. Your password remains available.','管理此登录地址的通行密钥。你仍可使用密码登录。')}</p>
       {snapshot.keys.length===0 && <p>{t('No passkeys registered yet.','尚未登记通行密钥。')}</p>}
       {available() && <Form key={version} zh={zh} disabled={confirm} submit={t('Add passkey','添加通行密钥')} action={async fields=>{
         if (await act((account,before)=>addKey(base,fields['new-passkey-name'],account,before))) {

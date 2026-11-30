@@ -346,11 +346,7 @@ async fn logout(
     let mut tx = changing_session(&app, &project).await?;
     clear(&mut tx, &headers, project.id).await?;
     tx.commit().await?;
-    Ok((
-        [(header::SET_COOKIE, security::set_cookie(COOKIE, "", 0))],
-        StatusCode::NO_CONTENT,
-    )
-        .into_response())
+    Ok(security::signed_out(COOKIE))
 }
 pub async fn session(
     tx: &mut Tx<'_>,

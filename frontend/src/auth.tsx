@@ -1,5 +1,5 @@
 import { McpConnections, McpConsent, type McpConnection } from './mcp';
-import { PasskeyLogin, PasskeySettings } from './passkeys';
+import { PasskeyLogin, AccountSecurity } from './passkeys';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
@@ -176,7 +176,7 @@ function Auth() {
           }
         }}/>
       </>}
-      {member && securityPage && <><a href="/account">{t('Back to your account','返回账号')}</a><PasskeySettings base={base} zh={zh}/></>}
+      {member && securityPage && <><a href="/account">{t('Back to your account','返回账号')}</a><AccountSecurity base={base} zh={zh}/></>}
       {member && !securityPage && <>
         <p>{member.email}</p>
         <p><a href="/account/security">{t('Account security','账号安全')}</a></p>

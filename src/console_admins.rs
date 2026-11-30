@@ -356,7 +356,7 @@ async fn invalidate_invites(tx: &mut Tx<'_>, target: Uuid, project: Option<Uuid>
     Ok(())
 }
 
-async fn invalidate_sessions(tx: &mut Tx<'_>, target: Uuid) -> Result<()> {
+pub(crate) async fn invalidate_sessions(tx: &mut Tx<'_>, target: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM console_sessions WHERE user_id=$1")
         .bind(target)
         .execute(&mut **tx)

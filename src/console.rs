@@ -3,6 +3,7 @@ mod domains;
 
 #[path = "console_admins.rs"]
 mod admins;
+pub(crate) use admins::invalidate_sessions;
 pub use admins::{authority_lock, issue_recovery};
 
 #[path = "console_groups.rs"]
@@ -246,11 +247,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
     let mut tx = app.0.db.begin().await?;
     clear_session(&mut tx, &headers).await?;
     tx.commit().await?;
-    Ok((
-        [(header::SET_COOKIE, security::set_cookie(COOKIE, "", 0))],
-        StatusCode::NO_CONTENT,
-    )
-        .into_response())
+    Ok(security::signed_out(COOKIE))
 }
 
 const SESSION_VALID: &str = "s.user_id=u.id AND u.disabled_at IS NULL AND s.digest=$1
