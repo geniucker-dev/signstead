@@ -382,7 +382,7 @@ async fn prune(db: PgPool) {
             "WITH claims AS (
                 SELECT id FROM projects WHERE state='draft' AND domain_expires_at<=clock_timestamp()
                 FOR UPDATE SKIP LOCKED
-             ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,
+             ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
                domain_verified=false,domain_external=false,probe='' FROM claims WHERE p.id=claims.id",
             "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorization_codes WHERE expires_at <= clock_timestamp()",

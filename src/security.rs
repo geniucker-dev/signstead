@@ -150,21 +150,7 @@ pub async fn signing_key(kek: [u8; 32], project: Uuid) -> Result<(Uuid, Vec<u8>,
         let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(failure)?;
         let kid = Uuid::new_v4();
         let der = key.to_pkcs1_der().map_err(|_| Error::internal())?;
-        let nonce = random::<12>();
-        let mut envelope = nonce.to_vec();
-        let aad = key_aad(project, kid);
-        let cipher = Aes256Gcm::new((&kek).into());
-        envelope.extend(
-            cipher
-                .encrypt(
-                    (&nonce).into(),
-                    Payload {
-                        msg: der.as_bytes(),
-                        aad: aad.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::internal())?,
-        );
+        let envelope = seal(&kek, key_aad(project, kid).as_bytes(), der.as_bytes())?;
         let jwk = json!({"kty":"RSA","use":"sig","alg":"RS256","kid":kid,
             "n":encode(&key.n().to_bytes_be()),"e":encode(&key.e().to_bytes_be())});
         Ok((kid, envelope, jwk))
@@ -174,16 +160,46 @@ pub async fn signing_key(kek: [u8; 32], project: Uuid) -> Result<(Uuid, Vec<u8>,
 }
 
 pub fn decrypt(kek: &[u8; 32], project: Uuid, kid: Uuid, envelope: &[u8]) -> Result<Vec<u8>> {
-    let (nonce, ciphertext) = envelope.split_at_checked(12).ok_or_else(Error::internal)?;
-    let aad = key_aad(project, kid);
+    open(kek, key_aad(project, kid).as_bytes(), envelope)
+}
+
+pub fn seal_domain_txt(kek: &[u8; 32], project: Uuid, host: &str, value: &str) -> Result<Vec<u8>> {
+    seal(
+        kek,
+        format!("signstead:domain-txt:v1:{project}:{host}").as_bytes(),
+        value.as_bytes(),
+    )
+}
+
+pub fn open_domain_txt(
+    kek: &[u8; 32],
+    project: Uuid,
+    host: &str,
+    envelope: &[u8],
+) -> Result<String> {
+    let value = open(
+        kek,
+        format!("signstead:domain-txt:v1:{project}:{host}").as_bytes(),
+        envelope,
+    )?;
+    String::from_utf8(value).map_err(|_| Error::internal())
+}
+
+fn seal(kek: &[u8; 32], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    let nonce = random::<12>();
+    let mut envelope = nonce.to_vec();
+    envelope.extend(
+        Aes256Gcm::new(kek.into())
+            .encrypt((&nonce).into(), Payload { msg, aad })
+            .map_err(|_| Error::internal())?,
+    );
+    Ok(envelope)
+}
+
+fn open(kek: &[u8; 32], aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, msg) = envelope.split_at_checked(12).ok_or_else(Error::internal)?;
     Aes256Gcm::new(kek.into())
-        .decrypt(
-            nonce.into(),
-            Payload {
-                msg: ciphertext,
-                aad: aad.as_bytes(),
-            },
-        )
+        .decrypt(nonce.into(), Payload { msg, aad })
         .map_err(|_| Error::internal())
 }
 

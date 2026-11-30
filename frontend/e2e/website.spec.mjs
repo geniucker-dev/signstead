@@ -54,10 +54,12 @@ async function holdConsoleResponse(page, endpoint, method, beforeForward = false
   const gate = Promise.withResolvers();
   const sent = Promise.withResolvers();
   let pending = false;
+  let heldRequest;
   const handler = async route => {
     const request = route.request();
     if (request.method() !== method || pending) return route.fallback();
     pending = true;
+    heldRequest = request;
     try {
       if (beforeForward) { arrived.resolve(); await gate.promise; }
       const response = await fixtureFetch(request.url(), {
@@ -72,8 +74,9 @@ async function holdConsoleResponse(page, endpoint, method, beforeForward = false
   };
   await page.route(pattern,handler);
   return {seen:arrived.promise, release:async () => {
+    const delivered=page.waitForResponse(response=>response.request()===heldRequest);
     gate.resolve();
-    await sent.promise;
+    await Promise.all([sent.promise,delivered]);
     await page.unroute(pattern,handler);
   }};
 }
@@ -522,7 +525,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expectCallbackError(throttled,'temporarily_unavailable');
 
   await exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse});
-  await exerciseDomains({page,browser,email,password:memberPassword,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo});
+  await exerciseDomains({page,browser,other,expectedSecond:separate,password:memberPassword,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse});
 
 
   await switchProject(page,'Second');

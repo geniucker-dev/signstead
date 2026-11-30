@@ -24,7 +24,49 @@ async function publish(name,value) {
   })).status).toBe(200);
 }
 
-export async function exerciseDomains({page,browser,email,password,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo}) {
+async function openClientDelivery(page, name, holdConsoleResponse) {
+  await page.getByRole('button',{name:'Applications',exact:true}).click();
+  const response=await holdConsoleResponse(page,'','GET',true);
+  await page.getByLabel('Website name').fill(name);
+  await page.getByLabel('Exact HTTPS callback URL').fill(rp+'/auth/callback');
+  await page.getByLabel('Website login URL').fill(rp+'/auth/login?project=external');
+  await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
+  await page.getByRole('button',{name:'Register website',exact:true}).click();
+  await expect(page.getByRole('dialog').getByLabel('Client secret')).toBeVisible();
+  await response.seen;
+  return response.release;
+}
+
+async function assertNoDeliveryKeepalive(page) {
+  const cookie=(await page.context().cookies()).find(item=>item.name==='__Host-signstead-console');
+  const digest=createHash('sha256').update(cookie.value).digest('hex');
+  const pg=process.env.PG_BIN??Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
+  const lastSeen=()=>{
+    const read=Bun.spawnSync([pg+'/psql',process.env.DATABASE_URL,'-At','-v','ON_ERROR_STOP=1','-c',
+      "SELECT last_seen FROM console_sessions WHERE digest=decode('"+digest+"','hex')"]);
+    expect(read.exitCode).toBe(0);
+    return read.stdout.toString().trim();
+  };
+  const previous=lastSeen();
+  expect(previous).not.toBe('');
+  await page.waitForResponse(response=>response.url().endsWith('/delivery-status')&&response.ok());
+  expect(lastSeen()).toBe(previous);
+}
+
+async function expectUnlocked(page) {
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Projects',exact:true})).toBeEnabled();
+  await expect(page.getByRole('button',{name:'Sign out',exact:true})).toBeEnabled();
+  await expect(page.getByLabel('Current project')).toBeEnabled();
+}
+
+async function openOverview(page, name) {
+  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name,exact:true}).click();
+  await expect(page.locator('.page-heading')).toContainText(name);
+}
+
+export async function exerciseDomains({page,browser,other,expectedSecond,password,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse}) {
   await page.getByRole('button',{name:'Projects',exact:true}).click();
   const consoleName=new URL(page.url()).hostname.toUpperCase();
   expect((await control(page,'/projects',{name:'Console host',host:consoleName})).body.error).toBe('invalid_host');
@@ -50,25 +92,38 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   await delegate.getByLabel('New password').fill(password);
   await delegate.getByRole('button',{name:'Accept administrator invitation'}).click();
   await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
-  await delegate.getByLabel('Proposed login host').fill(host.toUpperCase());
+  await delegate.getByLabel('Proposed login host').fill(otherHost.toUpperCase());
   await delegate.getByRole('button',{name:'Save draft proposal'}).click();
-  await expect(delegate.getByLabel('Proposed login host')).toHaveValue(host);
-  expect((await control(delegate,path+'/domain/reserve',{})).status).toBe(403);
+  await expect(delegate.getByLabel('Proposed login host')).toHaveValue(otherHost);
+  expect((await control(delegate,path+'/domain/reserve',{host:otherHost})).status).toBe(403);
+  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name:'Independent project',exact:true}).click();
+  await expect(page.getByLabel('Proposed login host')).toHaveValue(otherHost);
+  await delegate.getByLabel('Proposed login host').fill(host);
+  await delegate.getByRole('button',{name:'Save draft proposal'}).click();
+  await expect.poll(async ()=>(await control(delegate,path)).body.project.candidate_host).toBe(host);
+  await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
+  await expect(page.getByLabel('Proposed login host')).toHaveValue(host);
+  await expect(page.locator('.banner.error')).toContainText('candidate host changed');
+  await expect(page.getByLabel('TXT record value')).toHaveCount(0);
+  const legacyReservation=await control(page,path+'/domain/reserve',{});
+  expect(legacyReservation).toMatchObject({status:400,body:{error:'domain_host_required'}});
   const proposal=(await control(page,path)).body.project;
   expect(proposal).toMatchObject({host:null,candidate_host:host,state:'draft',issuer:null});
   expect((await fixtureFetch(external+probe)).status).toBe(404);
-  await delegate.context().close();
 
+  const peerEmail='domain-instance-peer@example.test';
+  const peerLink=(await control(page,'/administrators/invite',{email:peerEmail,instance_admin:true})).body.url;
   const peer=await browser.newPage();
-  await peer.goto(new URL('/console',page.url()).href);
-  await peer.getByLabel('Email').fill(email);
-  await peer.getByLabel('Password').fill('recovered private administrator password');
-  await peer.getByRole('button',{name:'Sign in',exact:true}).click();
+  await peer.goto(peerLink);
+  await peer.getByLabel('New password').fill(password);
+  await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
   await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  const peerID=(await control(page,'/administrators')).body.users.find(user=>user.email===peerEmail).id;
   const competitor=(await control(page,'/projects',{name:'Competing draft',host})).body.id;
   const rival='/projects/'+competitor;
   const race=await Promise.all([
-    control(page,path+'/domain/reserve',{}),control(peer,rival+'/domain/reserve',{}),
+    control(page,path+'/domain/reserve',{host}),control(peer,rival+'/domain/reserve',{host}),
   ]);
   expect(race.map(result=>result.status).sort()).toEqual([200,409]);
   const oldTxt=race.find(result=>result.status===200).body.challenge;
@@ -77,7 +132,7 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   ageRecords("UPDATE projects SET domain_expires_at=clock_timestamp()-interval '1 second' WHERE id='"+holder+"'");
   const expired=await control(page,(holder===project?path:rival)+'/domain/verify',{});
   expect(expired.body.error).toBe('domain_check_expired');
-  const replacement=await control(peer,rival+'/domain/reserve',{});
+  const replacement=await control(peer,rival+'/domain/reserve',{host});
   expect(replacement.status).toBe(200);
   expect(replacement.body.challenge).not.toBe(oldTxt);
   expect((await control(peer,rival+'/domain/release',{})).status).toBe(204);
@@ -90,16 +145,36 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   await page.getByRole('button',{name:'Projects',exact:true}).click();
   await page.getByRole('button',{name:'Independent project',exact:true}).click();
   await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
+  const firstRecord=await page.getByLabel('TXT record value').inputValue();
+  expect(firstRecord).not.toBe(oldTxt);
+  await page.getByRole('button',{name:'Audit',exact:true}).click();
+  await page.getByRole('button',{name:'Overview',exact:true}).click();
+  await expect(page.getByLabel('TXT record value')).toHaveValue(firstRecord);
+  await delegate.reload();
+  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
+  await expect(delegate.getByLabel('TXT record value')).toHaveValue(firstRecord);
+  await expect(delegate.getByText('_signstead.'+host,{exact:true})).toBeVisible();
+  await expect(delegate.getByText('TXT',{exact:true})).toBeVisible();
+  await expect(delegate.getByText(/Point the login host/)).toBeVisible();
+  await expect(delegate.getByRole('button',{name:'Replace TXT challenge'})).toHaveCount(0);
+  await delegate.getByLabel('Language').selectOption('zh-CN');
+  await expect(delegate.getByLabel('TXT 记录值')).toHaveValue(firstRecord);
+  await expect(delegate.getByText(/将登录域名指向实例入口/)).toBeVisible();
+  await delegate.getByLabel('语言').selectOption('en');
+  await page.getByRole('button',{name:'Replace TXT challenge'}).click();
+  await expect(page.getByLabel('TXT record value')).not.toHaveValue(firstRecord);
   const expected=await page.getByLabel('TXT record value').inputValue();
-  expect(expected).not.toBe(oldTxt);
-  await expect(page.getByText('_signstead.'+host,{exact:true})).toBeVisible();
+  await delegate.reload();
+  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
+  await expect(delegate.getByLabel('TXT record value')).toHaveValue(expected);
+  const dnsValue=await delegate.getByLabel('TXT record value').inputValue();
   expect((await fixtureFetch(external+probe)).status).toBe(404);
   expect((await control(page,path+'/activate',{probe:'unverified'})).body.error).toBe('domain_ownership_required');
-  await publish('_signstead.'+host,oldTxt);
-  await publish('_signstead.'+otherHost,expected);
+  await publish('_signstead.'+host,firstRecord);
+  await publish('_signstead.'+otherHost,dnsValue);
   await page.getByRole('button',{name:'Verify DNS TXT'}).click();
   await expect(page.getByRole('alert')).toContainText('expected TXT value');
-  await publish('_signstead.'+host,expected);
+  await publish('_signstead.'+host,dnsValue);
   await page.getByRole('button',{name:'Verify DNS TXT'}).click();
   await expect(page.getByRole('link',{name:'Open HTTPS probe'})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
@@ -108,12 +183,57 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   const proof=await response.text();
   expect((await control(page,path+'/activate',{probe:'wrong-https-response'})).body.error).toBe('invalid_probe');
   expect((await fixtureFetch(externalAlternate+probe)).status).toBe(404);
+  await peer.getByRole('button',{name:'Independent project',exact:true}).click();
+  await peer.getByLabel('Confirm this change').check();
+  await expect(peer.getByRole('button',{name:'Release draft',exact:true})).toBeVisible();
   await page.getByLabel('Probe response').fill(proof);
   await page.getByRole('button',{name:'Confirm and activate'}).click();
   await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible({timeout:30000});
   expect((await (await fixtureFetch(external+discovery)).json()).issuer).toBe(external);
   const publishedKey=(await (await fixtureFetch(external+'/oauth/jwks')).json()).keys[0].kid;
   expect((await fixtureFetch(external+probe)).status).toBe(404);
+
+  const legacyRetire=await control(peer,path+'/retire',{});
+  expect(legacyRetire).toMatchObject({status:400,body:{error:'retirement_confirmation_required'}});
+  const emptyRetire=await peer.evaluate(async path=>{
+    const {csrf}=await (await fetch('/api/console/csrf')).json();
+    return (await fetch(path,{method:'POST',headers:{'X-CSRF-Token':csrf}})).status;
+  },base+path+'/retire');
+  expect(emptyRetire).toBe(415);
+  await peer.getByRole('button',{name:'Release draft',exact:true}).click();
+  await expect(peer.locator('.banner.error')).toContainText('project status changed');
+  await expect(peer.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  await expect(peer.getByLabel('Confirm this change')).not.toBeChecked();
+  const active=(await control(page,path)).body;
+  expect(active.project.state).toBe('active');
+  expect(active.events.some(event=>event.action==='domain.retired')).toBe(false);
+  await delegate.reload();
+  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
+  await expect(delegate.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
+  await delegate.context().close();
+
+  const scratch=(await control(page,'/projects',{name:'Disappearing draft'})).body.id;
+  await openOverview(peer,'Disappearing draft');
+  await peer.getByLabel('Confirm this change').check();
+  expect((await control(page,'/projects/'+scratch+'/draft/cancel',{})).status).toBe(204);
+  await peer.getByRole('button',{name:'Release draft',exact:true}).click();
+  await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  await expect(peer.getByRole('button',{name:'Disappearing draft',exact:true})).toHaveCount(0);
+
+  const delegatePeer=(await control(page,'/administrators/invite',{email:peerEmail,instance_admin:false,project_ids:[project]})).body.url;
+  await peer.goto(delegatePeer);
+  await peer.getByLabel('Current password').fill(password);
+  await peer.getByRole('button',{name:'Confirm password'}).click();
+  await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
+  await peer.getByRole('button',{name:'Independent project',exact:true}).click();
+  await expect(peer.getByRole('button',{name:'Permanently retire project'})).toBeVisible();
+  expect((await control(page,'/administrators/'+peerID+'/access',{operation:'remove_instance'})).status).toBe(204);
+  await peer.getByLabel('Confirm this change').check();
+  await peer.getByRole('button',{name:'Permanently retire project'}).click();
+  await expect(peer.getByRole('button',{name:'Permanently retire project'})).toHaveCount(0);
+  await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toHaveCount(0);
+  await expect(peer.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
 
   const member=await browser.newPage();
   await accept(member,await invite(page),password);
@@ -148,10 +268,18 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   const txnCookie=pending.headers.get('set-cookie').split(';')[0];
   expect(txn).toBeTruthy();
 
-  await page.getByRole('button',{name:'Overview',exact:true}).click();
-  await page.getByRole('checkbox',{name:/Pause sign-in/}).check();
-  await page.getByRole('button',{name:'Pause login domain'}).click();
-  await expect(page.getByText('Paused',{exact:true})).toBeVisible();
+  expect((await fixtureFetch(rp+'/fixture/restart',{method:'POST',headers})).status).toBe(200);
+  const releasePause=await openClientDelivery(peer,'Concurrent pause delivery',holdConsoleResponse);
+  try {
+    await assertNoDeliveryKeepalive(peer);
+    await page.getByRole('button',{name:'Overview',exact:true}).click();
+    await page.getByRole('checkbox',{name:/Pause sign-in/}).check();
+    await page.getByRole('button',{name:'Pause login domain'}).click();
+    await expect(page.getByText('Paused',{exact:true})).toBeVisible();
+  } finally {
+    await releasePause();
+  }
+  await expectUnlocked(peer);
   await expect(page.getByRole('heading',{name:'Websites to notify'})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(external+'/login')).status).toBe(404);
@@ -188,11 +316,39 @@ export async function exerciseDomains({page,browser,email,password,ageRecords,re
   expect(JSON.parse(await member.locator('body').innerText())).toEqual(identity);
   await member.context().close();
 
-  await page.getByLabel('Confirm this change').check();
-  await page.getByRole('button',{name:'Permanently retire project'}).click();
-  await expect(page.getByText('Retired',{exact:true})).toBeVisible();
-  expect((await control(peer,rival+'/domain/reserve',{})).status).toBe(409);
+  await openOverview(peer,'Independent project');
+  const releaseRetire=await openClientDelivery(peer,'Concurrent retire delivery',holdConsoleResponse);
+  try {
+    await page.getByLabel('Confirm this change').check();
+    await page.getByRole('button',{name:'Permanently retire project'}).click();
+    await expect(page.getByText('Retired',{exact:true})).toBeVisible();
+  } finally {
+    await releaseRetire();
+  }
+  await expectUnlocked(peer);
+  expect((await control(page,rival+'/domain/reserve',{host})).status).toBe(409);
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(secondary+discovery)).status).toBe(200);
   await peer.context().close();
+
+  // Secondary was preconfigured when activated and is absent from the
+  // restarted app's operator configuration. Restore it through TXT + HTTPS.
+  await openOverview(page,'Second');
+  await page.getByRole('checkbox',{name:/Pause sign-in/}).check();
+  await page.getByRole('button',{name:'Pause login domain'}).click();
+  await expect(page.getByText('Paused',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Start same-domain review'}).click();
+  const secondaryTxt=await page.getByLabel('TXT record value').inputValue();
+  expect((await fixtureFetch(secondary+probe)).status).toBe(404);
+  await publish('_signstead.'+new URL(secondary).hostname,secondaryTxt);
+  await page.getByRole('button',{name:'Verify DNS TXT'}).click();
+  await expect(page.getByRole('link',{name:'Open HTTPS probe'})).toBeVisible();
+  await page.getByLabel('Probe response').fill(await (await fixtureFetch(secondary+probe)).text());
+  await page.getByRole('button',{name:'Confirm and resume'}).click();
+  await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  expect((await (await fixtureFetch(secondary+discovery)).json()).issuer).toBe(secondary);
+  await other.goto(rp+'/auth/login?project=b');
+  await signIn(other,secondary,password+' second');
+  await expect(other).toHaveURL(rp+'/');
+  expect(JSON.parse(await other.locator('body').innerText())).toEqual(expectedSecond);
 }

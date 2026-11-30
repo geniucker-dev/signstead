@@ -35,6 +35,10 @@ pub fn router() -> Router<App> {
         .route("/api/console/logout", post(logout))
         .route("/api/console/projects", get(list).post(domains::create))
         .route("/api/console/projects/{id}", get(details))
+        .route(
+            "/api/console/projects/{id}/delivery-status",
+            get(delivery_status),
+        )
         .route("/api/console/projects/{id}/invite", post(invite))
         .route("/api/console/projects/{id}/clients", post(client))
         .route("/api/console/projects/{id}/grant", post(grant))
@@ -233,14 +237,15 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
         .into_response())
 }
 
+const SESSION_VALID: &str = "s.user_id=u.id AND u.disabled_at IS NULL AND s.digest=$1
+    AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '12 hours'";
+
 async fn actor(tx: &mut Tx<'_>, headers: &HeaderMap, recent: bool) -> Result<(Uuid, String)> {
     admins::authority_lock(tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
     let (id, email, fresh): (Uuid, String, bool) = sqlx::query_as(
-        "UPDATE console_sessions AS s SET last_seen=clock_timestamp() FROM console_users u
-         WHERE s.user_id=u.id AND u.disabled_at IS NULL AND digest=$1 AND expires_at>clock_timestamp()
-         AND last_seen>clock_timestamp()-interval '12 hours'
-         RETURNING u.id,u.email,s.authenticated_at>clock_timestamp()-interval '10 minutes'",
+        &format!("UPDATE console_sessions AS s SET last_seen=clock_timestamp() FROM console_users u
+         WHERE {SESSION_VALID} RETURNING u.id,u.email,s.authenticated_at>clock_timestamp()-interval '10 minutes'"),
     )
     .bind(digest(&proof))
     .fetch_optional(&mut **tx)
@@ -317,6 +322,32 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>>
     ))
 }
 
+// An open delivery dialog checks current scope without refreshing idle time.
+async fn delivery_status(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    let mut tx = app.0.db.begin().await?;
+    admins::authority_lock(&mut tx, false).await?;
+    let proof = security::cookie(&headers, COOKIE).ok_or_else(Error::unauthorized)?;
+    let (actor, email): (Uuid, String) = sqlx::query_as(&format!(
+        "SELECT u.id,u.email FROM console_sessions s,console_users u WHERE {SESSION_VALID}"
+    ))
+    .bind(digest(&proof))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::unauthorized)?;
+    require_project(&mut tx, actor, id).await?;
+    let state: String = sqlx::query_scalar("SELECT state FROM projects WHERE id=$1 FOR SHARE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(Error::missing)?;
+    tx.commit().await?;
+    Ok(Json(json!({"email":email,"state":state})))
+}
+
 async fn details(
     State(app): State<App>,
     headers: HeaderMap,
@@ -379,9 +410,10 @@ async fn details(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let domain_record = domains::dns_record(&app, &mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events}),
+        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record}),
     ))
 }
 

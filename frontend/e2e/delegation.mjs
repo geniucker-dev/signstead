@@ -72,7 +72,7 @@ async function checkExpiredDelivery({page,browser,email,password,ageRecords,hold
     await pending.seen;
     ageRecords("UPDATE console_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=decode('"+digest+"','hex')");
     await pending.release();
-    await expect(stale.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+    await expect(stale.getByRole('heading',{name:'Sign in to the console'})).toBeVisible({timeout:15000});
     await expect(stale.getByRole('dialog')).toHaveCount(0);
     await stale.context().close();
   }

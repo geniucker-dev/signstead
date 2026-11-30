@@ -12,6 +12,10 @@ pub fn router() -> Router<App> {
         .route("/api/console/projects/{id}/domain/recheck", post(recheck))
         .route("/api/console/projects/{id}/domain/resume", post(resume))
         .route("/api/console/projects/{id}/activate", post(activate))
+        .route(
+            "/api/console/projects/{id}/draft/cancel",
+            post(cancel_draft),
+        )
         .route("/api/console/projects/{id}/retire", post(retire))
 }
 
@@ -36,7 +40,7 @@ fn candidate(app: &App, raw: Option<&str>) -> Result<Option<String>> {
 
 async fn free_expired(tx: &mut Tx<'_>, host: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE projects SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,
+        "UPDATE projects SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
         domain_verified=false,domain_external=false,probe=''
         WHERE host=$1 AND state='draft' AND domain_expires_at<=clock_timestamp()",
     )
@@ -134,7 +138,7 @@ async fn propose(
     .await?;
     // The single UPDATE above releases only expired holds. Clear their proofs
     // so the new candidate cannot inherit a check from the old host.
-    sqlx::query("UPDATE projects SET domain_txt_digest=NULL,domain_verified=false,domain_external=false,probe=''
+    sqlx::query("UPDATE projects SET domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false,domain_external=false,probe=''
          WHERE id=$1 AND host IS NULL").bind(id).execute(&mut *tx).await?;
     audit(
         &mut tx,
@@ -149,15 +153,20 @@ async fn propose(
 }
 
 async fn begin_check(
+    app: &App,
     tx: &mut Tx<'_>,
     id: Uuid,
     host: &str,
     external: bool,
 ) -> Result<Option<String>> {
     let challenge = external.then(|| format!("signstead-v1={}", token()));
+    let envelope = challenge
+        .as_deref()
+        .map(|value| security::seal_domain_txt(&app.0.kek, id, host, value))
+        .transpose()?;
     sqlx::query(
         "UPDATE projects SET host=$2,domain_external=$3,domain_verified=NOT $3,
-        domain_expires_at=clock_timestamp()+interval '24 hours',domain_txt_digest=$4,probe=$5
+        domain_expires_at=clock_timestamp()+interval '24 hours',domain_txt_digest=$4,probe=$5,domain_txt_envelope=$6
         WHERE id=$1",
     )
     .bind(id)
@@ -165,33 +174,45 @@ async fn begin_check(
     .bind(external)
     .bind(challenge.as_deref().map(digest))
     .bind(if external { String::new() } else { token() })
+    .bind(envelope)
     .execute(&mut **tx)
     .await?;
     Ok(challenge)
+}
+
+#[derive(Deserialize)]
+struct AcceptHost {
+    host: Option<String>,
 }
 
 async fn reserve(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Json(input): Json<AcceptHost>,
 ) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     namespace(&mut tx).await?;
     let project = locked_project(&mut tx, id).await?;
+    let expected = input
+        .host
+        .as_deref()
+        .ok_or_else(|| Error::bad("domain_host_required"))?;
     if project.state != "draft" {
-        return Err(Error::bad("domain_frozen"));
+        return Err(Error::conflict("project_state_changed"));
     }
     let host = project
         .candidate_host
         .as_deref()
-        .ok_or_else(|| Error::bad("invalid_host"))?;
+        .filter(|host| *host == expected)
+        .ok_or_else(|| Error::conflict("domain_proposal_changed"))?;
     if host == app.0.admin {
         return Err(Error::bad("invalid_host"));
     }
     free_expired(&mut tx, host).await?;
-    let external = !app.0.reserved.contains(host);
-    let challenge = begin_check(&mut tx, id, host, external).await?;
+    let external = project.domain_external || !app.0.reserved.contains(host);
+    let challenge = begin_check(&app, &mut tx, id, host, external).await?;
     audit(
         &mut tx,
         Some(id),
@@ -205,7 +226,7 @@ async fn reserve(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({"challenge":challenge})))
+    Ok(Json(json!({"host":host,"challenge":challenge})))
 }
 
 async fn release(
@@ -221,7 +242,7 @@ async fn release(
         return Err(Error::bad("domain_frozen"));
     }
     sqlx::query(
-        "UPDATE projects SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,
+        "UPDATE projects SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
         domain_verified=false,domain_external=false,probe='' WHERE id=$1",
     )
     .bind(id)
@@ -237,6 +258,21 @@ async fn release(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Called by the scoped project-details route with the project read-locked.
+pub(super) async fn dns_record(app: &App, tx: &mut Tx<'_>, id: Uuid) -> Result<Option<Value>> {
+    let record: Option<(String,Vec<u8>)> = sqlx::query_as(
+        "SELECT host,domain_txt_envelope FROM projects WHERE id=$1 AND state IN ('draft','suspended')
+         AND domain_external AND NOT domain_verified AND domain_expires_at>clock_timestamp()
+         AND domain_txt_envelope IS NOT NULL")
+        .bind(id).fetch_optional(&mut **tx).await?;
+    record
+        .map(|(host, envelope)| {
+            let value = security::open_domain_txt(&app.0.kek, id, &host, &envelope)?;
+            Ok(json!({"name":format!("_signstead.{host}"),"type":"TXT","value":value}))
+        })
+        .transpose()
 }
 
 async fn verify(
@@ -267,7 +303,7 @@ async fn verify(
     let mut tx = app.0.db.begin().await?;
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     let updated = sqlx::query(
-        "UPDATE projects SET domain_txt_digest=NULL,domain_verified=true,probe=$4
+        "UPDATE projects SET domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=true,probe=$4
         WHERE id=$1 AND host=$2 AND domain_txt_digest=$3 AND state IN ('draft','suspended')
         AND domain_expires_at>clock_timestamp()",
     )
@@ -340,7 +376,7 @@ async fn activate(
         .execute(&mut *tx)
         .await?;
     let updated = sqlx::query("UPDATE projects SET state='active',issuer='https://' || host,activated_at=clock_timestamp(),
-        domain_expires_at=NULL,domain_txt_digest=NULL,probe='' WHERE id=$1 AND domain_expires_at>clock_timestamp()")
+        domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,probe='' WHERE id=$1 AND domain_expires_at>clock_timestamp()")
         .bind(id).execute(&mut *tx).await?.rows_affected();
     if updated != 1 {
         return Err(Error::bad("domain_check_expired"));
@@ -386,7 +422,7 @@ async fn pause(
     revoke_runtime(&mut tx, id).await?;
     sqlx::query(
         "UPDATE projects SET state='suspended',probe='',domain_expires_at=NULL,
-        domain_txt_digest=NULL,domain_verified=false WHERE id=$1",
+        domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false WHERE id=$1",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -418,10 +454,11 @@ async fn recheck(
     if host == app.0.admin {
         return Err(Error::bad("invalid_host"));
     }
-    if !project.domain_external && !app.0.reserved.contains(host) {
-        return Err(Error::bad("domain_ownership_required"));
+    let external = project.domain_external || !app.0.reserved.contains(host);
+    if external && host.len() > 242 {
+        return Err(Error::bad("invalid_host"));
     }
-    let challenge = begin_check(&mut tx, id, host, project.domain_external).await?;
+    let challenge = begin_check(&app, &mut tx, id, host, external).await?;
     audit(
         &mut tx,
         Some(id),
@@ -452,7 +489,7 @@ async fn resume(
     }
     let host = check_probe(&app, &project, &input.probe)?;
     let updated = sqlx::query(
-        "UPDATE projects SET state='active',domain_expires_at=NULL,domain_txt_digest=NULL,probe=''
+        "UPDATE projects SET state='active',domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,probe=''
         WHERE id=$1 AND domain_expires_at>clock_timestamp()",
     )
     .bind(id)
@@ -474,7 +511,14 @@ async fn resume(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn retire(
+async fn revoke_management_invites(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE console_invites SET revoked_at=clock_timestamp() WHERE consumed_at IS NULL
+        AND revoked_at IS NULL AND id IN (SELECT invite_id FROM console_invite_projects WHERE project_id=$1)")
+        .bind(id).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn cancel_draft(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
@@ -483,41 +527,70 @@ async fn retire(
     let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
     namespace(&mut tx).await?;
     let project = locked_project(&mut tx, id).await?;
-    if project.state != "retired" {
-        sqlx::query("UPDATE console_invites SET revoked_at=clock_timestamp() WHERE consumed_at IS NULL
-            AND revoked_at IS NULL AND id IN (SELECT invite_id FROM console_invite_projects WHERE project_id=$1)")
-            .bind(id).execute(&mut *tx).await?;
+    if project.state != "draft" {
+        return Err(Error::conflict("project_state_changed"));
     }
-    if project.state == "draft" {
-        sqlx::query("UPDATE audit_events SET project_id=NULL WHERE project_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM projects WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        audit(
-            &mut tx,
-            None,
-            Some(actor),
-            "domain.draft_released",
-            project.candidate_host.as_deref().unwrap_or(&project.name),
-        )
+    revoke_management_invites(&mut tx, id).await?;
+    sqlx::query("UPDATE audit_events SET project_id=NULL WHERE project_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
-    } else if project.state != "retired" {
-        revoke_runtime(&mut tx, id).await?;
-        sqlx::query("UPDATE projects SET state='retired',probe='',domain_expires_at=NULL,domain_txt_digest=NULL
-            WHERE id=$1").bind(id).execute(&mut *tx).await?;
-        audit(
-            &mut tx,
-            Some(id),
-            Some(actor),
-            "domain.retired",
-            project.host.as_deref().ok_or_else(Error::internal)?,
-        )
+    sqlx::query("DELETE FROM projects WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
+    audit(
+        &mut tx,
+        None,
+        Some(actor),
+        "domain.draft_released",
+        project.candidate_host.as_deref().unwrap_or(&project.name),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Retire {
+    expected_state: Option<String>,
+}
+
+async fn retire(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Retire>,
+) -> Result<StatusCode> {
+    let mut tx = app.0.db.begin().await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let state = input
+        .expected_state
+        .as_deref()
+        .filter(|state| matches!(*state, "active" | "suspended"))
+        .ok_or_else(|| Error::bad("retirement_confirmation_required"))?;
+    namespace(&mut tx).await?;
+    let project = locked_project(&mut tx, id).await?;
+    if project.state != state {
+        return Err(Error::conflict("project_state_changed"));
     }
+    revoke_management_invites(&mut tx, id).await?;
+    revoke_runtime(&mut tx, id).await?;
+    sqlx::query(
+        "UPDATE projects SET state='retired',probe='',domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL
+        WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        Some(id),
+        Some(actor),
+        "domain.retired",
+        project.host.as_deref().ok_or_else(Error::internal)?,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

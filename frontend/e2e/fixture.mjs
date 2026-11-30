@@ -28,10 +28,50 @@ const redirect = (res, location) => { res.writeHead(303, {Location:location}); r
 const sessionCookie = '__Host-test-rp';
 const flowCookie = '__Host-test-flow';
 
+const appPath=process.env.SIGNSTEAD_TEST_APP;
+const readiness='http://'+process.env.SIGNSTEAD_OPS_LISTEN+'/readyz';
+const startApp=hosts=>Bun.spawn([appPath,'serve'],{
+  env:{...process.env,SIGNSTEAD_PROJECT_HOSTS:hosts},stdout:'inherit',stderr:'inherit',
+});
+let backend=startApp(process.env.SIGNSTEAD_PROJECT_HOSTS);
+let restarting=false;
+let stopping=false;
+process.on('SIGTERM',async()=>{
+  stopping=true;
+  backend.kill();
+  await backend.exited;
+  process.exit(0);
+});
+
+async function restartBackend() {
+  if (restarting || stopping) return false;
+  restarting=true;
+  try {
+    backend.kill();
+    await backend.exited;
+    if (stopping) return false;
+    // This test profile keeps primary preconfigured, drops secondary and
+    // adds the existing TXT-verified external host to the operator list.
+    backend=startApp([primary,external].map(origin=>new URL(origin).hostname).join(','));
+    for (let attempt=0;attempt<100;attempt++) {
+      const live=await fetch(readiness,{signal:AbortSignal.timeout(500)}).catch(()=>null);
+      if (live?.ok) return true;
+      await Bun.sleep(100);
+    }
+    return false;
+  } finally {
+    restarting=false;
+  }
+}
+
 async function website(req, res) {
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Referrer-Policy','no-referrer');
   const url = new URL(req.url, rp);
+  if (url.pathname === '/fixture/restart' && req.method === 'POST') {
+    if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
+    return send(res,await restartBackend()?200:503,{});
+  }
   if (url.pathname === '/fixture/dns' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
     let body = '';

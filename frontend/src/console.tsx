@@ -1,4 +1,4 @@
-import { DomainPanel, type DomainProject } from './console_domains';
+import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
 import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -12,7 +12,7 @@ type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
-type Details = { project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
+type Details = { domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
 type Credential = { url: string } | { id: string; secret: string };
 type PendingDelivery = {
@@ -41,6 +41,7 @@ function Console() {
   const [section, setSection] = useState<Section>('overview');
   const [delivery, setDelivery] = useState<PendingDelivery>();
   const deliveryLocked = useRef(false);
+  const deliveryProject = useRef<string|undefined>(undefined);
   const [adminDelivery, setAdminDelivery] = useState(false);
   const adminDeliveryLocked = useRef(false);
   const view = useRef(0);
@@ -67,6 +68,7 @@ function Console() {
     setAdminDelivery(false);
     adminDeliveryLocked.current = false;
     deliveryLocked.current = false;
+    deliveryProject.current = undefined;
     setReauthenticate(false);
     setReauthenticated(false);
   }
@@ -140,7 +142,13 @@ function Console() {
     const request = ++detailsRequest.current;
     try {
       const result = await api<Details>(projectPath);
-      if (view.current === projectView && detailsRequest.current === request) setDetails(result);
+      if (view.current === projectView && detailsRequest.current === request) {
+        if (result.project.state !== 'active' && deliveryProject.current === result.project.id) {
+          closeDelivery();
+          setError(new ApiError(409,'delivery_project_inactive'));
+        }
+        setDetails(result);
+      }
     } catch (error) {
       if (view.current === projectView && detailsRequest.current === request) throw error;
     }
@@ -148,7 +156,13 @@ function Console() {
 
   async function projectError(error: unknown, projectView: number) {
     if (view.current !== projectView) return;
-    if (error instanceof ApiError && error.status === 404) await refreshList();
+    if (!(error instanceof ApiError)) return;
+    if (error.status === 404 || error.message === 'access_denied') await refreshList();
+    if (['project_state_changed','domain_proposal_changed','domain_check_expired'].includes(error.message)) {
+      await refreshList();
+      await refreshDetails(path, projectView);
+      report(projectView,error);
+    }
   }
 
   function report(viewAtStart: number, error: unknown) {
@@ -175,7 +189,10 @@ function Console() {
     const projectView = view.current;
     try {
       const result = await api<T>(path + action, body);
-      if (view.current === projectView) await refreshList();
+      if (view.current === projectView) {
+        if (action === '/draft/cancel') selectProject('');
+        await refreshList();
+      }
       await refreshDetails(path, projectView);
       return result;
     } catch (error) {
@@ -205,12 +222,14 @@ function Console() {
 
   function closeDelivery() {
     deliveryLocked.current = false;
+    deliveryProject.current = undefined;
     setDelivery(undefined);
   }
 
   async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown, groups?: string[]) {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
+    deliveryProject.current = project.id;
     const account = listing.email;
     const epoch = authEpoch.current;
     const pending = {project, target, groups, account};
@@ -250,6 +269,40 @@ function Console() {
       }
     }
   }
+
+  useEffect(() => {
+    if (!delivery?.credential) return;
+    const {account,project:delivering}=delivery;
+    const projectView = view.current;
+    let busy = false;
+    async function checkDelivery() {
+      if (busy || view.current !== projectView || deliveryProject.current !== delivering.id) return;
+      busy = true;
+      try {
+        const status=await api<{email:string;state:Project['state']}>(path+'/delivery-status');
+        if (view.current !== projectView || deliveryProject.current !== delivering.id) return;
+        if (status.email !== account) {
+          closeDelivery();
+          await refreshList();
+        } else if (status.state !== 'active') {
+          closeDelivery();
+          await refreshDetails(path, projectView);
+          report(projectView,new ApiError(409,'delivery_project_inactive'));
+        }
+      } catch (error) {
+        try { await projectError(error, projectView); }
+        catch (refreshError) { report(projectView, refreshError); }
+      } finally {
+        busy = false;
+      }
+    }
+    const timer = window.setInterval(checkDelivery, 2000);
+    window.addEventListener('focus', checkDelivery);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', checkDelivery);
+    };
+  }, [delivery?.credential, path]);
 
   const stateLabel = (state: Project['state']) => ({
     draft: t('Draft','草稿'), active: t('Active','已激活'), suspended: t('Paused','已暂停'), retired: t('Retired','已退役')
@@ -355,22 +408,13 @@ function Console() {
             <span className="state">{stateLabel(project.state)}</span></div>
           {section === 'overview' && <>
             <DomainPanel key={project.id} project={project} instance={listing.instance_admin} zh={zh} change={changeProject}
-              websites={details.clients.map(client => client.name)}/>
+              websites={details.clients.map(client => client.name)} record={details.domain_record}/>
             {project.state !== 'retired' && listing.instance_admin && <section className="panel">
               <h2>{project.state === 'draft' ? t('Release draft','取消草稿') : t('Retire login domain','退役登录域名')}</h2>
               {project.state !== 'draft' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
-              <Form zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')} action={async () => {
-                const projectView = view.current;
-                await api(path + '/retire', {});
-                if (view.current !== projectView) return;
-                if (project.state === 'draft') {
-                  selectProject('');
-                  await refreshList();
-                } else {
-                  await refreshList();
-                  await refreshDetails(path, projectView);
-                }
-              }}><label className="check"><input required type="checkbox"/>{t('Confirm this change','确认此变更')}</label></Form>
+              <Form key={project.state} zh={zh} secondary submit={project.state === 'draft' ? t('Release draft','取消草稿') : t('Permanently retire project','永久退役项目')}
+                action={() => project.state === 'draft' ? changeProject('/draft/cancel',{}) :
+                  changeProject('/retire',{expected_state:project.state})}><label className="check"><input required type="checkbox"/>{t('Confirm this change','确认此变更')}</label></Form>
             </section>}
           </>}
           {section === 'members' && <>

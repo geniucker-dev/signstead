@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { CopyCredential, Field, Form } from './shared';
 
 export type DomainProject = {
@@ -7,20 +6,17 @@ export type DomainProject = {
   domain_external:boolean; domain_verified:boolean; domain_live:boolean; domain_deadline:string|null;
 };
 
-export function DomainPanel({project,instance,zh,change,websites}:{
-  project:DomainProject; instance:boolean; zh:boolean; websites:string[];
+export type DomainRecord = {name:string;type:'TXT';value:string};
+
+export function DomainPanel({project,instance,zh,change,websites,record}:{
+  project:DomainProject; instance:boolean; zh:boolean; websites:string[]; record?:DomainRecord|null;
   change:<T=void>(action:string,body:unknown)=>Promise<T>;
 }) {
   const t=(en:string,cn:string)=>zh?cn:en;
-  const [txt,setTxt]=useState<{host:string;value:string}>();
   const draft=project.state==='draft';
   const paused=project.state==='suspended';
   const awaitingTxt=project.domain_live && project.domain_external && !project.domain_verified;
-  async function start() {
-    const host=draft?project.candidate_host:project.host;
-    const {challenge}=await change<{challenge:string|null}>(draft?'/domain/reserve':'/domain/recheck',{});
-    setTxt(host&&challenge?{host,value:challenge}:undefined);
-  }
+  const start=()=>change(draft?'/domain/reserve':'/domain/recheck',draft?{host:project.candidate_host}:{});
   return <section className="panel">
     <h2>{t('Login domain','登录域名')}</h2>
     <dl>
@@ -46,14 +42,24 @@ export function DomainPanel({project,instance,zh,change,websites}:{
       <Form zh={zh} secondary submit={awaitingTxt?t('Replace TXT challenge','更换 TXT 挑战'):draft?t('Reserve domain for 24 hours','占位域名 24 小时'):t('Start same-domain review','开始原域复核')}
         action={start}/>}
     {draft && instance && project.host && <Form zh={zh} secondary submit={t('Release domain reservation','释放域名占位')}
-      action={async()=>{await change('/domain/release',{});setTxt(undefined);}}/>}
+      action={()=>change('/domain/release',{})}/>}
     {awaitingTxt && <>
       <h3>{t('Verify domain ownership','验证域名所有权')}</h3>
-      <p>{t('Publish the TXT record before configuring the public HTTPS site.','请先发布 TXT 记录，再配置公网 HTTPS 站点。')}</p>
-      <dl><dt>{t('TXT record name','TXT 记录名称')}</dt><dd><code>_signstead.{project.host}</code></dd></dl>
-      {txt && txt.host===project.host && <CopyCredential zh={zh} label={t('TXT record value','TXT 记录值')} value={txt.value}/>}
+      <p>{t('Publish this record or send all three fields to the person who manages DNS. The instance administrator verifies it. Reload the project to check for a replacement.',
+        '请发布此记录，或把名称、类型和值交给 DNS 管理员。由实例管理员完成验证。重新加载项目可查看是否有新记录。')}</p>
+      <p>{t('Point the login host to the instance entry using the A, AAAA or CNAME record provided by the instance administrator.',
+        '请按实例管理员提供的 A、AAAA 或 CNAME 记录，将登录域名指向实例入口。')}</p>
+      {record ? <>
+        <dl><dt>{t('TXT record name','TXT 记录名称')}</dt><dd><code>{record.name}</code></dd>
+          <dt>{t('Record type','记录类型')}</dt><dd><code>{record.type}</code></dd></dl>
+        <CopyCredential zh={zh} label={t('TXT record value','TXT 记录值')} value={record.value}/>
+      </> : <p>{instance
+        ? t('The current value is unavailable. Replace the TXT challenge to show a fresh record here.',
+            '当前记录值不可用，请更换 TXT 挑战以显示新记录。')
+        : t('Ask the instance administrator to replace the TXT challenge. The new record will appear here.',
+            '请让实例管理员更换 TXT 挑战。新记录会显示在这里。')}</p>}
       {instance && <Form zh={zh} secondary submit={t('Verify DNS TXT','验证 DNS TXT')}
-        action={async()=>{await change('/domain/verify',{});setTxt(undefined);}}/>}
+        action={()=>change('/domain/verify',{})}/>}
     </>}
     {(draft||paused) && project.domain_live && project.domain_verified && <p role="status">
       {t('Domain ownership confirmed. Check the HTTPS route to continue.','域名所有权已确认，请继续验证 HTTPS 路由。')}</p>}

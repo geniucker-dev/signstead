@@ -5,11 +5,12 @@ root=$PWD
 BUN=${BUN:-bun}
 PG_BIN=${PG_BIN:-$(pg_config --bindir)}
 work=$(mktemp -d "${SIGNSTEAD_TEST_TMPDIR:-/tmp}/signstead-e2e.XXXXXXXX")
-app_pid=
 fixture_pid=
 cleanup() {
-  if [[ -n "$fixture_pid" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
-  if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; fi
+  if [[ -n "$fixture_pid" ]]; then
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+  fi
   "$PG_BIN/pg_ctl" -D "$work/pg" -m fast -w stop >/dev/null 2>&1 || true
   if [[ ${SIGNSTEAD_TEST_KEEP:-0} == 1 ]]; then
     printf 'Private test artifacts: %s\n' "$work"
@@ -49,14 +50,14 @@ export SIGNSTEAD_TEST_SPKI=$(openssl x509 -in "$SIGNSTEAD_TEST_CERT" -pubkey -no
 (cd frontend && "$BUN" install --frozen-lockfile && "$BUN" --bun run build)
 cargo build --locked
 target/debug/signstead migrate
-target/debug/signstead serve >"$work/signstead.log" 2>&1 & app_pid=$!
+export SIGNSTEAD_TEST_APP="$root/target/debug/signstead"
 "$BUN" frontend/e2e/fixture.mjs >"$work/rp.log" 2>&1 & fixture_pid=$!
 for attempt in $(seq 1 50); do
   if curl --silent --fail "http://$SIGNSTEAD_OPS_LISTEN/readyz" >/dev/null &&
      curl --silent --cacert "$SIGNSTEAD_TEST_CERT" --noproxy '*' --connect-to "website.signstead.test:443:127.0.0.1:$SIGNSTEAD_TEST_TLS_PORT" https://website.signstead.test/ >/dev/null; then
     break
   fi
-  if [[ $attempt == 50 ]]; then cat "$work/signstead.log" "$work/rp.log"; exit 1; fi
+  if [[ $attempt == 50 ]]; then cat "$work/rp.log"; exit 1; fi
   sleep .2
 done
 export SIGNSTEAD_TEST_CLAIM=$(script -qec "$root/target/debug/signstead bootstrap-token" /dev/null | tr -d '\r')
