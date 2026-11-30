@@ -309,8 +309,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("The admin host cannot be allocated to projects".into());
     }
     let keys = kek::Keyring::load()?;
-    let version = kek::initialize(&db, &keys).await.map_err(|error| error.1)?;
-    let passkey_decoy_key = keys.decoy_key(version).map_err(|error| error.1)?;
+    let passkey_decoy_key = kek::initialize(&db, &keys).await.map_err(|error| error.1)?;
     let dummy_hash = security::hash(security::token())
         .await
         .map_err(|_| "Could not initialize password checks")?;

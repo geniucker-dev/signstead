@@ -59,7 +59,7 @@ pub(crate) async fn cli(
     db: &PgPool,
     args: Vec<String>,
 ) -> std::result::Result<Value, Box<dyn std::error::Error>> {
-    let usage = "Usage: signstead key status PROJECT | key rotate PROJECT publish|activate|retire KID | key kek-status | key rewrap FROM TO";
+    let usage = "Usage: signstead key status PROJECT | key rotate PROJECT publish|activate|retire KID | key kek-status | key rewrap FROM TO EXPECTED_REVISION";
     let result = match args.as_slice() {
         [command, project] if command == "status" => {
             let project = project.parse::<Uuid>().map_err(|_| usage)?;
@@ -77,7 +77,7 @@ pub(crate) async fn cli(
             rotate(db, project, operation, kid, ring.as_ref()).await
         }
         [command] if command == "kek-status" => kek::status(db).await,
-        [command, from, to] if command == "rewrap" => {
+        [command, from, to, revision] if command == "rewrap" => {
             let from = from
                 .parse::<i32>()
                 .ok()
@@ -88,7 +88,12 @@ pub(crate) async fn cli(
                 .ok()
                 .filter(|version| *version > 0 && *version != from)
                 .ok_or(usage)?;
-            kek::rewrap(db, &kek::Keyring::load()?, from, to).await
+            let revision = revision
+                .parse::<i64>()
+                .ok()
+                .filter(|revision| *revision >= 0)
+                .ok_or(usage)?;
+            kek::rewrap(db, &kek::Keyring::load()?, from, to, revision).await
         }
         _ => return Err(usage.into()),
     };

@@ -90,15 +90,17 @@ After publishing, check that the project's public JWKS contains both keys. Activ
 
 The original `SIGNSTEAD_KEK_FILE` is version 1. For rotation, mount a read-only key directory and set `SIGNSTEAD_KEK_DIR`. Each `VERSION.key` file contains exactly 32 random bytes. The original version 1 file can remain mounted with the legacy variable during the transition. Keep each version bound to its original bytes and retain the source copy in offline backup.
 
-Use a maintenance window. Stop any server running a build older than this migration before changing the active KEK version. Install both versions for the operator CLI and run the following commands against the same database.
+Use a maintenance window. Stop pre-0016 servers before the upgrade and keep them stopped during rewrap. Install both versions for the operator CLI. Read the current revision from `kek-status` and record it with the intended source and destination versions. For a policy at version 1 and revision 0, run the following commands against the same database.
 
 ```sh
 signstead key kek-status
-signstead key rewrap 1 2
+signstead key rewrap 1 2 0
 signstead key kek-status
 ```
 
-Rewrap updates all encrypted signing keys, pending DNS challenges and the active version in one transaction. If it fails, restore any missing or damaged source material before retrying the same command. A retry after success verifies the destination without re-encrypting it. Restart with the destination key available, check readiness, sign in to a relying party and confirm any pending TXT handoff. Remove the source from the online mount after verification. A deliberate rollback uses both original files and the opposite explicit versions. Never substitute unrelated bytes under an existing version number.
+Rewrap updates encrypted signing keys, pending DNS challenges, Passkey padding and the active policy in one transaction. On a failed or uncertain attempt, retry with the same source, destination and revision. After success, the same command verifies the destination without rewriting it while that transition is current. If the revision has moved again, the old command fails. Read the new revision and review the current version before deciding on a new operation. For example, after the switch above succeeds, a deliberate rollback with both original files uses `signstead key rewrap 2 1 1`. A later deliberate move from 1 to 2 uses revision 2. Never substitute different bytes under a registered version number.
+
+Restart with the destination key available, check readiness, sign in to a relying party and confirm any pending TXT handoff. Remove the source from the online mount after verification. Back up the database and retain the matching active KEK version offline. On the first start or rewrap after 0016, an initialized 0014 installation keeps its existing derived Passkey padding. A fresh installation or a direct upgrade from 0013 or earlier generates independent padding once. Existing Passkey credentials remain valid across this one-time change. Subsequent rewraps preserve the padding.
 
 ### Member invitations and offboarding
 

@@ -60,7 +60,7 @@ impl Keyring {
             .ok_or_else(|| Error::conflict("kek_version_unavailable"))
     }
 
-    pub(crate) fn decoy_key(&self, version: i32) -> Result<Zeroizing<[u8; 32]>> {
+    fn legacy_decoy_key(&self, version: i32) -> Result<Zeroizing<[u8; 32]>> {
         let mut digest = Sha256::new();
         digest.update(b"signstead passkey padding key\0");
         digest.update(self.key(version)?);
@@ -123,18 +123,68 @@ async fn remember(tx: &mut Tx<'_>, keys: &Keyring, version: i32) -> Result<()> {
     }
 }
 
-pub(crate) async fn initialize(db: &PgPool, keys: &Keyring) -> Result<i32> {
+fn decoy_aad(version: i32) -> String {
+    format!("signstead:passkey-padding:kek:{version}")
+}
+
+// Callers hold the policy lock exclusively. The envelope's version is the
+// policy version, so initialization and rotation cannot observe different keys.
+async fn passkey_decoy(
+    tx: &mut Tx<'_>,
+    keys: &Keyring,
+    version: i32,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let envelope: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT passkey_decoy_envelope FROM kek_policy WHERE singleton")
+            .fetch_one(&mut **tx)
+            .await?;
+    let adopt_legacy = matches!(registered(tx, version).await?, Some(Some(_)));
+    remember(tx, keys, version).await?;
+    let kek = keys.key(version)?;
+    let aad = decoy_aad(version);
+    if let Some(envelope) = envelope {
+        let clear = Zeroizing::new(
+            security::open(kek, aad.as_bytes(), &envelope)
+                .map_err(|_| Error::conflict("kek_envelope_authentication_failed"))?,
+        );
+        let mut decoy = Zeroizing::new([0; 32]);
+        if clear.len() != decoy.len() {
+            return Err(Error::conflict("kek_envelope_authentication_failed"));
+        }
+        decoy.copy_from_slice(&clear);
+        return Ok(decoy);
+    }
+
+    // A registered 0014 installation already served values derived this way.
+    // New and pre-0014 installations start with independent random material.
+    let decoy = if adopt_legacy {
+        keys.legacy_decoy_key(version)?
+    } else {
+        Zeroizing::new(security::random())
+    };
+    let wrapped = security::seal(kek, aad.as_bytes(), &decoy[..])?;
+    sqlx::query("UPDATE kek_policy SET passkey_decoy_envelope=$1 WHERE singleton")
+        .bind(wrapped)
+        .execute(&mut **tx)
+        .await?;
+    Ok(decoy)
+}
+
+pub(crate) async fn initialize(db: &PgPool, keys: &Keyring) -> Result<Zeroizing<[u8; 32]>> {
     let mut tx = db.begin().await?;
     let version = lock_policy(&mut tx, true).await?;
-    remember(&mut tx, keys, version).await?;
+    let decoy = passkey_decoy(&mut tx, keys, version).await?;
     envelopes(&mut tx, keys, version, None).await?;
     tx.commit().await?;
-    Ok(version)
+    Ok(decoy)
 }
 
 pub(crate) async fn status(db: &PgPool) -> Result<Value> {
     let mut tx = db.begin().await?;
     let version = lock_policy(&mut tx, false).await?;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM kek_policy WHERE singleton")
+        .fetch_one(&mut *tx)
+        .await?;
     let history: Vec<i32> = sqlx::query_scalar(
         "SELECT version FROM kek_versions WHERE fingerprint IS NOT NULL ORDER BY version",
     )
@@ -150,18 +200,33 @@ pub(crate) async fn status(db: &PgPool) -> Result<Value> {
             .await?;
     tx.commit().await?;
     Ok(
-        json!({"version":version,"registered_versions":history,"signing_envelopes":keys,"domain_txt_envelopes":domains}),
+        json!({"version":version,"revision":revision,"registered_versions":history,"signing_envelopes":keys,"domain_txt_envelopes":domains}),
     )
 }
 
-pub(crate) async fn rewrap(db: &PgPool, keys: &Keyring, from: i32, to: i32) -> Result<Value> {
+pub(crate) async fn rewrap(
+    db: &PgPool,
+    keys: &Keyring,
+    from: i32,
+    to: i32,
+    expected_revision: i64,
+) -> Result<Value> {
     let mut tx = db.begin().await?;
-    let current = lock_policy(&mut tx, true).await?;
-    if current != from && current != to {
-        return Err(Error::conflict("kek_source_version_changed"));
+    let (current, revision, previous): (i32, i64, Option<i32>) = sqlx::query_as(
+        "SELECT version,revision,previous_version FROM kek_policy WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let next_revision = expected_revision
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("kek_revision_changed"))?;
+    let retry = revision == next_revision && current == to && previous == Some(from);
+    if !retry && (revision != expected_revision || current != from) {
+        return Err(Error::conflict("kek_revision_changed"));
     }
-    remember(&mut tx, keys, current).await?;
-    let target = if current == to {
+
+    let decoy = passkey_decoy(&mut tx, keys, current).await?;
+    let target = if retry {
         None
     } else {
         remember(&mut tx, keys, to).await?;
@@ -169,22 +234,35 @@ pub(crate) async fn rewrap(db: &PgPool, keys: &Keyring, from: i32, to: i32) -> R
     };
     let (signing, domains) = envelopes(&mut tx, keys, current, target).await?;
     if let Some(version) = target {
-        sqlx::query("UPDATE kek_policy SET version=$1 WHERE singleton")
-            .bind(version)
-            .execute(&mut *tx)
-            .await?;
+        let wrapped = security::seal(
+            keys.key(version)?,
+            decoy_aad(version).as_bytes(),
+            &decoy[..],
+        )?;
+        sqlx::query(
+            "UPDATE kek_policy SET version=$1,revision=$2,previous_version=$3,passkey_decoy_envelope=$4
+             WHERE singleton",
+        )
+        .bind(version)
+        .bind(next_revision)
+        .bind(from)
+        .bind(wrapped)
+        .execute(&mut *tx)
+        .await?;
         audit(
             &mut tx,
             None,
             None,
             "kek.rewrapped",
-            &format!("{from}->{to}; signing={signing}; domain_txt={domains}"),
+            &format!(
+                "{from}->{to}; revision={next_revision}; signing={signing}; domain_txt={domains}"
+            ),
         )
         .await?;
     }
     tx.commit().await?;
     Ok(
-        json!({"version":to,"signing_envelopes":signing,"domain_txt_envelopes":domains,"changed":target.is_some()}),
+        json!({"version":to,"revision":next_revision,"signing_envelopes":signing,"domain_txt_envelopes":domains,"changed":!retry}),
     )
 }
 
