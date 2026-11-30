@@ -102,6 +102,47 @@ Rewrap updates encrypted signing keys, pending DNS challenges, Passkey padding a
 
 Restart with the destination key available, check readiness, sign in to a relying party and confirm any pending TXT handoff. Remove the source from the online mount after verification. Back up the database and retain the matching active KEK version offline. On the first start or rewrap after 0016, an initialized 0014 installation keeps its existing derived Passkey padding. A fresh installation or a direct upgrade from 0013 or earlier generates independent padding once. Existing Passkey credentials remain valid across this one-time change. Subsequent rewraps preserve the padding.
 
+### Restore an instance from backup
+
+Take a daily encrypted PostgreSQL archive and record its timestamp, Signstead version, and active KEK version from `signstead key kek-status`. Make a fresh archive during a write pause so the database and recorded KEK version agree. Save the matching original KEK bytes offline, separately from the archive and its encryption passphrase. Also save the deployment configuration, console and project host bindings, HTTPS edge and DNS configuration, and any CDN routing parameters. Limit access to these records.
+
+Run the following with Bash. Set `SOURCE_DATABASE_URL` to the source database connection and `BACKUP_FILE` to a new archive path. Store the OpenPGP passphrase in your offline recovery materials.
+
+```bash
+set -euo pipefail
+umask 077
+pg_dump --format=custom --no-owner --no-acl --dbname="$SOURCE_DATABASE_URL" |
+  gpg --symmetric --cipher-algo AES256 --output "$BACKUP_FILE.partial"
+mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
+```
+
+1. Record the time between the backup and the incident. Keep public ingress closed and all Signstead processes for the restore database stopped. Use a separate PostgreSQL instance and a new database. Run the matching Signstead build from a directory with the isolated configuration.
+2. Set `RESTORE_MAINTENANCE_URL` to the target cluster's administrative connection, `RESTORE_ROLE` to the target application role, `RESTORE_DATABASE` to the new database name, and `RESTORE_DATABASE_URL_FILE` to a private file containing the application connection URL for that database. Check both target connections before running the commands. Verify the archive before streaming it into the new database.
+
+   ```bash
+   set -euo pipefail
+   export DATABASE_URL_FILE="$RESTORE_DATABASE_URL_FILE"
+   restore_url=$(cat "$DATABASE_URL_FILE")
+   gpg --decrypt "$BACKUP_FILE" >/dev/null
+   createdb --maintenance-db="$RESTORE_MAINTENANCE_URL" --owner="$RESTORE_ROLE" "$RESTORE_DATABASE"
+   gpg --decrypt "$BACKUP_FILE" |
+     pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname="$restore_url"
+   signstead migrate
+   signstead recovery revoke-runtime
+   ```
+
+   The recovery command acts on the entire selected database. It drops restored Signstead sessions, Passkey ceremonies, OIDC requests, codes and access tokens, MCP requests, consents, codes and access/refresh tokens, and pending claim and password recovery proofs. It revokes outstanding member and administrator invitations and keeps their history. The command reports whether anything changed and records a secret-free instance audit event when it makes a change. If it fails or the result is uncertain, retry while all Signstead processes are still stopped. A successful retry against the same cleared database reports `"changed":false`.
+3. Mount the matching KEK read-only through `SIGNSTEAD_KEK_DIR` or the original version-1 `SIGNSTEAD_KEK_FILE`. With the restore configuration and database file still selected, start Signstead on unused loopback ports.
+
+   ```bash
+   SIGNSTEAD_ADMIN_LISTEN=127.0.0.1:18080 SIGNSTEAD_AUTH_LISTEN=127.0.0.1:18081 \
+     SIGNSTEAD_OPS_LISTEN=127.0.0.1:18082 signstead serve
+   ```
+
+   From another terminal, run `curl --fail http://127.0.0.1:18082/readyz`. Verify the retained issuers and JWKS. Use a private HTTPS route with the original exact hostnames to check console and member sign-in, OIDC and MCP. Use `recovery reset-console EMAIL` for an existing instance administrator if necessary.
+4. Reconcile changes made after the backup. Check administrator roles, project membership and permissions, disabled accounts, password and Passkey changes, and any long-lived client, resource or signing keys that were rotated or revoked. Lock or reset anything you cannot verify. Verify current control of each login domain, including the latest binding and retirement decisions, DNS, TLS, HTTPS routes and any CDN mappings. Replace stale pending DNS ownership challenges. Reissue needed invitations and recovery links after verifying recipients.
+5. Coordinate with each relying party before reopening public ingress. Website sessions and business API keys are independent of Signstead, and already delivered ID tokens may still verify until expiry. Relying parties must handle those sessions and credentials themselves. Users make a new MCP connection and grant consent again.
+
 ### Member invitations and offboarding
 
 Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Resending requires confirming the status shown in the invitation list. Existing members confirm their current password before accepting additional group membership with the same account.
@@ -137,6 +178,8 @@ The browser test requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `s
 tests/run-e2e.sh
 tests/run-e2e.sh e2e/members.spec.mjs
 tests/run-e2e.sh e2e/keys.spec.mjs
+tests/run-e2e.sh e2e/client-secrets.spec.mjs
+tests/run-e2e.sh e2e/runtime-recovery.spec.mjs
 ```
 
-The first invocation runs the website suite. Run the member lifecycle and signing key suites separately so each can claim a fresh instance. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.
+The first invocation runs the website suite. Run each suite separately so it can claim a fresh instance. The recovery suite also requires GnuPG. It encrypts a real dump, restores it to a second private PostgreSQL cluster, and switches the test fixture to that database after runtime revocation. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.

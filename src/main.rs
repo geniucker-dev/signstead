@@ -7,6 +7,7 @@ mod oidc;
 mod passkeys;
 mod project;
 mod project_recovery;
+mod runtime_recovery;
 mod secret_rotation;
 mod security;
 mod signing_keys;
@@ -244,9 +245,17 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "serve" | "migrate" | "bootstrap-token" | "recovery" | "key"
     ) {
         return Err(
-            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL|key ...]"
+            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL|recovery revoke-runtime|key ...]"
                 .into(),
         );
+    }
+    let recovery_action = if action == "recovery" {
+        args.next()
+    } else {
+        None
+    };
+    if recovery_action.as_deref() == Some("revoke-runtime") && args.next().is_some() {
+        return Err("Usage: signstead recovery revoke-runtime".into());
     }
     let database_url = match std::env::var_os("DATABASE_URL_FILE") {
         Some(path) => std::fs::read_to_string(path)?,
@@ -266,6 +275,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         println!("{}", signing_keys::cli(&db, args.collect()).await?);
         return Ok(());
     }
+    if recovery_action.as_deref() == Some("revoke-runtime") {
+        let result = runtime_recovery::revoke(&db)
+            .await
+            .map_err(|error| error.1)?;
+        println!("{result}");
+        return Ok(());
+    }
     let admin = security::host(&std::env::var("SIGNSTEAD_ADMIN_HOST")?)
         .map_err(|_| "Invalid SIGNSTEAD_ADMIN_HOST")?;
     if action == "bootstrap-token" {
@@ -279,7 +295,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if action == "recovery" {
-        if !std::io::stdout().is_terminal() || args.next().as_deref() != Some("reset-console") {
+        if !std::io::stdout().is_terminal() || recovery_action.as_deref() != Some("reset-console") {
             return Err(
                 "Run signstead recovery reset-console EMAIL in an interactive terminal".into(),
             );

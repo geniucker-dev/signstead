@@ -12,6 +12,12 @@ cleanup() {
     wait "$fixture_pid" 2>/dev/null || true
   fi
   "$PG_BIN/pg_ctl" -D "$work/pg" -m fast -w stop >/dev/null 2>&1 || true
+  if [[ -d "$work/restored-pg" ]]; then
+    "$PG_BIN/pg_ctl" -D "$work/restored-pg" -m fast -w stop >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$work/openpgp" ]]; then
+    GNUPGHOME="$work/openpgp" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+  fi
   if [[ ${SIGNSTEAD_TEST_KEEP:-0} == 1 ]]; then
     printf 'Private test artifacts: %s\n' "$work"
   else
@@ -40,6 +46,8 @@ export SIGNSTEAD_TEST_RP_DB="$work/rp.sqlite"
 export SIGNSTEAD_TEST_FIXTURE_KEY=$(openssl rand -hex 32)
 unset DATABASE_URL_FILE
 export DATABASE_URL="postgres://signstead@localhost/signstead?host=$work"
+export SIGNSTEAD_TEST_RESTORED_DATABASE_URL="postgres://signstead@localhost/signstead_restore?host=$work/restored-socket"
+export SIGNSTEAD_TEST_WORK="$work"
 "$PG_BIN/initdb" -A trust -U signstead -D "$work/pg" >"$work/initdb.log"
 "$PG_BIN/pg_ctl" -D "$work/pg" -l "$work/postgres.log" -w start -o "-c listen_addresses='' -k '$work'" >/dev/null
 "$PG_BIN/createdb" -h "$work" -U signstead signstead
