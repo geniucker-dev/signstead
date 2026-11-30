@@ -166,6 +166,7 @@ function Console() {
   async function projectError(error: unknown, projectView: number) {
     if (view.current !== projectView) return;
     if (!(error instanceof ApiError)) return;
+    if (error.message === 'invite_status_changed') report(projectView,error);
     if (error.status === 404 || error.message === 'access_denied') await refreshList();
     if (['invite_batch_already_sent','invite_already_pending','invite_status_changed','secret_rotation_changed'].includes(error.message)) {
       await refreshDetails(path,projectView);
@@ -256,6 +257,9 @@ function Console() {
     try {
       const credential = await api<Credential>(`${base}/projects/${project.id}${action}`, body);
       if (epoch !== authEpoch.current || projectView !== view.current) return;
+      if (action === '/invite/resend') {
+        setError((error: unknown) => error instanceof ApiError && error.message === 'invite_status_changed' ? undefined : error);
+      }
       const current = await refreshList();
       if (epoch !== authEpoch.current || projectView !== view.current) return;
       if (current?.email !== account || !current.projects.some(item => item.id === project.id && item.state === 'active')) {
@@ -529,7 +533,7 @@ function Console() {
                   {invite.groups.length>0 && <p>{invite.groups.join(' · ')}</p>}
                   {project.state==='active' && invite.status==='pending' && <Form zh={zh} secondary
                     submit={t('Revoke invitation','撤销邀请')} action={()=>changeProject('/invite/revoke',{id:invite.id})}/>}
-                  {canResend && <Form zh={zh} secondary submit={t('Resend invitation','重新签发邀请')}
+                  {canResend && <Form key={invite.status} zh={zh} secondary submit={t('Resend invitation','重新签发邀请')}
                     action={()=>prepareDelivery(project,invite.email,'/invite/resend',{id:invite.id,expected_status:invite.status},invite.groups)}>
                     <label className="check"><input required type="checkbox"/>{t('Replace the old link','替换旧链接')}</label>
                   </Form>}

@@ -148,6 +148,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     await stale.getByRole('button',{name:'Resend invitation',exact:true}).click();
     const revoked=peer.getByRole('listitem',{name:bob+' Revoked',exact:true});
     await expect(revoked).toBeVisible();
+    const conflict=peer.getByRole('alert').filter({hasText:'This invitation has changed.'});
+    await expect(conflict).toBeVisible();
+    await expect(revoked.getByRole('checkbox',{name:'Replace the old link',exact:true})).not.toBeChecked();
     await expect(revoked.getByRole('button',{name:'Resend invitation',exact:true})).toBeVisible();
     await expect(peer.getByRole('dialog')).toHaveCount(0);
     const bobInvites=(await api(peer,a)).invites.filter(invite=>invite.email===bob);
@@ -166,6 +169,17 @@ test('batch invitations and member offboarding preserve account identity and iso
       await invited.context().close();
     }
     await expect(peer.getByRole('listitem',{name:bob+' Pending',exact:true})).toBeVisible();
+    await expect(conflict).toHaveCount(0);
+
+    // The other administrator still sees the revoked row after the replacement.
+    const staleRevoked=page.getByRole('listitem',{name:bob+' Revoked',exact:true});
+    await staleRevoked.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
+    await staleRevoked.getByRole('button',{name:'Resend invitation',exact:true}).click();
+    const closed=page.getByRole('listitem',{name:bob+' Replaced or closed',exact:true});
+    await expect(staleRevoked).toHaveCount(0);
+    await expect(closed).toHaveCount(2);
+    await expect(closed.getByRole('button',{name:'Resend invitation',exact:true})).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({hasText:'This invitation has changed.'})).toBeVisible();
     expect((await api(page,a)).invites.filter(invite=>invite.email===bob)).toHaveLength(3);
   } finally {
     await peer.context().close();
