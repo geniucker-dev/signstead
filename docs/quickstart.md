@@ -1,0 +1,104 @@
+# Deploy and sign in to your first website
+
+[Home](../README.md) · English · [简体中文](quickstart.zh-CN.md)
+
+## 1. Configure `.env` and generate secrets
+
+Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and any pre-reserved project hostnames (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
+
+Set `SIGNSTEAD_ADMIN_HOST` and `SIGNSTEAD_PROJECT_HOSTS` in `.env` (separate multiple project hostnames with commas):
+
+```env
+SIGNSTEAD_ADMIN_HOST=admin.example.org
+SIGNSTEAD_PROJECT_HOSTS=id.example1.com
+```
+
+Only exclude hostnames that will use DNS TXT verification from `SIGNSTEAD_PROJECT_HOSTS`; you can keep other pre-reserved hostnames in the list. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
+
+Install Docker Compose, then generate the database credentials and key encryption key (KEK) once from the repository root and start the stack. Generate these secrets only once—do not overwrite them on restarts or upgrades:
+
+```sh
+umask 077
+mkdir -m 0700 secrets
+openssl rand -hex 32 | tr -d '\n' > secrets/postgres_password
+{
+  printf 'postgres://signstead:'
+  cat secrets/postgres_password
+  printf '@postgres/signstead'
+} > secrets/database_url
+openssl rand -out secrets/signing_kek 32
+chmod 0444 secrets/database_url secrets/signing_kek
+docker compose up -d --build
+```
+
+Keep the `secrets` directory private. Compose mounts `database_url` and `signing_kek` read-only for the non-root application process. Back up `signing_kek` offline alongside your recovery materials.
+
+## 2. Check container health and configure Caddy
+
+Signstead runs pending database migrations before opening its listeners. Check liveness and readiness on container loopback port `8082`:
+
+```sh
+docker compose exec -T signstead bash -se <<'SH'
+for path in healthz readyz; do
+  exec 3<>/dev/tcp/127.0.0.1/8082
+  printf 'GET /%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' "$path" >&3
+  IFS= read -r status <&3
+  status=${status%$'\r'}
+  printf '%s %s\n' "$path" "$status"
+  test "$status" = 'HTTP/1.1 204 No Content'
+  exec 3>&-
+done
+SH
+```
+
+Configure the [HTTPS edge](https://caddyserver.com/docs/caddyfile/options#strict_sni_host) for each exact public hostname and keep both application ports (`8080` for console, `8081` for project auth) on loopback. Avoid logging sensitive query strings. Replace `admin.example.org` and `id.example1.com` with hostnames you control.
+
+```caddyfile
+{
+    servers {
+        strict_sni_host on
+    }
+}
+
+admin.example.org {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host admin.example.org
+    }
+}
+
+id.example1.com {
+    reverse_proxy 127.0.0.1:8081 {
+        header_up Host id.example1.com
+    }
+}
+```
+
+If you are verifying a custom project domain by DNS TXT, wait until TXT verification succeeds before enabling the project's HTTPS site in Caddy.
+
+## 3. Claim the console
+
+Run the bootstrap command in a terminal, open the one-time URL, and enter the administrator email and password to claim the console:
+
+```sh
+docker compose exec signstead signstead bootstrap-token
+```
+
+Signing in to the console completes the instance setup.
+
+## 4. Activate a project domain
+
+Each project uses the exact login hostname you configure—for example, `id.example1.com` for one project and `id.example2.com` for a second. The first project's issuer is `https://id.example1.com`.
+
+- **Pre-reserved host**: Create a project in the console and select `id.example1.com`. Open its probe URL over HTTPS, verify the certificate and exact hostname in the address bar, copy the probe value, and submit it in the console to activate the issuer.
+- **Custom domain via DNS**: Follow [Custom login domains](administration.md#custom-login-domains) to reserve the name, publish the TXT record, verify it, configure HTTPS, and activate the issuer, then return to the next step.
+
+## 5. Invite yourself and sign in to your first website
+
+1. In **Members & invites**, enter your email address, generate and copy the invitation link (Signstead does not send email automatically), and open it on the project login host (`https://id.example1.com`) to accept.
+2. Under **Applications**, register your website with its exact HTTPS callback URL and same-origin login URL, and confirm trust for that first-party website.
+3. Copy the client ID, the one-time client secret, and the project discovery URL (`https://id.example1.com/.well-known/openid-configuration`) into your website configuration, using authorization code flow with `S256` and `client_secret_basic`.
+4. Assign the website to your project member account.
+5. Start sign-in from your website's login endpoint and confirm you reach the protected page.
+6. Sign out of the website, then open the protected URL in a new private window to verify that direct access triggers sign-in or is rejected.
+
+To return to the console, open `https://admin.example.org`. Members can open `https://id.example1.com` to view their account and assigned websites.
