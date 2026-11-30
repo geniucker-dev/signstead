@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect } from '@playwright/test';
+import {holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
 
 const base='/api/console';
 const rolePath=(id, operation) => [base+'/administrators/'+id+'/access', operation];
@@ -98,8 +99,68 @@ async function checkExpiredDelivery({page,browser,email,password,ageRecords,hold
   }
 }
 
+async function checkInstanceDelivery({page,browser,email,password}) {
+  const stale=await (await browser.newContext()).newPage();
+  const other=await stale.context().newPage();
+  const home=new URL('/console',page.url()).href;
+  async function signIn(tab) {
+    await tab.getByLabel('Email').fill(email);
+    await tab.getByLabel('Password').fill(password);
+    await tab.getByRole('button',{name:'Sign in',exact:true}).click();
+    await expect(tab.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  }
+  const issue=async(address, scoped=true)=>{
+    await stale.getByLabel('Administrator email').fill(address);
+    if (scoped) await stale.getByRole('checkbox',{name:/^Personal /}).check();
+    await stale.getByRole('button',{name:'Create administrator invitation'}).click();
+  };
+  const dialog=stale.getByRole('dialog');
+  const label='Administrator invitation link';
+  const status=base+'/administrators/delivery-status';
+  try {
+    await stale.goto(home);
+    await signIn(stale);
+    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
+    await other.goto(home);
+    const old=await holdConsoleCall(stale,status);
+    const sawNoOldValue=await observeCredential(stale,label);
+    await issue('foreground-instance@example.test');
+    const previous=await old.captured;
+    expect(previous.status).toBe(200);
+    await other.getByRole('button',{name:'Sign out',exact:true}).click();
+    await signIn(other);
+    const latest=await holdConsoleCall(stale,status);
+    await stale.evaluate(()=>window.dispatchEvent(new FocusEvent('blur')));
+    await simulatedFocus(stale);
+    const now=await latest.captured;
+    expect(now.status).toBe(200);
+    expect(now.body.current_session_id).not.toBe(previous.body.current_session_id);
+    await old.release();
+    await expect(dialog.getByLabel(label)).toHaveCount(0);
+    await sawNoOldValue();
+    await latest.release();
+    await expect(dialog).toHaveCount(0);
+    await expect(stale.getByRole('button',{name:'Projects',exact:true})).toBeEnabled();
+
+    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
+    const post=await holdConsoleCall(stale,base+'/administrators/invite','POST');
+    await issue('discard-failed-instance@example.test',false);
+    expect((await post.captured).status).toBe(400);
+    await stale.getByRole('button',{name:'Discard delivery'}).click();
+    await stale.getByRole('button',{name:'Projects',exact:true}).click();
+    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
+    await issue('next-instance-delivery@example.test');
+    const currentValue=await dialog.getByLabel(label).inputValue();
+    await post.release();
+    await expect(dialog.getByLabel(label)).toHaveValue(currentValue);
+    await dialog.getByRole('button',{name:'Done'}).click();
+    await expect(stale.getByRole('button',{name:'Projects',exact:true})).toBeEnabled();
+  } finally { await stale.context().close(); }
+}
+
 export async function exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse}) {
   await checkExpiredDelivery({page,browser,email,password:consolePassword,ageRecords,holdConsoleResponse});
+  await checkInstanceDelivery({page,browser,email,password:consolePassword});
   const password='private delegated administrator password';
   const peerEmail='instance-peer@example.test';
   const projects=(await request(page,base+'/projects')).body.projects;
@@ -212,14 +273,35 @@ export async function exerciseDelegation({page,browser,email,consolePassword,mem
   await retained.dialog.getByRole('button',{name:'Done'}).click();
   retained.finish();
   await deliveryTab.getByLabel('Member email').fill('revoked-delivery@example.test');
-  const deniedDelivery=await pauseDeliveryReview(deliveryTab,base+'/projects/'+personal+'/invite',
-    'Create invitation','Invitation link');
+  const invitationPath=base+'/projects/'+personal+'/invite';
+  const statusPath=base+'/projects/'+personal+'/delivery-status';
+  const posted=deliveryTab.waitForResponse(r=>new URL(r.url()).pathname===invitationPath && r.request().method()==='POST');
+  await deliveryTab.getByRole('button',{name:'Create invitation'}).click();
+  expect((await posted).status()).toBe(200);
+  const dialog=deliveryTab.getByRole('dialog');
+  await expect(dialog.getByLabel('Invitation link')).toBeVisible();
+  const oldPoll=await holdConsoleCall(deliveryTab,statusPath);
+  expect((await oldPoll.captured).status).toBe(200);
+  await simulatedVisibility(deliveryTab,true);
+  await expect(dialog.getByLabel('Invitation link')).toHaveCount(0);
+  const neverRevealed=await observeCredential(deliveryTab,'Invitation link');
   const row=page.locator('li').filter({has:page.getByRole('heading',{name:delegate.email,exact:true})});
   await row.locator('li').filter({hasText:'Personal'}).getByRole('button',{name:'Revoke project access'}).click();
   await expect(row.locator('li').filter({hasText:'Personal'})).toHaveCount(0);
-  await expect(deniedDelivery.dialog).toHaveCount(0);
+  const latest=await holdConsoleCall(deliveryTab,statusPath);
+  const deniedDetails=await holdConsoleCall(deliveryTab,base+'/projects/'+personal);
+  await simulatedVisibility(deliveryTab,false);
+  expect((await latest.captured).status).toBe(404);
+  expect((await deniedDetails.captured).status).toBe(404);
+  await oldPoll.release();
+  await expect(dialog.getByLabel('Invitation link')).toHaveCount(0);
+  await neverRevealed();
+  // The current details denial clears the dialog before the status GET returns.
+  await deniedDetails.release();
+  await expect(dialog).toHaveCount(0);
   await expect(deliveryTab.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
-  deniedDelivery.finish();
+  await latest.release();
+  await neverRevealed();
   await deliveryTab.close();
   expect((await request(delegated,base+'/projects/'+personal)).status).toBe(404);
   expect((await request(delegated,base+'/projects/'+personal+'/groups',{name:'Outside scope'})).status).toBe(404);

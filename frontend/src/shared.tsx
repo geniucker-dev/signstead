@@ -4,26 +4,29 @@ import * as Label from '@radix-ui/react-label';
 import './style.css';
 
 let csrf = '';
-export async function api<T>(path: string, body?: unknown, deliverySession?: string): Promise<T> {
-  return send<T>(path, body, true, deliverySession);
+type RequestOptions = {deliverySession?:string; isCurrent?:()=>boolean};
+export async function api<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T> {
+  return send<T>(path, body, true, options);
 }
-async function send<T>(path:string, body:unknown, refresh:boolean, deliverySession?:string): Promise<T> {
+async function send<T>(path:string, body:unknown, refresh:boolean, options?:RequestOptions): Promise<T> {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf,
-      ...(deliverySession ? {'X-Signstead-Delivery-Session':deliverySession} : {}) },
+      ...(options?.deliverySession ? {'X-Signstead-Delivery-Session':options.deliverySession} : {}) },
     body: JSON.stringify(body)
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';
+    if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
     const console = path.startsWith('/api/console/');
     const project = path.startsWith('/api/project/');
     if (refresh && code === 'csrf_expired' && (console || project)) {
       await init(console ? '/api/console/csrf' : '/api/project/csrf');
+      if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
       if (path === '/api/console/login' || path === '/api/console/admin-invite'
         || path === '/api/console/recovery/preview' || path === '/api/project/invite'
-        || path === '/api/project/recover') return send<T>(path, body, false, deliverySession);
+        || path === '/api/project/recover') return send<T>(path, body, false, options);
       throw new ApiError(response.status, 'csrf_refreshed');
     }
     if (console && ['authentication_required','recent_login_required'].includes(code)) {

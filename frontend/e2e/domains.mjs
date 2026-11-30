@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test';
+import {holdConsoleCall,observeCredential,simulatedFocus} from './console-races.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { fixtureFetch, external, externalAlternate, rp, secondary } from './network.mjs';
 
@@ -28,13 +29,17 @@ async function publish(name,value) {
   })).status).toBe(200);
 }
 
-async function openClientDelivery(page, name, holdConsoleResponse) {
-  await page.getByRole('button',{name:'Applications',exact:true}).click();
-  const response=await holdConsoleResponse(page,'','GET',true);
+async function clientFields(page, name) {
   await page.getByLabel('Website name').fill(name);
   await page.getByLabel('Exact HTTPS callback URL').fill(rp+'/auth/callback');
   await page.getByLabel('Website login URL').fill(rp+'/auth/login?project=external');
   await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
+}
+
+async function openClientDelivery(page, name, holdConsoleResponse) {
+  await page.getByRole('button',{name:'Applications',exact:true}).click();
+  const response=await holdConsoleResponse(page,'','GET',true);
+  await clientFields(page,name);
   await page.getByRole('button',{name:'Register website',exact:true}).click();
   await expect(page.getByRole('dialog').getByLabel('Client secret')).toBeVisible();
   await response.seen;
@@ -68,6 +73,39 @@ async function openOverview(page, name) {
   await page.getByRole('button',{name:'Projects',exact:true}).click();
   await page.getByRole('button',{name,exact:true}).click();
   await expect(page.locator('.page-heading')).toContainText(name);
+}
+
+async function checkDetailAuthentication(peer,path,value,email,password) {
+  const other=await peer.context().newPage();
+  async function signIn(tab) {
+    await tab.getByLabel('Email').fill(email);
+    await tab.getByLabel('Password').fill(password);
+    await tab.getByRole('button',{name:'Sign in',exact:true}).click();
+    await expect(tab.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  }
+  try {
+    await other.goto(new URL('/console',peer.url()).href);
+    await other.getByRole('button',{name:'Sign out',exact:true}).click();
+    const old=await holdConsoleCall(peer,base+path);
+    await peer.getByRole('button',{name:'Refresh domain status'}).click();
+    expect((await old.captured).status).toBe(401);
+    await signIn(other);
+    const refreshed=peer.waitForResponse(r=>new URL(r.url()).pathname===base+'/projects');
+    await peer.getByRole('button',{name:'Projects',exact:true}).click();
+    expect((await refreshed).status()).toBe(200);
+    await peer.getByRole('button',{name:'Independent project',exact:true}).click();
+    await expect(peer.getByLabel('TXT record value')).toHaveValue(value);
+    await old.release();
+    await expect(peer.getByLabel('TXT record value')).toHaveValue(value);
+    await expect(peer.getByRole('heading',{name:'Sign in to the console'})).toHaveCount(0);
+
+    await other.getByRole('button',{name:'Sign out',exact:true}).click();
+    await peer.getByRole('button',{name:'Refresh domain status'}).click();
+    await expect(peer.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+    await expect(peer.getByLabel('TXT record value')).toHaveCount(0);
+    await signIn(peer);
+    await openOverview(peer,'Independent project');
+  } finally { await other.close(); }
 }
 
 export async function exerciseDomains({page,browser,other,expectedSecond,password,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse}) {
@@ -118,7 +156,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
 
   const peerEmail='domain-instance-peer@example.test';
   const peerLink=(await control(page,'/administrators/invite',{email:peerEmail,instance_admin:true})).body.url;
-  const peer=await browser.newPage();
+  const peer=await (await browser.newContext()).newPage();
   await peer.goto(peerLink);
   await peer.getByLabel('New password').fill(password);
   await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
@@ -208,6 +246,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   }
   await expect(delegate.getByLabel('TXT record value')).toHaveValue(latest);
   const dnsValue=await delegate.getByLabel('TXT record value').inputValue();
+  await checkDetailAuthentication(peer,path,dnsValue,peerEmail,password);
   await delegate.getByRole('button',{name:'Copy',exact:true}).click();
   await expect(delegate.getByText('Copied',{exact:true})).toBeVisible();
   expect(await delegate.evaluate(()=>navigator.clipboard.readText())).toBe(dnsValue);
@@ -324,6 +363,16 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect(txn).toBeTruthy();
 
   expect((await fixtureFetch(rp+'/fixture/restart',{method:'POST',headers})).status).toBe(200);
+  const issuing=await peer.context().newPage();
+  await issuing.goto(new URL('/console',peer.url()).href);
+  await openOverview(issuing,'Independent project');
+  await issuing.getByRole('button',{name:'Applications',exact:true}).click();
+  const latePost=await holdConsoleCall(issuing,base+path+'/clients','POST');
+  const neverDelivered=await observeCredential(issuing,'Client secret');
+  await clientFields(issuing,'Late pause delivery');
+  await issuing.getByRole('button',{name:'Register website',exact:true}).click();
+  expect((await latePost.captured).status).toBe(200);
+  await expect(issuing.getByRole('button',{name:'Discard delivery'})).toBeVisible();
   const releasePause=await openClientDelivery(peer,'Concurrent pause delivery',holdConsoleResponse);
   try {
     await assertNoDeliveryKeepalive(peer);
@@ -335,6 +384,12 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
     await releasePause();
   }
   await expectUnlocked(peer);
+  await simulatedFocus(issuing);
+  await expect(issuing.getByText('Paused',{exact:true})).toBeVisible();
+  await expectUnlocked(issuing);
+  await latePost.release();
+  await expectUnlocked(issuing);
+  await neverDelivered();
   await expect(page.getByRole('heading',{name:'Websites to notify'})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(external+'/login')).status).toBe(404);
@@ -356,6 +411,11 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await page.getByLabel('Probe response').fill(resumeProof);
   await page.getByRole('button',{name:'Confirm and resume'}).click();
   await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  await openOverview(issuing,'Independent project');
+  await expect(issuing.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  await expectUnlocked(issuing);
+  await neverDelivered();
+  await issuing.close();
   expect((await (await fixtureFetch(external+'/oauth/jwks')).json()).keys[0].kid).toBe(publishedKey);
   expect((await userinfo(external,oldTokens.access)).status).toBe(401);
   expect((await tokenExchange(external,client,oldCode,verifier)).status).toBe(400);

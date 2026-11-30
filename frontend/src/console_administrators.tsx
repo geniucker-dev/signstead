@@ -1,6 +1,6 @@
-import { ReviewedDelivery, type DeliverySession } from './console_delivery';
+import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import { ConfirmPasskey, PasskeyLogin } from './passkeys';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, Brand, CopyCredential, Field, Form, init, message, useLanguage, useLinkToken } from './shared';
 
 const base = '/api/console';
@@ -13,8 +13,8 @@ type Directory = {
   events: { actor: string | null; action: string; target: string; at: string }[];
 };
 
-export function Administrators({ projects, zh, lockNavigation, session, refreshScope }: {
-  projects: Project[]; zh: boolean; lockNavigation: (locked:boolean) => void;
+export function Administrators({ projects, zh, beginDelivery, isCurrentView, session, refreshScope }: {
+  projects: Project[]; zh: boolean; beginDelivery: () => DeliveryAttempt | undefined; isCurrentView:()=>boolean;
   session: DeliverySession; refreshScope: () => Promise<(DeliverySession & {instance_admin:boolean}) | undefined>;
 }) {
   const t = (en:string, cn:string) => zh ? cn : en;
@@ -22,7 +22,17 @@ export function Administrators({ projects, zh, lockNavigation, session, refreshS
   const [error, setError] = useState<unknown>();
   const [instance, setInstance] = useState(false);
   const [formVersion, setFormVersion] = useState(0);
-  const [delivery, setDelivery] = useState<{email:string; scope:Scope; url:string}>();
+  const [delivery, setDelivery] = useState<{attempt:DeliveryAttempt; email:string; scope:Scope; url?:string}>();
+  const activeDelivery = useRef<DeliveryAttempt>(undefined);
+  const directoryRequest = useRef(0);
+
+  function endDelivery(attempt: DeliveryAttempt) {
+    if (!attempt.isCurrent()) return false;
+    attempt.close();
+    activeDelivery.current = undefined;
+    setDelivery(undefined);
+    return true;
+  }
 
   async function inScope<T>(action: () => Promise<T>): Promise<T | undefined> {
     try { return await action(); }
@@ -33,9 +43,21 @@ export function Administrators({ projects, zh, lockNavigation, session, refreshS
     }
   }
 
-  async function refresh() {
-    const current = await inScope(() => api<Directory>(base + '/administrators'));
-    setDirectory(current);
+  async function refresh(attempt?: DeliveryAttempt) {
+    const request = ++directoryRequest.current;
+    const isCurrent = () => directoryRequest.current === request && isCurrentView()
+      && (!attempt || attempt.isCurrent());
+    try {
+      const current = await api<Directory>(base + '/administrators', undefined, {isCurrent});
+      if (isCurrent()) setDirectory(current);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && error.status === 403) {
+        if (activeDelivery.current) endDelivery(activeDelivery.current);
+        await refreshScope();
+      }
+      if (isCurrentView() && request === directoryRequest.current) setError(error);
+    }
   }
   useEffect(() => { void refresh().catch(setError); }, []);
   const projectName = (id: string) => {
@@ -60,22 +82,26 @@ export function Administrators({ projects, zh, lockNavigation, session, refreshS
           instance_admin:instance,
           projects: instance ? [] : projects.filter(project => fields['delegate-'+project.id]==='on').map(project => project.id)
         };
-        lockNavigation(true);
+        const attempt = beginDelivery();
+        if (!attempt) return;
+        activeDelivery.current = attempt;
+        const pending = {attempt,email:fields['admin-email'].trim().toLowerCase(),scope};
+        setDelivery(pending);
         try {
-          const invitation = await inScope(() => api<{url:string}>(base+'/administrators/invite',{
+          const invitation = await api<{url:string}>(base+'/administrators/invite',{
             email:fields['admin-email'],instance_admin:scope.instance_admin,project_ids:scope.projects,
-          },session.current_session_id));
-          if (!invitation) {
-            lockNavigation(false);
-            return;
-          }
-          setDelivery({email:fields['admin-email'].trim().toLowerCase(),scope,url:invitation.url});
+          },{deliverySession:session.current_session_id,isCurrent:attempt.isCurrent});
+          if (!attempt.isCurrent()) return;
+          setDelivery({...pending,url:invitation.url});
           setInstance(false);
           setFormVersion(version => version+1);
-          void refresh().catch(setError);
+          void refresh(attempt).catch(error => {if (attempt.isCurrent()) setError(error);});
         } catch (error) {
-          lockNavigation(false);
-          if (error instanceof ApiError && error.message === 'security_session_changed') await refreshScope();
+          if (!endDelivery(attempt)) return;
+          if (error instanceof ApiError && (error.message === 'security_session_changed' || error.status === 403)) {
+            const current = await refreshScope();
+            if (current?.current_session_id !== session.current_session_id || !current.instance_admin) return;
+          }
           throw error;
         }
       }}>
@@ -119,20 +145,20 @@ export function Administrators({ projects, zh, lockNavigation, session, refreshS
         </li>)}</ul>
       </section>
     </>}
-    {delivery && <ReviewedDelivery path={base+'/administrators/delivery-status'} session={session} zh={zh}
+    {delivery?.attempt.isCurrent() && <ReviewedDelivery key={delivery.attempt.id} path={base+'/administrators/delivery-status'} session={session}
+      attempt={delivery.attempt} issued={Boolean(delivery.url)} zh={zh}
       title={t('Administrator invitation','管理员邀请')} lose={error => {
-        setDelivery(undefined);
-        lockNavigation(false);
+        if (!endDelivery(delivery.attempt)) return;
         setError(error);
-        void refreshScope().catch(setError);
+        void refreshScope().catch(error => {if (isCurrentView()) setError(error);});
       }} close={() => {
-      setDelivery(undefined);
-      lockNavigation(false);
-      void refresh().catch(setError);
-    }}>
-      <p>{delivery.email} · {scopeLabel(delivery.scope)}</p>
-      <p>{t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
-      <CopyCredential value={delivery.url} label={t('Administrator invitation link','管理员邀请链接')} zh={zh}/>
+        if (endDelivery(delivery.attempt) && delivery.url) void refresh().catch(setError);
+      }}>
+      {delivery.url && <>
+        <p>{delivery.email} · {scopeLabel(delivery.scope)}</p>
+        <p>{t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
+        <CopyCredential value={delivery.url} label={t('Administrator invitation link','管理员邀请链接')} zh={zh}/>
+      </>}
     </ReviewedDelivery>}
   </>;
 }
