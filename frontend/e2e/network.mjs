@@ -38,6 +38,8 @@ export async function fixtureFetch(input, options = {}) {
       servername: url.hostname,
       ca,
       rejectUnauthorized: true,
+      // The fixture can close idle connections while a slow CLI operation runs.
+      agent: false,
       method: options.method ?? 'GET',
       path: url.pathname + url.search,
       headers: Object.fromEntries(headers),
