@@ -295,6 +295,26 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let admin = security::host(&std::env::var("SIGNSTEAD_ADMIN_HOST")?)
         .map_err(|_| "Invalid SIGNSTEAD_ADMIN_HOST")?;
+    let reserved = std::env::var("SIGNSTEAD_PROJECT_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|value| !value.trim().is_empty())
+        .map(security::host)
+        .collect::<Result<HashSet<_>>>()
+        .map_err(|_| "Invalid SIGNSTEAD_PROJECT_HOSTS")?;
+    if reserved.contains(&admin) {
+        return Err("The admin host cannot be allocated to projects".into());
+    }
+    let domain_allocated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE host=$1
+         AND (state<>'draft' OR domain_expires_at>statement_timestamp()))",
+    )
+    .bind(&admin)
+    .fetch_one(&db)
+    .await?;
+    if domain_allocated {
+        return Err("The admin host is already allocated to a project".into());
+    }
     if action == "bootstrap-token" {
         if !std::io::stdout().is_terminal() {
             return Err("Bootstrap requires an interactive terminal".into());
@@ -324,16 +344,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "Recovery unavailable for this administrator")?;
         println!("https://{admin}/console/recovery#token={token}");
         return Ok(());
-    }
-    let reserved = std::env::var("SIGNSTEAD_PROJECT_HOSTS")
-        .unwrap_or_default()
-        .split(',')
-        .filter(|value| !value.trim().is_empty())
-        .map(security::host)
-        .collect::<Result<HashSet<_>>>()
-        .map_err(|_| "Invalid SIGNSTEAD_PROJECT_HOSTS")?;
-    if reserved.contains(&admin) {
-        return Err("The admin host cannot be allocated to projects".into());
     }
     let keys = kek::Keyring::load()?;
     let passkey_decoy_key = kek::initialize(&db, &keys).await.map_err(|error| error.1)?;
