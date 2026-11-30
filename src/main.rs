@@ -405,6 +405,7 @@ async fn prune(db: PgPool) {
             "DELETE FROM mcp_requests WHERE expires_at<=clock_timestamp()",
             "DELETE FROM mcp_codes WHERE expires_at<=clock_timestamp()",
             "DELETE FROM mcp_tokens WHERE expires_at<=clock_timestamp()",
+            "DELETE FROM mcp_refresh_families WHERE expires_at<=clock_timestamp()",
             "DELETE FROM project_recoveries WHERE expires_at <= clock_timestamp()",
             "DELETE FROM passkey_ceremonies WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",

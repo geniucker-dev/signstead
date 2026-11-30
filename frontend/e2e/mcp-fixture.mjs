@@ -18,6 +18,7 @@ const tools=[
     annotations:{readOnlyHint:true}},
 ];
 const authorities=new Map();
+const clients=new Map();
 const requests=new Map();
 const sessions=new Map();
 const sessionCookie='__Host-fixture-mcp';
@@ -98,7 +99,8 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     const config=await readJson(req);
     if (!((config.uri===resourceURI && config.issuer===primary) ||
       (config.uri===otherResourceURI && config.issuer===secondary))) return respond(400,{});
-    authorities.set(config.uri,config);
+    if (config.clientID) clients.set(config.slot??'default',config);
+    if (config.resourceID) authorities.set(config.uri,config);
     return respond(204,undefined);
   }
   if(path==='/fixture/mcp/introspection'){
@@ -164,8 +166,8 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     return result({content:[{type:'text',text:JSON.stringify(sample)}],structuredContent:sample});
   }
   if(path==='/mcp-client/connect'){
-    const config=authorities.get(resourceURI);
-    if(!config?.clientID)return respond(503,{});
+    const config=clients.get(url.searchParams.get('client')??'default');
+    if(!config)return respond(503,{});
     const scope=url.searchParams.get('scope')??read;
     if(![read,summary,read+' '+summary].includes(scope))return respond(400,{});
     const unauthorized=await fixtureFetch(resourceURI,{method:'POST',body:JSON.stringify({
@@ -182,11 +184,12 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     const state=randomBytes(32).toString('base64url');
     const verifier=randomBytes(32).toString('base64url');
     const id=randomUUID();
-    requests.set(id,{state,verifier,scope,config,metadata:info,expires:Date.now()+300000});
+    const offline=url.searchParams.get('offline')==='1';
+    requests.set(id,{state,verifier,scope,offline,config,metadata:info,expires:Date.now()+300000});
     setCookie(res,flowCookie,id,300);
     const authorize=new URL(info.authorization_endpoint);
     authorize.search=new URLSearchParams({client_id:config.clientID,redirect_uri:clientCallback,response_type:'code',
-      resource:resourceURI,scope,state,code_challenge_method:'S256',code_challenge:createHash('sha256').update(verifier).digest('base64url')}).toString();
+      resource:resourceURI,scope:offline?scope+' offline_access':scope,state,code_challenge_method:'S256',code_challenge:createHash('sha256').update(verifier).digest('base64url')}).toString();
     redirect(res,authorize.href);
     return true;
   }
@@ -201,7 +204,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     if(error)return respond(403,{error});
     const code=url.searchParams.get('code');
     if(!code)return respond(400,{error:'missing_code'});
-    const {metadata,config,verifier,scope}=flow;
+    const {metadata,config,verifier,scope,offline}=flow;
     const exchangeCode=overrides=>fixtureFetch(metadata.token_endpoint,{
       method:'POST',headers:{authorization:basic(config.clientID,config.clientSecret)},
       body:new URLSearchParams({grant_type:'authorization_code',redirect_uri:clientCallback,code,
@@ -214,35 +217,64 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
       ||(await wrongCallback.json()).error!=='invalid_grant') return respond(502,{error:'exchange_binding_check_failed'});
     const exchange=await exchangeCode({});
     const result=await exchange.json();
-    if(!exchange.ok||result.token_type!=='Bearer'||result.scope!==scope||!result.access_token||result.id_token||result.refresh_token){
+    if(!exchange.ok||result.token_type!=='Bearer'||result.scope!==scope||!result.access_token||result.id_token||(!offline&&result.refresh_token)){
       return respond(502,{error:'exchange_failed'});
     }
     if((await (await exchangeCode({})).json()).error!=='invalid_grant'){
       return respond(502,{error:'authorization_code_was_not_consumed'});
     }
     const session=randomUUID();
-    sessions.set(session,result.access_token);
-    setCookie(res,sessionCookie,session,300);
+    sessions.set(session,{access:result.access_token,refresh:result.refresh_token,config});
+    setCookie(res,sessionCookie,session,3600);
     redirect(res,'/mcp-client');
     return true;
   }
-  if(path==='/mcp-client')return respond(200,{connected:sessions.has(cookie(req,sessionCookie))});
+  const session=sessions.get(cookie(req,sessionCookie));
+  if(path==='/mcp-client')return respond(200,{connected:Boolean(session),offline:Boolean(session?.refresh)});
+  if(path==='/mcp-client/refresh'&&req.method==='POST'){
+    if(!session?.refresh)return respond(400,{error:'no_refresh_token'});
+    const mode=url.searchParams.get('mode');
+    const config=mode==='wrong-client'?clients.get('independent'):session.config;
+    const using=mode==='previous'?session.previous:session.refresh;
+    const exchange=async()=>{
+      const fields={grant_type:'refresh_token',refresh_token:using,
+        resource:mode==='wrong-resource'?otherResourceURI:resourceURI};
+      const narrowed=url.searchParams.get('scope');
+      if(narrowed) fields.scope=narrowed;
+      const response=await fixtureFetch(primary+'/oauth/token',{
+        method:'POST',headers:{authorization:basic(config.clientID,config.clientSecret)},
+        body:new URLSearchParams(fields),
+      });
+      const result=await response.json();
+      if(response.ok){
+        if(!result.refresh_token||result.refresh_token===using||!result.access_token||result.id_token){
+          return {status:502,error:'invalid_rotation_response'};
+        }
+        session.previous=using;
+        session.refresh=result.refresh_token;
+        session.access=result.access_token;
+      }
+      return {status:response.status,error:result.error,scope:result.scope,expires_in:result.expires_in};
+    };
+    if(mode==='race')return respond(200,await Promise.all([exchange(),exchange()]));
+    const outcome=await exchange();
+    return respond(outcome.status,outcome);
+  }
   if(path==='/mcp-client/revoke'&&req.method==='POST'){
-    const access=sessions.get(cookie(req,sessionCookie));
-    const config=authorities.get(resourceURI);
-    if(!access||!config)return respond(401,{});
+    if(!session)return respond(401,{});
+    const type=url.searchParams.get('type')==='refresh'?'refresh_token':'access_token';
     const result=await fixtureFetch(primary+'/oauth/revoke',{
-      method:'POST',headers:{authorization:basic(config.clientID,config.clientSecret)},
-      body:new URLSearchParams({token:access,token_type_hint:'access_token'}),
+      method:'POST',headers:{authorization:basic(session.config.clientID,session.config.clientSecret)},
+      body:new URLSearchParams({token:type==='refresh_token'?session.refresh:session.access,token_type_hint:type}),
     });
     return respond(result.status,{});
   }
   if(path==='/mcp-client/userinfo'){
-    const access=sessions.get(cookie(req,sessionCookie));
+    const access=session?.access;
     return respond((await fixtureFetch(primary+'/oauth/userinfo',{headers:{authorization:'Bearer '+access}})).status,{});
   }
   if(path==='/mcp-client/call'){
-    const access=sessions.get(cookie(req,sessionCookie));
+    const access=session?.access;
     const headers={accept:'application/json, text/event-stream','content-type':'application/json'};
     if(access)headers.authorization='Bearer '+access;
     const resource=url.searchParams.get('target')==='other'?otherResourceURI:resourceURI;

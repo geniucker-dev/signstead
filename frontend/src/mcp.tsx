@@ -5,9 +5,9 @@ import { PasskeyLogin } from './passkeys';
 const projectApi='/api/project';
 type Scope={scope:string;description:string};
 type Resource={id:string;name:string;uri:string;enabled:boolean;scopes:Scope[]};
-type Client={id:string;name:string;resource_id:string;enabled:boolean;redirect_uri:string;scopes:string[]};
+type Client={id:string;name:string;resource_id:string;enabled:boolean;allow_offline:boolean;redirect_uri:string;scopes:string[]};
 type Source={resource_id:string;scope:string;kind:'member'|'group';subject:string};
-type ManagedConnection={id:string;resource_id:string;member:string;client:string;scopes:string[]};
+type ManagedConnection={id:string;resource_id:string;member:string;client:string;scopes:string[];offline_until:string|null};
 export type McpConfiguration={resources:Resource[];clients:Client[];sources:Source[];connections:ManagedConnection[]};
 export type McpRegistration='/mcp/resources'|'/mcp/clients';
 
@@ -28,6 +28,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
   change:(endpoint:string,body:unknown)=>Promise<void>;
 }) {
   const t=(en:string,cn:string)=>zh?cn:en;
+  const [clientFormVersions,setClientFormVersions]=useState<Record<string,number>>({});
   return <>
     <section className="panel">
       <h2>{t('Resources and clients','资源与客户端')}</h2>
@@ -83,7 +84,8 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
           <h4>{t('Member connections','成员连接')}</h4>
           {!connections.length&&<p>{t('No member connections.','暂无成员连接。')}</p>}
           <ul className="rows">{connections.map(connection=><li className="assignment" key={connection.id}>
-            <span>{connection.member} · {connection.client} · {connection.scopes.join(' · ')}</span>
+            <span>{connection.member} · {connection.client} · {connection.scopes.join(' · ')}
+              {connection.offline_until && <> · {t('Offline access','离线访问')}</>}</span>
             {active&&<Form zh={zh} secondary submit={t('Disconnect member','撤销成员连接')}
               action={()=>change('/mcp/disconnect',{id:connection.id})}/>}
           </li>)}</ul>
@@ -94,18 +96,33 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
             <dl><dt>{t('Client ID','客户端 ID')}</dt><dd>{client.id}</dd>
               <dt>{t('Exact callback','精确回调')}</dt><dd>{client.redirect_uri}</dd>
               <dt>{t('Scope ceiling','权限上限')}</dt><dd>{client.scopes.join(' · ')}</dd>
-              <dt>{t('Status','状态')}</dt><dd>{client.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</dd></dl>
+              <dt>{t('Status','状态')}</dt><dd>{client.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</dd>
+              <dt>{t('Offline access requests','离线访问请求')}</dt><dd>{client.allow_offline?t('Allowed','允许'):t('Disabled','已停用')}</dd></dl>
+            {active&&<Form zh={zh} secondary key={String(client.allow_offline)}
+              submit={client.allow_offline?t('Disable offline access','停用离线访问'):t('Allow offline requests','允许请求离线访问')}
+              action={()=>change('/mcp/offline',{id:client.id,allowed:!client.allow_offline})}>
+              {client.allow_offline&&<label className="check"><input required type="checkbox"/>
+                {t('Disconnect existing offline grants for this client.','撤销此客户端现有的离线连接。')}</label>}
+            </Form>}
             {active&&<Form zh={zh} secondary submit={client.enabled?t('Disable MCP client','停用 MCP 客户端'):t('Enable MCP client','启用 MCP 客户端')}
               action={()=>toggle('client',client)}>
               {client.enabled&&<label className="check"><input required type="checkbox"/>
                 {t('Disconnect existing grants for this client.','撤销此客户端的现有连接。')}</label>}
             </Form>}
           </li>)}</ul>
-          {active&&<Form zh={zh} submit={t('Register MCP client','登记 MCP 客户端')}
-            action={fields=>register(fields['client-name-'+resource.id],'/mcp/clients',{name:fields['client-name-'+resource.id],redirect_uri:fields['mcp-callback-'+resource.id],resource:resource.id,
-              scopes:resource.scopes.filter(scope=>fields['limit-'+scope.scope]==='on').map(scope=>scope.scope)})}>
+          {active&&<Form key={clientFormVersions[resource.id]??0} zh={zh} submit={t('Register MCP client','登记 MCP 客户端')}
+            action={async fields=>{
+              await register(fields['client-name-'+resource.id],'/mcp/clients',{
+                name:fields['client-name-'+resource.id],redirect_uri:fields['mcp-callback-'+resource.id],resource:resource.id,
+                scopes:resource.scopes.filter(scope=>fields['limit-'+scope.scope]==='on').map(scope=>scope.scope),
+                allow_offline:fields['allow-offline']==='on',
+              });
+              setClientFormVersions(versions=>({...versions,[resource.id]:(versions[resource.id]??0)+1}));
+            }}>
             <Field name={'client-name-'+resource.id} label={t('MCP client name','MCP 客户端名称')}/>
             <Field name={'mcp-callback-'+resource.id} type="url" label={t('MCP callback URL','MCP 回调 URL')}/>
+            <label className="check"><input name="allow-offline" type="checkbox"/>
+              {t('Allow this client to request offline access','允许此客户端请求离线访问')}</label>
             <fieldset><legend>{t('Scope ceiling','权限上限')}</legend>
               {resource.scopes.map(scope=><label className="check" key={scope.scope}>
                 <input type="checkbox" name={'limit-'+scope.scope}/>{scope.scope} · {scope.description}
@@ -131,7 +148,7 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
   </>;
 }
 
-type Consent={status:'login'|'consent'|'unavailable';client:string;resource:string;uri:string;callback:string;email?:string;scopes?:Scope[]};
+type Consent={status:'login'|'consent'|'unavailable';client:string;resource:string;uri:string;callback:string;offline:boolean;email?:string;scopes?:Scope[]};
 
 export function McpConsent() {
   const {t,zh,switcher}=useLanguage();
@@ -148,8 +165,8 @@ export function McpConsent() {
     })().catch(err=>{if(live) setError(err);});
     return ()=>{live=false;};
   },[path,transaction]);
-  async function decide(allow:boolean) {
-    const response=await api<{location:string}>(path,{transaction,allow});
+  async function decide(allow:boolean,offline=false) {
+    const response=await api<{location:string}>(path,{transaction,allow,offline});
     location.assign(response.location);
   }
   return <>
@@ -182,7 +199,12 @@ export function McpConsent() {
         </>}
         {request.status==='unavailable'&&<p role="status">{t('Your account cannot grant all requested operations. Ask your project administrator for access.',
           '当前账号无法授权全部请求操作，请联系项目管理员。')}</p>}
-        {request.status==='consent'&&<Form zh={zh} submit={t('Allow connection','允许连接')} action={()=>decide(true)}/>}
+        {request.status==='consent'&&<Form zh={zh} submit={t('Allow connection','允许连接')}
+          action={fields=>decide(true,fields.offline==='on')}>
+          {request.offline&&<label className="check"><input name="offline" type="checkbox"/>
+            {t('Allow this client to use the listed permissions after I leave, for up to 30 days.',
+              '允许此客户端在我离开后继续使用以上权限，最长 30 天。')}</label>}
+        </Form>}
         <Form zh={zh} secondary submit={t('Deny connection','拒绝连接')} action={()=>decide(false)}/>
       </>}
       <p><a href="/account">{t('Back to your account','返回账号')}</a></p>
@@ -190,7 +212,7 @@ export function McpConsent() {
   </>;
 }
 
-export type McpConnection={id:string;client:string;resource:string;uri:string;scopes:string[]};
+export type McpConnection={id:string;client:string;resource:string;uri:string;scopes:string[];offline_until:string|null};
 
 export function McpConnections({zh,connections,disabled,disconnect}:{
   zh:boolean; connections:McpConnection[]; disabled:boolean; disconnect:(id:string)=>Promise<void>;
@@ -202,6 +224,9 @@ export function McpConnections({zh,connections,disabled,disconnect}:{
     <ul className="rows">{connections.map(connection=><li key={connection.id}>
       <h3>{connection.client}</h3><p>{connection.resource} · <code>{connection.uri}</code></p>
       <p>{connection.scopes.join(' · ')}</p>
+      {connection.offline_until&&<p>{t('This client can use these permissions while you are away until',
+        '该客户端可在你离开后继续使用以上权限，截止时间为')}{' '}
+        <time dateTime={connection.offline_until}>{new Date(connection.offline_until).toLocaleString(zh?'zh-CN':'en')}</time>.</p>}
       <Form zh={zh} secondary disabled={disabled} submit={t('Disconnect','撤销连接')}
         action={()=>disconnect(connection.id)}/>
     </li>)}</ul>

@@ -73,7 +73,19 @@ async fn oauth_metadata(
     State(app): State<App>,
     Extension(project): Extension<Project>,
 ) -> Result<Response> {
-    let tx = project::active(&app, &project).await?;
+    let mut tx = project::active(&app, &project).await?;
+    let offline: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mcp_clients c JOIN mcp_resources r
+            ON (r.project_id,r.id)=(c.project_id,c.resource_id)
+            WHERE c.project_id=$1 AND c.enabled AND c.allow_offline AND r.enabled)",
+    )
+    .bind(project.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut grants = vec!["authorization_code"];
+    if offline {
+        grants.push("refresh_token");
+    }
     tx.commit().await?;
     let iss = project.origin()?;
     Ok(public(
@@ -81,7 +93,7 @@ async fn oauth_metadata(
         "token_endpoint":format!("{iss}/oauth/token"),"introspection_endpoint":format!("{iss}/oauth/introspect"),
         "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic"],
         "jwks_uri":format!("{iss}/oauth/jwks"),"response_types_supported":["code"],"response_modes_supported":["query"],
-        "grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
+        "grant_types_supported":grants,"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
         "introspection_endpoint_auth_methods_supported":["client_secret_basic"],"code_challenge_methods_supported":["S256"],
         "request_uri_parameter_supported":false,"authorization_response_iss_parameter_supported":true}),
     ))
@@ -573,12 +585,14 @@ async fn issue_code(
 #[derive(Deserialize)]
 pub(crate) struct Exchange {
     pub(crate) grant_type: String,
-    pub(crate) code: String,
-    pub(crate) redirect_uri: String,
+    pub(crate) code: Option<String>,
+    pub(crate) redirect_uri: Option<String>,
     pub(crate) code_verifier: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     pub(crate) resource: Option<String>,
+    pub(crate) refresh_token: Option<String>,
+    pub(crate) scope: Option<String>,
 }
 
 pub(crate) fn client_credential(headers: &HeaderMap) -> Option<(Uuid, String)> {
@@ -643,7 +657,11 @@ async fn exchange(
     if secret.len() != 43 || !pkce(&secret) {
         return Ok(invalid_client());
     }
-    let mut tx = project::active(&app, &project).await?;
+    let mut tx = if input.grant_type == "refresh_token" {
+        project::changing_session(&app, &project).await?
+    } else {
+        project::active(&app, &project).await?
+    };
     let expected: Option<(Vec<u8>, bool)> = sqlx::query_as(
         "SELECT secret_digest,allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
     ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
@@ -660,7 +678,15 @@ async fn exchange(
         return Err(Error::bad("unsupported_grant_type"));
     }
     let invalid = || Error::bad("invalid_grant");
-    let proof = digest(&input.code);
+    let code = input
+        .code
+        .as_deref()
+        .ok_or_else(|| Error::bad("invalid_request"))?;
+    let redirect = input
+        .redirect_uri
+        .as_deref()
+        .ok_or_else(|| Error::bad("invalid_request"))?;
+    let proof = digest(code);
     let (user, session, SqlJson(request)): (Uuid, Vec<u8>, SqlJson<Authorization>) =
         sqlx::query_as(
             "SELECT c.user_id,c.session_digest,c.request FROM authorization_codes c
@@ -687,7 +713,7 @@ async fn exchange(
         (None, None) => allow_no_pkce,
         _ => false,
     };
-    if input.redirect_uri != request.redirect_uri
+    if redirect != request.redirect_uri
         || !valid_verifier
         || !website_access::assigned(&mut tx, project.id, client, user).await?
     {

@@ -1,0 +1,147 @@
+use super::*;
+
+async fn persist(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    grant: Uuid,
+    previous: Option<&[u8]>,
+) -> Result<String> {
+    let next = token();
+    sqlx::query("INSERT INTO mcp_refresh_tokens (project_id,digest,grant_id,previous_digest) VALUES ($1,$2,$3,$4)")
+        .bind(project).bind(digest(&next)).bind(grant).bind(previous).execute(&mut **tx).await?;
+    Ok(next)
+}
+
+pub(super) async fn start(tx: &mut Tx<'_>, project: Uuid, grant: Uuid) -> Result<String> {
+    sqlx::query("INSERT INTO mcp_refresh_families (project_id,grant_id) VALUES ($1,$2)")
+        .bind(project)
+        .bind(grant)
+        .execute(&mut **tx)
+        .await?;
+    persist(tx, project, grant, None).await
+}
+
+#[derive(sqlx::FromRow)]
+struct Family {
+    grant_id: Uuid,
+    user_id: Uuid,
+    scopes: Vec<String>,
+    used: bool,
+}
+
+// The token endpoint holds the project write lock for refresh. The family lock
+// also serializes rotation against expiry cleanup, which has no project lock.
+pub(super) async fn rotate(
+    mut tx: Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    resource: Uuid,
+    input: &oidc::Exchange,
+) -> Result<Response> {
+    if input.code.is_some() || input.redirect_uri.is_some() || input.code_verifier.is_some() {
+        return Err(Error::bad("invalid_request"));
+    }
+    let supplied = input
+        .refresh_token
+        .as_deref()
+        .ok_or_else(|| Error::bad("invalid_request"))?;
+    let invalid = || Error::bad("invalid_grant");
+    if supplied.len() != 43 || !oidc::pkce(supplied) {
+        return Err(invalid());
+    }
+    let proof = digest(supplied);
+    let family: Family = sqlx::query_as(
+        "SELECT f.grant_id,g.user_id,g.scopes,t.used_at IS NOT NULL AS used
+         FROM mcp_refresh_tokens t JOIN mcp_refresh_families f
+             ON (f.project_id,f.grant_id)=(t.project_id,t.grant_id)
+         JOIN mcp_grants g ON (g.project_id,g.id)=(f.project_id,f.grant_id)
+         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3 AND g.resource_id=$4
+           AND g.offline_approved AND f.expires_at>clock_timestamp() FOR UPDATE OF f",
+    )
+    .bind(project)
+    .bind(&proof)
+    .bind(client)
+    .bind(resource)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    if family.used {
+        remove(
+            &mut tx,
+            project,
+            family.grant_id,
+            family.user_id,
+            "mcp.refresh_replay_revoked",
+        )
+        .await?;
+        tx.commit().await?;
+        return Err(invalid());
+    }
+    let mut current = eligible(&mut tx, project, client, family.user_id, &family.scopes).await?;
+    if current.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(requested) = &input.scope {
+        let requested = scopes(requested).ok_or_else(|| Error::bad("invalid_scope"))?;
+        if !requested.iter().all(|scope| current.contains(scope)) {
+            return Err(Error::bad("invalid_scope"));
+        }
+        current = requested;
+    }
+    sqlx::query(
+        "UPDATE mcp_refresh_tokens SET used_at=clock_timestamp() WHERE project_id=$1 AND digest=$2",
+    )
+    .bind(project)
+    .bind(&proof)
+    .execute(&mut *tx)
+    .await?;
+    let next = persist(&mut tx, project, family.grant_id, Some(&proof)).await?;
+    let response = issue_access(&mut tx, project, family.grant_id, &current, Some(next)).await?;
+    audit(
+        &mut tx,
+        Some(project),
+        Some(family.user_id),
+        "mcp.token_refreshed",
+        &family.grant_id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+async fn remove(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    grant: Uuid,
+    user: Uuid,
+    action: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND id=$2")
+        .bind(project)
+        .bind(grant)
+        .execute(&mut **tx)
+        .await?;
+    audit(tx, Some(project), Some(user), action, &grant.to_string()).await
+}
+
+pub(super) async fn revoke(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    supplied: &str,
+) -> Result<bool> {
+    let binding: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT g.id,g.user_id FROM mcp_refresh_tokens t JOIN mcp_grants g
+         ON (g.project_id,g.id)=(t.project_id,t.grant_id)
+         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3",
+    )
+    .bind(project)
+    .bind(digest(supplied))
+    .bind(client)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((grant, user)) = binding {
+        remove(tx, project, grant, user, "mcp.refresh_revoked").await?;
+    }
+    Ok(binding.is_some())
+}

@@ -9,6 +9,7 @@ pub fn router() -> Router<App> {
         .route("/api/console/projects/{id}/mcp/clients", post(client))
         .route("/api/console/projects/{id}/mcp/access", post(access))
         .route("/api/console/projects/{id}/mcp/status", post(status))
+        .route("/api/console/projects/{id}/mcp/offline", post(offline))
         .route(
             "/api/console/projects/{id}/mcp/disconnect",
             post(disconnect),
@@ -21,7 +22,7 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)))
         FROM mcp_resources r WHERE r.project_id=$1 ORDER BY r.name,r.id").bind(id).fetch_all(&mut **tx).await?;
     let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,'resource_id',c.resource_id,
-        'enabled',c.enabled,'redirect_uri',c.redirect_uri,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
+        'enabled',c.enabled,'allow_offline',c.allow_offline,'redirect_uri',c.redirect_uri,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
         WHERE (s.project_id,s.client_id)=(c.project_id,c.id) ORDER BY s.scope))
         FROM mcp_clients c WHERE c.project_id=$1 ORDER BY c.name,c.id").bind(id).fetch_all(&mut **tx).await?;
     let sources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,
@@ -30,9 +31,11 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
         FROM mcp_group_scopes WHERE project_id=$1").bind(id).fetch_all(&mut **tx).await?;
     let connections: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',g.id,'resource_id',g.resource_id,
-        'member',u.email,'client',c.name,'scopes',g.scopes)
+        'member',u.email,'client',c.name,'scopes',g.scopes,'offline_until',f.expires_at)
         FROM mcp_grants g JOIN project_users u ON (u.project_id,u.id)=(g.project_id,g.user_id)
         JOIN mcp_clients c ON (c.project_id,c.id)=(g.project_id,g.client_id)
+        LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
+            AND f.expires_at>clock_timestamp()
         WHERE g.project_id=$1 ORDER BY u.email,c.name,g.id",
     )
     .bind(id)
@@ -113,6 +116,8 @@ struct Client {
     redirect_uri: String,
     resource: Uuid,
     scopes: Vec<String>,
+    #[serde(default)]
+    allow_offline: bool,
 }
 
 async fn client(
@@ -145,8 +150,8 @@ async fn client(
     }
     let id = Uuid::new_v4();
     let secret = token();
-    sqlx::query("INSERT INTO mcp_clients (project_id,id,resource_id,name,redirect_uri,secret_digest) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(project).bind(id).bind(input.resource).bind(name).bind(&input.redirect_uri).bind(digest(&secret)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO mcp_clients (project_id,id,resource_id,name,redirect_uri,secret_digest,allow_offline) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(project).bind(id).bind(input.resource).bind(name).bind(&input.redirect_uri).bind(digest(&secret)).bind(input.allow_offline).execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO mcp_client_scopes (project_id,client_id,resource_id,scope)
         SELECT $1,$2,$3,scope FROM unnest($4::text[]) AS scopes(scope)",
@@ -337,6 +342,58 @@ async fn disconnect(
         Some(project),
         Some(actor),
         "mcp.disconnected_by_admin",
+        &input.id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Offline {
+    id: Uuid,
+    allowed: bool,
+}
+
+async fn offline(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(project): Path<Uuid>,
+    Json(input): Json<Offline>,
+) -> Result<StatusCode> {
+    let (mut tx, actor, _) = active_admin(&app, &headers, project, true).await?;
+    let found =
+        sqlx::query("UPDATE mcp_clients SET allow_offline=$3 WHERE project_id=$1 AND id=$2")
+            .bind(project)
+            .bind(input.id)
+            .bind(input.allowed)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if found == 0 {
+        return Err(Error::missing());
+    }
+    if !input.allowed {
+        sqlx::query("DELETE FROM mcp_requests WHERE project_id=$1 AND client_id=$2 AND request->>'offline_requested'='true'")
+            .bind(project).bind(input.id).execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM mcp_grants WHERE project_id=$1 AND client_id=$2 AND offline_approved",
+        )
+        .bind(project)
+        .bind(input.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let action = if input.allowed {
+        "mcp.offline_allowed"
+    } else {
+        "mcp.offline_disabled"
+    };
+    audit(
+        &mut tx,
+        Some(project),
+        Some(actor),
+        action,
         &input.id.to_string(),
     )
     .await?;

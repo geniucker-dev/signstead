@@ -77,7 +77,11 @@ Configure the resource to publish RFC 9728 protected resource metadata on its ow
 
 The resource uses its own HTTP Basic credential at the project’s `/oauth/introspect` for every protected request. Validate the issuer, audience, subject, expiry and current scope. Use the subject to check business object access separately. A disabled resource or revoked grant makes the token inactive. A missing or failing introspection endpoint should produce service unavailable and skip tool execution. Clients can revoke their own access tokens at `/oauth/revoke` with their registered credential. The browser account connection remains until disconnected or superseded.
 
-This increment supports online access with five-minute resource tokens and static confidential client registration. The local test runner uses a synthetic read-only MCP resource. Production tool integrations, ChatGPT configuration, offline refresh and dynamic registration are separate milestones.
+Online access still uses five-minute resource tokens. To offer offline access, enable offline requests for the registered client and include `offline_access` alongside its requested operations. A separate unchecked option lets the member approve continued use for up to 30 days. `offline_access` requests consent and does not become a resource permission. The account page shows the client, permissions and expiry and can disconnect it.
+
+An approved client sends `grant_type=refresh_token`, the current refresh token and the same `resource` to the token endpoint using HTTP Basic. Replace the stored refresh token after every successful response and serialize refreshes. Reuse of a consumed value revokes that connection and its access tokens. The family expires 30 days after the initial exchange. The client may send a subset of operations for the new access token. Disabling offline requests revokes the client’s offline connections while preserving its online connections. [OAuth refresh](https://www.rfc-editor.org/rfc/rfc6749.html#section-6) · [Rotation and replay](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2) · [Resource indicators](https://www.rfc-editor.org/rfc/rfc8707.html#section-2.2)
+
+The local test runner uses a synthetic read-only MCP resource. Production tool integrations, ChatGPT configuration and dynamic registration are separate milestones.
 
 ### New API rc.52
 

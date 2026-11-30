@@ -57,18 +57,21 @@ async function applyPermission(region,subject,operation=scope) {
   await region.getByRole('button',{name:'Assign resource permission',exact:true}).click();
 }
 
-async function connect(page,requested='') {
-  await page.goto(rp+'/mcp-client/connect'+(requested?'?scope='+encodeURIComponent(requested):''));
+async function connect(page,requested='',parameters={}) {
+  const query=new URLSearchParams(parameters);
+  if(requested)query.set('scope',requested);
+  await page.goto(rp+'/mcp-client/connect?'+query);
   await expect(page.getByRole('heading',{name:'Connect an MCP client',exact:true})).toBeVisible();
 }
 
-async function allow(page) {
+async function allow(page,offline=false) {
   await page.getByRole('button',{name:'Allow connection',exact:true}).click();
   await expect(page).toHaveURL(rp+'/mcp-client');
   await expect(page.locator('body')).toContainText('"connected":true');
+  await expect(page.locator('body')).toContainText('"offline":'+offline);
 }
 
-export async function exerciseMcp({owner,browser,email,memberPassword,websiteAccess}) {
+export async function exerciseMcp({owner,browser,email,memberPassword,websiteAccess,ageRecords}) {
   const resourceName='Synthetic Sample';
   owner.setDefaultTimeout(10_000);
   await openProject(owner,'Second');
@@ -212,9 +215,214 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     await expect(owner.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
+    await exerciseOffline({owner,browser,email,region,ageRecords});
     await owner.getByRole('button',{name:'Projects',exact:true}).click();
   } finally {
     await browserClient.context().close();
+  }
+}
+
+async function refresh(page,parameters={}) {
+  return page.evaluate(async query=>{
+    const response=await fetch('/mcp-client/refresh?'+query,{method:'POST'});
+    return {status:response.status,body:await response.json()};
+  },new URLSearchParams(parameters).toString());
+}
+
+const offlineConsent='Allow this client to use the listed permissions after I leave, for up to 30 days.';
+const bothScopes='sample.read sample.summary';
+
+async function signInForConsent(page,email) {
+  await page.getByLabel('Email',{exact:true}).fill(email);
+  await page.getByLabel('Password',{exact:true}).fill('member recovered password for passkey test again');
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+}
+
+async function approveOffline(page,client,operations=scope) {
+  await connect(page,operations,{client,offline:'1'});
+  const choice=page.getByRole('checkbox',{name:offlineConsent,exact:true});
+  await expect(choice).not.toBeChecked();
+  await choice.check();
+  await allow(page,true);
+}
+
+async function exerciseOffline({owner,browser,email,region,ageRecords}) {
+  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+  async function register(name,slot,allowOffline) {
+    await region.getByLabel('MCP client name',{exact:true}).fill(name);
+    await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
+    await region.getByRole('checkbox',{name:/sample.read /}).check();
+    await region.getByRole('checkbox',{name:/sample.summary /}).check();
+    await region.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true}).setChecked(allowOffline);
+    await region.getByRole('button',{name:'Register MCP client',exact:true}).click();
+    const client=await delivery(owner,'MCP client secret');
+    await expect(region.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true})).not.toBeChecked();
+    expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:resourceURI,
+      clientID:client.id,clientSecret:client.secret,slot})).status).toBe(204);
+    return client.id;
+  }
+
+  const metadata=async()=> (await (await fixtureFetch(primary+'/.well-known/oauth-authorization-server')).json()).grant_types_supported;
+  expect(await metadata()).toEqual(['authorization_code']);
+  const id=await register('Offline Sample reader','offline',false);
+  const client=region.getByRole('listitem').filter({has:owner.getByRole('heading',{name:'Offline Sample reader',exact:true})});
+  await applyPermission(region,email,'sample.summary');
+  const summarySource=region.getByRole('listitem').filter({hasText:'Member '+email}).filter({hasText:'sample.summary'});
+  await expect(summarySource).toBeVisible();
+
+  const first=await browser.newPage();
+  const independent=await browser.newPage();
+  try {
+    for(const page of [first,independent])page.setDefaultTimeout(10_000);
+    await first.goto(rp+'/mcp-client/connect?client=offline&offline=1');
+    await expect(first.locator('body')).toContainText('invalid_scope');
+    await client.getByRole('button',{name:'Allow offline requests',exact:true}).click();
+    await expect(client.getByRole('button',{name:'Disable offline access',exact:true})).toBeVisible();
+    expect(await metadata()).toEqual(['authorization_code','refresh_token']);
+    expect((await (await fixtureFetch(primary+'/.well-known/openid-configuration')).json()).grant_types_supported)
+      .toEqual(['authorization_code']);
+    await register('Independent Sample reader','independent',true);
+
+    await connect(first,scope,{client:'offline',offline:'1'});
+    await signInForConsent(first,email);
+    await expect(first.getByRole('checkbox',{name:offlineConsent,exact:true})).not.toBeChecked();
+    await allow(first);
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'no_refresh_token'}});
+    expect((await call(first)).status).toBe(200);
+
+    await approveOffline(first,'offline',bothScopes);
+    await first.goto(primary+'/account');
+    await expect(first.getByText(/while you are away until/)).toBeVisible();
+    await expect(first.getByText(bothScopes.replace(' ',' · '),{exact:true})).toBeVisible();
+    await first.getByRole('button',{name:'Sign out of this project'}).click();
+    await expect(first).toHaveURL(primary+'/login');
+    await first.goto(rp+'/mcp-client');
+    // Join by the connection id. Its deadline must survive every rotation unchanged.
+    const binding=" FROM mcp_refresh_families f JOIN mcp_grants g ON (g.project_id,g.id)=(f.project_id,f.grant_id) WHERE g.client_id='"+id+"'";
+    const deadline=ageRecords('SELECT f.expires_at'+binding);
+    const lifetime=Number(ageRecords("SELECT extract(epoch FROM (f.expires_at-clock_timestamp()))::integer"+binding));
+    expect(lifetime).toBeGreaterThan(2591940);
+    expect(lifetime).toBeLessThanOrEqual(2592000);
+    ageRecords("UPDATE mcp_tokens t SET expires_at=clock_timestamp()-interval '1 second' FROM mcp_grants g WHERE (g.project_id,g.id)=(t.project_id,t.grant_id) AND g.client_id='"+id+"'");
+    expect((await call(first)).status).toBe(401);
+    expect(await refresh(first,{mode:'wrong-resource'})).toMatchObject({status:400,body:{error:'invalid_target'}});
+    expect(await refresh(first,{mode:'wrong-client'})).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect(await refresh(first)).toMatchObject({status:200,body:{scope:bothScopes,expires_in:300}});
+    expect(ageRecords('SELECT f.expires_at'+binding)).toBe(deadline);
+    expect((await call(first)).status).toBe(200);
+
+    await summarySource.getByRole('button',{name:'Remove resource permission',exact:true}).click();
+    await expect(summarySource).toHaveCount(0);
+    await applyPermission(region,email,'sample.summary');
+    await expect(summarySource).toBeVisible();
+    expect(await refresh(first,{scope:'sample.summary'})).toMatchObject({status:400,body:{error:'invalid_scope'}});
+    expect(await refresh(first)).toMatchObject({status:200,body:{scope}});
+    expect((await call(first,'?tool=summary')).status).toBe(403);
+
+    await connect(independent,scope,{client:'independent',offline:'1'});
+    await signInForConsent(independent,email);
+    await independent.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
+    await allow(independent,true);
+    const race=await refresh(first,{mode:'race'});
+    expect(race.body.map(result=>result.status).sort()).toEqual([200,400]);
+    expect(race.body).toContainEqual(expect.objectContaining({status:400,error:'invalid_grant'}));
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect((await call(first)).status).toBe(401);
+    expect(await refresh(independent)).toMatchObject({status:200,body:{scope}});
+    expect((await call(independent)).status).toBe(200);
+
+    await connect(first,scope,{client:'offline',offline:'1'});
+    await signInForConsent(first,email);
+    await first.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
+    await allow(first,true);
+    await first.goto(primary+'/account');
+    const connection=first.getByRole('listitem').filter({has:first.getByRole('heading',{name:'Offline Sample reader',exact:true})});
+    await connection.getByRole('button',{name:'Disconnect',exact:true}).click();
+    await expect(connection).toHaveCount(0);
+    await first.goto(rp+'/mcp-client');
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect(await refresh(independent)).toMatchObject({status:200,body:{scope}});
+
+    await approveOffline(first,'offline');
+    const readSource=region.getByRole('listitem').filter({hasText:'Member '+email}).filter({hasText:'sample.read'});
+    const [duringRemoval]=await Promise.all([
+      refresh(first),readSource.getByRole('button',{name:'Remove resource permission',exact:true}).click(),
+    ]);
+    expect([200,400]).toContain(duringRemoval.status);
+    await expect(readSource).toHaveCount(0);
+    await applyPermission(region,email);
+    await expect(readSource).toBeVisible();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect((await call(first)).status).toBe(401);
+
+    await approveOffline(first,'offline');
+    await client.getByRole('checkbox',{name:/Disconnect existing offline grants/}).check();
+    await client.getByRole('button',{name:'Disable offline access',exact:true}).click();
+    await expect(client.getByRole('button',{name:'Allow offline requests',exact:true})).toBeVisible();
+    await client.getByRole('button',{name:'Allow offline requests',exact:true}).click();
+    await expect(client.getByRole('button',{name:'Disable offline access',exact:true})).toBeVisible();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    await approveOffline(first,'offline');
+    expect(await first.evaluate(async()=> (await fetch('/mcp-client/revoke?type=refresh',{method:'POST'})).status)).toBe(200);
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect((await call(first)).status).toBe(401);
+
+    await approveOffline(first,'offline');
+    const adjustDeadline=seconds=>ageRecords("UPDATE mcp_refresh_families f SET expires_at=clock_timestamp()+make_interval(secs=>"+seconds+
+      ") FROM mcp_grants g WHERE (g.project_id,g.id)=(f.project_id,f.grant_id) AND g.client_id='"+id+"'");
+    adjustDeadline(45);
+    const nearExpiry=await refresh(first);
+    expect(nearExpiry.status).toBe(200);
+    expect(nearExpiry.body.expires_in).toBeGreaterThan(0);
+    expect(nearExpiry.body.expires_in).toBeLessThanOrEqual(45);
+    adjustDeadline(-1);
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+
+    await approveOffline(first,'offline');
+    await client.getByRole('checkbox',{name:/Disconnect existing grants for this client/}).check();
+    await client.getByRole('button',{name:'Disable MCP client',exact:true}).click();
+    await client.getByRole('button',{name:'Enable MCP client',exact:true}).click();
+    await expect(client.getByRole('button',{name:'Disable MCP client',exact:true})).toBeVisible();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+
+    await approveOffline(first,'offline');
+    await region.getByRole('checkbox',{name:/Disconnect existing grants for this resource/}).check();
+    await region.getByRole('button',{name:'Disable resource',exact:true}).click();
+    await expect(region.getByRole('button',{name:'Enable resource',exact:true})).toBeVisible();
+    expect(await metadata()).toEqual(['authorization_code']);
+    await region.getByRole('button',{name:'Enable resource',exact:true}).click();
+    await expect(region.getByRole('button',{name:'Disable resource',exact:true})).toBeVisible();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+
+    await approveOffline(first,'offline');
+    await owner.getByRole('button',{name:'Overview',exact:true}).click();
+    await owner.getByRole('checkbox',{name:/Pause sign-in/}).check();
+    await owner.getByRole('button',{name:'Pause login domain',exact:true}).click();
+    await expect(owner.getByText('Paused',{exact:true})).toBeVisible();
+    expect((await refresh(first)).status).toBe(404);
+    await owner.getByRole('button',{name:'Start same-domain review',exact:true}).click();
+    await owner.getByLabel('Probe response',{exact:true}).fill(await (await fixtureFetch(primary+'/.well-known/signstead-domain-verify')).text());
+    await owner.getByRole('button',{name:'Confirm and resume',exact:true}).click();
+    await expect(owner.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+
+    await connect(first,scope,{client:'offline',offline:'1'});
+    await signInForConsent(first,email);
+    await first.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
+    await allow(first,true);
+    await owner.getByRole('button',{name:'Members & invites',exact:true}).click();
+    const member=owner.getByRole('listitem').filter({has:owner.getByText(email,{exact:true})});
+    await member.getByText('Recover account',{exact:true}).click();
+    await member.getByRole('checkbox',{name:'Revoke existing passkeys and sessions now',exact:true}).check();
+    await member.getByRole('button',{name:'Create recovery link',exact:true}).click();
+    const recovery=owner.getByRole('dialog');
+    await expect(recovery.getByText('Existing passkeys and sessions were revoked immediately.',{exact:true})).toBeVisible();
+    await recovery.getByRole('button',{name:'Done',exact:true}).click();
+    expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
+    expect((await call(first)).status).toBe(401);
+  } finally {
+    await first.context().close();
+    await independent.context().close();
   }
 }
 

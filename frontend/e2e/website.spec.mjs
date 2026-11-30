@@ -18,8 +18,9 @@ const account = async page => JSON.parse(await page.locator('body').innerText())
 
 function ageRecords(sql) {
   const pg = process.env.PG_BIN ?? Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
-  const result = Bun.spawnSync([pg + '/psql',process.env.DATABASE_URL,'-v','ON_ERROR_STOP=1','-c',sql]);
+  const result = Bun.spawnSync([pg + '/psql',process.env.DATABASE_URL,'-v','ON_ERROR_STOP=1','-At','-c',sql]);
   expect(result.exitCode).toBe(0);
+  return result.stdout.toString().trim();
 }
 
 async function activate(page, name, issuer) {
@@ -568,7 +569,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
     expectedAccount:{...original,note:'saved market observation'}});
   await exercisePasskeyReview({owner:page,browser,email,memberPassword});
-  await exerciseMcp({owner:page,browser,email,memberPassword,websiteAccess:activeB.access});
+  await exerciseMcp({owner:page,browser,email,memberPassword,websiteAccess:activeB.access,ageRecords});
   await page.getByRole('button',{name:'Second',exact:true}).click();
   await page.getByRole('button',{name:'Overview'}).click();
   await page.getByLabel('Confirm this change').check();
