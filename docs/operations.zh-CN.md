@@ -137,12 +137,14 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 恢复步骤：
 
 1. 记录备份时间与故障发生时间之间的间隔。保持公网入口关闭，停止该恢复数据库对应的所有 Signstead 进程。使用独立的 PostgreSQL 实例和新建数据库，并在隔离配置目录中运行匹配版本的 Signstead。
-2. 在装有 Bash、匹配版本的 `signstead` 可执行文件（位于 `PATH` 或通过 `SIGNSTEAD_BIN` 指定）、PostgreSQL 客户端工具（`psql`、`createdb`、`pg_restore`）、GPG、`mktemp` 与 `rm` 的宿主机上（运行容器内不含这些宿主机恢复工具），指向隔离 PostgreSQL 实例中的**新建**数据库。导出 `PGHOST`、`PGPORT`、`PGDATABASE` 和 `PGUSER`（应用登录角色）。维护角色（`RESTORE_ADMIN_ROLE`）必须能连接 `postgres` 库、创建属主为 `PGUSER` 的数据库，并在 PostgreSQL 16+ 上能够 `SET ROLE` 到 `PGUSER`。
+2. 在装有 Bash、匹配版本的 `signstead` 可执行文件（位于 `PATH` 或通过 `SIGNSTEAD_BIN` 导出绝对路径）、PostgreSQL 客户端工具（`psql`、`createdb`、`pg_restore`）、GPG、`mktemp` 与 `rm` 的宿主机上（运行容器内不含这些宿主机恢复工具），从匹配版本的源码或发行根目录运行（或在隔离目录中使用 `scripts/restore-database.sh` 的绝对路径），指向隔离 PostgreSQL 实例中的**新建**数据库。维护角色（`RESTORE_ADMIN_ROLE`）必须能连接 `postgres` 库、创建属主为 `PGUSER` 的数据库，并在 PostgreSQL 16+ 上能够 `SET ROLE` 到 `PGUSER`。
 
-   - **TCP**：设置 `PGSSLMODE=verify-full`、`PGSSLROOTCERT`（指向可读 PEM CA 文件）、`PGHOST`（证书匹配的主机名或 IP），以及 `PGPASSFILE`（权限 `0600` 的私有常规文件，LF 换行，字面 `:` 或 `\` 用 `\` 转义），包含 `RESTORE_ADMIN_ROLE` 在 `postgres` 库和 `PGUSER` 在 `PGDATABASE` 库的条目。
-   - **Unix 套接字**：将 `PGHOST` 设为绝对路径的套接字目录、`PGSSLMODE=disable`（或不设），使用本机 peer 或 trust 认证，并取消设置 `PGPASSFILE` 和 `PGSSLROOTCERT`。
+   在当前 shell 中赋值 `BACKUP_FILE` 和 `RESTORE_ADMIN_ROLE`，并导出以下变量使子进程可见：
 
-   将 `TMPDIR` 设为有足够空间容纳单个解密归档的私有受保护文件系统。恢复脚本会先将归档解密到私有临时目录并验证 `pg_restore` 可读取其清单，确认后再建库导入，并在正常退出或捕获信号时删除明文（强杀或宿主机崩溃可能遗留该私有临时目录）。
+   - **TCP**：执行 `export PGHOST PGPORT PGDATABASE PGUSER PGSSLMODE=verify-full PGSSLROOTCERT PGPASSFILE TMPDIR`（如未在 `PATH` 中，另行 `export SIGNSTEAD_BIN`）。`PGSSLROOTCERT` 须为可读 PEM CA 文件，`PGHOST` 为证书匹配的主机名或 IP，`PGPASSFILE` 为专用私有常规文件（权限 `0600`，LF 换行，字面 `:` 或 `\` 用 `\` 转义），仅包含 `RESTORE_ADMIN_ROLE` 在 `postgres` 库和 `PGUSER` 在 `PGDATABASE` 库的精确条目（避免通配行）。
+   - **Unix 套接字**：执行 `export PGHOST PGPORT PGDATABASE PGUSER TMPDIR`，将 `PGHOST` 设为绝对路径的套接字目录、`export PGSSLMODE=disable`（或不设），并 `unset PGPASSFILE PGSSLROOTCERT`，使用本机 peer 或 trust 认证。
+
+   `TMPDIR` 须位于有足够空间容纳单个解密归档的私有受保护文件系统。恢复脚本会先将归档解密到私有临时目录并验证 `pg_restore` 可读取其清单，确认后再建库导入，并在正常退出或捕获信号时删除明文（强杀或宿主机崩溃可能遗留该私有临时目录）。
 
    取消设置 `DATABASE_URL` 与 `DATABASE_URL_FILE`（`--pg-env` 模式下 Signstead 会跳过 `.env`，并拒绝 `PGHOSTADDR`、`PGSERVICE`、`PGPASSWORD`、`PGCHANNELBINDING` 等不受支持的覆盖变量），然后在同一目标环境中执行恢复、迁移与运行时撤销：
 
@@ -156,15 +158,15 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
    )
    ```
 
-   目标库若已存在会直接停止建库。如果建库后应用认证或 `pg_restore` 失败，可能会遗留空库或部分状态——保持公网入口关闭、排查原因，并在重新开始时改用新的目标库名。`signstead --pg-env recovery revoke-runtime` 作用于整个选定数据库：它会清除恢复库中的 Signstead 会话、通行密钥流程状态、OIDC 请求、授权码与访问令牌、MCP 请求、授权同意记录、MCP 授权码、访问令牌与刷新令牌以及待处理的认领和密码恢复凭据；撤销未接受的成员和管理员邀请（保留历史记录）；同时作废草稿或已暂停项目中待验证的 TXT 和 HTTPS 探测，释放草稿的临时域名预留，并保留已暂停项目的冻结域名、签发方和验证方式（即使备份中的证明尚未过期，也需从新的 TXT/探测步骤重新开始验证）。该命令会报告是否发生变更，并在实际变更时（包括仅域名变更）记录一条不含秘密数据的实例审计事件。如果失败或结果不确定，在所有 Signstead 进程保持停止的状态下重试；对已清理的数据库重试成功时会返回 `"changed":false`。
+   目标库若已存在会直接停止建库。`scripts/restore-database.sh` 会创建新库；如果 `pg_restore` 在单事务中失败，本次归档导入会整体回滚，新建库本身保留（若连接中断导致提交结果不明，保持公网入口关闭并核实）。如需从头恢复，改用新的目标库名。`signstead --pg-env recovery revoke-runtime` 作用于整个选定数据库：它会清除恢复库中的 Signstead 会话、通行密钥流程状态、OIDC 请求、授权码与访问令牌、MCP 请求、授权同意记录、MCP 授权码、访问令牌与刷新令牌以及待处理的认领和密码恢复凭据；撤销未接受的成员和管理员邀请（保留历史记录）；同时作废草稿或已暂停项目中待验证的 TXT 和 HTTPS 探测，释放草稿的临时域名预留，并保留已暂停项目的冻结域名、签发方和验证方式（即使备份中的证明尚未过期，也需从新的 TXT/探测步骤重新开始验证）。该命令会报告是否发生变更，并在实际变更时（包括仅域名变更）记录一条不含秘密数据的实例审计事件。如果失败或结果不确定，在所有 Signstead 进程保持停止的状态下重试；对已清理的数据库重试成功时会返回 `"changed":false`。
 
-   如需重置已有实例管理员密码，在清理完成后于同一 `--pg-env` 目标环境（并导出隔离的 `SIGNSTEAD_ADMIN_HOST`）中交互执行：
+   仅在上述恢复、迁移和撤销块整体成功后，如需重置已有实例管理员密码，在同一 `--pg-env` 目标环境中导出隔离的 `SIGNSTEAD_ADMIN_HOST` 并设置 `ADMIN_EMAIL` 后交互执行（不要捕获输出，在 30 分钟内通过隔离 HTTPS 入口使用链接）：
 
    ```sh
    "${SIGNSTEAD_BIN:-signstead}" --pg-env recovery reset-console "$ADMIN_EMAIL"
    ```
 
-3. 通过 `SIGNSTEAD_KEK_DIR` 或原始版本 1 的 `SIGNSTEAD_KEK_FILE` 以只读方式挂载匹配的 KEK（见[使用新 KEK 版本重加密存储](#使用新-kek-版本重加密存储)），导出 `SIGNSTEAD_ADMIN_HOST`、`SIGNSTEAD_PROJECT_HOSTS`、已配置的 `SIGNSTEAD_DOMAIN_DNS`（若构建后的前端不在 `frontend/dist`，另设 `SIGNSTEAD_UI_DIR`），并在**同一 `--pg-env` 目标环境**下于未占用的回环端口启动 Signstead：
+3. 导出匹配的 KEK 路径（`SIGNSTEAD_KEK_DIR` 或原始版本 1 的 `SIGNSTEAD_KEK_FILE`，见[使用新 KEK 版本重加密存储](#使用新-kek-版本重加密存储)）、`SIGNSTEAD_ADMIN_HOST`、`SIGNSTEAD_PROJECT_HOSTS`、已配置的 `SIGNSTEAD_DOMAIN_DNS`（若构建后的前端不在 `frontend/dist`，另行导出 `SIGNSTEAD_UI_DIR`），并在**同一 `--pg-env` 目标环境**下于未占用的回环端口启动 Signstead：
 
    ```sh
    SIGNSTEAD_ADMIN_LISTEN=127.0.0.1:18080 SIGNSTEAD_AUTH_LISTEN=127.0.0.1:18081 \
@@ -173,7 +175,7 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 
    在另一个终端运行 `curl --fail http://127.0.0.1:18082/readyz`（Compose 部署见[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)）。验证保留的签发方和 JWKS，并通过使用原始确切主机名的私有 HTTPS 路由检查控制台与成员登录、OIDC 和 MCP。
 
-4. 核对备份之后发生的变更：管理员角色、项目成员与权限、已停用账号、密码与通行密钥变更，以及轮换或吊销过的长效客户端、资源或签名密钥；无法核实的凭据或账号先锁定或重置。逐一核查各登录域名的当前控制权、最近的域名绑定与永久退役决定、DNS、TLS、HTTPS 路由和 CDN 映射，替换过期的待验证 DNS 质询，并在核实接收人后重新签发所需邀请和恢复链接。
+4. 核对备份之后发生的变更：管理员角色、项目成员与权限、已停用账号、密码与通行密钥变更，以及轮换或吊销过的长效客户端、资源或签名密钥；无法核实的凭据或账号先锁定或重置。逐一核查各登录域名的当前控制权、最近的域名绑定与永久退役决定、DNS、TLS、HTTPS 路由和 CDN 映射；对仍需激活或恢复的项目，按其验证方式重新完成所需 TXT 与 HTTPS 探测，并在核实接收人后重新签发所需邀请和恢复链接。
 5. 重新开放公网入口前，与各依赖方网站协调。网站会话和业务 API 密钥独立于 Signstead，已签发的 ID 令牌在过期前仍可能通过验证。用户需要重新建立 MCP 连接并再次授予同意。
 
 ## 审计事件与保留策略
