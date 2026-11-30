@@ -157,7 +157,7 @@ compose=(docker compose -f compose.yaml -f compose.kek-dir.yaml)
 "${compose[@]}" up -d --no-deps --force-recreate signstead
 ```
 
-Run the internal health checks from the install section using `"${compose[@]}" exec -T` in place of `docker compose exec -T`. Verify a fresh website sign-in. With the original version already backed up offline, stop Signstead, remove `secrets/kek/1.key`, recreate the service again with the override, and repeat the checks with only version 2 available. Include the override in subsequent Compose starts. A plain container restart keeps the old environment and mounts.
+Run the internal health checks from the install section using `"${compose[@]}" exec -T` in place of `docker compose exec -T`. Verify a fresh website sign-in. Keep version 1 offline for older backups and save version 2 for new backups. After checking both offline copies, stop Signstead and remove both `secrets/kek/1.key` and the original `secrets/signing_kek` from the deployment host. Leave `secrets/kek/2.key` in place, recreate the service with the override, and repeat the health and sign-in checks. Include the override in subsequent Compose starts. A plain container restart keeps the old environment and mounts.
 
 ### Restore an instance from backup
 

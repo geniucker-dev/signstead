@@ -6,10 +6,11 @@
 !migrations
 !migrations/**
 !frontend
+frontend/**
 !frontend/package.json
 !frontend/bun.lock
 !frontend/*.html
-!frontend/*.ts
+!frontend/vite.config.ts
 !frontend/tsconfig.json
 !frontend/src
 !frontend/src/**
