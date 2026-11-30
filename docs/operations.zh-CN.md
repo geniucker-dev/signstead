@@ -157,7 +157,7 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 
    在当前 shell 中赋值 `BACKUP_FILE` 和 `RESTORE_ADMIN_ROLE`，并导出以下变量使子进程可见：
 
-   - **TCP**：执行 `export PGHOST PGPORT PGDATABASE PGUSER PGSSLMODE=verify-full PGSSLROOTCERT PGPASSFILE TMPDIR`（如未在 `PATH` 中，另行 `export SIGNSTEAD_BIN`）。`PGSSLROOTCERT` 须为可读 PEM CA 文件，`PGHOST` 为证书匹配的主机名或 IP，`PGPASSFILE` 为专用私有常规文件（权限 `0600`，LF 换行，字面 `:` 或 `\` 用 `\` 转义），仅包含 `RESTORE_ADMIN_ROLE` 在 `postgres` 库和 `PGUSER` 在 `PGDATABASE` 库的精确条目（避免通配行）。
+   - **TCP**：执行 `export PGHOST PGPORT PGDATABASE PGUSER PGSSLMODE=verify-full PGSSLROOTCERT PGPASSFILE TMPDIR`（如未在 `PATH` 中，另行 `export SIGNSTEAD_BIN`）。`PGSSLROOTCERT` 须为可读 PEM CA 文件，`PGHOST` 为证书匹配的主机名或 IP，`PGPASSFILE` 为专用私有常规文件（权限 `0600`，LF 换行，字面 `:` 或 `\` 用 `\` 转义），仅包含 `RESTORE_ADMIN_ROLE` 在 `postgres` 库和 `PGUSER` 在 `PGDATABASE` 库的精确条目（避免通配行）。本次 TCP 恢复中，libpq 工具、`signstead --pg-env` 命令以及后续 `serve` 新建连接均只信任 `PGSSLROOTCERT` 文件内的 CA，并校验 `PGHOST`。
    - **Unix 套接字**：执行 `export PGHOST PGPORT PGDATABASE PGUSER TMPDIR`，将 `PGHOST` 设为绝对路径的套接字目录、`export PGSSLMODE=disable`（或不设），并 `unset PGPASSFILE PGSSLROOTCERT`，使用本机 peer 或 trust 认证。
 
    `TMPDIR` 须位于有足够空间容纳单个解密归档的私有受保护文件系统。恢复脚本会先将归档解密到私有临时目录并验证 `pg_restore` 可读取其清单，确认后再建库导入，并在正常退出或捕获信号时删除明文（强杀或宿主机崩溃可能遗留该私有临时目录）。

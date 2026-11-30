@@ -33,3 +33,5 @@ Run each suite in its own invocation so it claims a fresh instance. Each invocat
 ## Third-party notices
 
 Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) under MPL-2.0. Release source for the library and related WebAuthn crates is available from [upstream](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d). The transitive [crypto-glue 0.2.3 source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) is the unmodified release pinned in `Cargo.lock` and is licensed under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The selected RustCrypto backend uses the existing Rust image.
+
+Signstead also includes modified copies of SQLx 0.8.6 ([`sqlx-core`](vendor/sqlx-core-0.8.6) and [`sqlx-postgres`](vendor/sqlx-postgres-0.8.6)) under `MIT OR Apache-2.0` (either license applies), with upstream archive checksums recorded in [`patches/sqlx-0.8.6.sha256`](patches/sqlx-0.8.6.sha256). Maintainers can verify the vendored tree against cached crates with [`tests/check-sqlx-vendor.sh`](tests/check-sqlx-vendor.sh).

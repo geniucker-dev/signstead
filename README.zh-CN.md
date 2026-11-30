@@ -33,3 +33,5 @@ done
 ## 第三方许可
 
 Signstead 使用基于 MPL-2.0 许可的 [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2)。该库及相关 WebAuthn crate 的发布源码位于 [上游仓库](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d)。传递依赖 [crypto-glue 0.2.3 源码包](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) 为 `Cargo.lock` 中固定的未修改版本，采用 [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/) 许可。所选 RustCrypto 后端使用现有的 Rust 镜像。
+
+Signstead 还包含基于 `MIT OR Apache-2.0` 许可（可任选其一）修改的 SQLx 0.8.6 crate 副本（[`sqlx-core`](vendor/sqlx-core-0.8.6) 与 [`sqlx-postgres`](vendor/sqlx-postgres-0.8.6)），上游归档校验和记录在 [`patches/sqlx-0.8.6.sha256`](patches/sqlx-0.8.6.sha256)。维护者可使用 [`tests/check-sqlx-vendor.sh`](tests/check-sqlx-vendor.sh) 对照本地缓存 crate 复核该目录。
