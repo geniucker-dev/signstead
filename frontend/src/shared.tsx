@@ -16,12 +16,16 @@ async function send<T>(path:string, body:unknown, refresh:boolean): Promise<T> {
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';
-    if (refresh && code === 'csrf_expired' && path.startsWith('/api/console/')) {
-      await init('/api/console/csrf');
-      if (path === '/api/console/login' || path === '/api/console/admin-invite' || path === '/api/console/recovery/preview') return send<T>(path, body, false);
+    const console = path.startsWith('/api/console/');
+    const project = path.startsWith('/api/project/');
+    if (refresh && code === 'csrf_expired' && (console || project)) {
+      await init(console ? '/api/console/csrf' : '/api/project/csrf');
+      if (path === '/api/console/login' || path === '/api/console/admin-invite'
+        || path === '/api/console/recovery/preview' || path === '/api/project/invite'
+        || path === '/api/project/recover') return send<T>(path, body, false);
       throw new ApiError(response.status, 'csrf_refreshed');
     }
-    if (path.startsWith('/api/console/') && ['authentication_required','recent_login_required'].includes(code)) {
+    if (console && ['authentication_required','recent_login_required'].includes(code)) {
       window.dispatchEvent(new CustomEvent('signstead-console-auth',{ detail:code }));
     }
     throw new ApiError(response.status, code);

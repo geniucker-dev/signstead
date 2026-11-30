@@ -83,6 +83,87 @@ async function fillNew(page,password) {
   await page.getByLabel('Confirm new password',{exact:true}).fill(password);
 }
 
+async function exerciseProjectCsrf({page,browser,path,first}) {
+  const context=await browser.newContext();
+  const target=await context.newPage();
+  const refreshed=target.getByRole('alert').filter({hasText:'This form was refreshed'});
+  const clearCsrf=()=>context.clearCookies({name:'__Host-signstead-csrf'});
+  const recipient='csrf-invite@example.test';
+  const recoveryPassword='synthetic password after CSRF recovery';
+  const posts=(tab,endpoint)=>{
+    const statuses=[];
+    tab.on('response',response=>{
+      if(new URL(response.url()).pathname===projectApi+endpoint && response.request().method()==='POST'){
+        statuses.push(response.status());
+      }
+    });
+    return statuses;
+  };
+  async function openWithStalePreview(url,endpoint) {
+    await clearCsrf();
+    const statuses=posts(target,endpoint);
+    await target.route('**/api/project/csrf',async route=>{
+      // A second real CSRF context changes the cookie between initialization
+      // and the preview's POST, while the form retains the first response body.
+      const original=await fixtureFetch(primary+projectApi+'/csrf');
+      const other=await fixtureFetch(primary+projectApi+'/csrf');
+      await route.fulfill({status:original.status,contentType:'application/json',
+        headers:{'set-cookie':other.headers.get('set-cookie')},body:await original.text()});
+    },{times:1});
+    await target.goto(url);
+    await expect.poll(()=>statuses).toEqual([403,200]);
+    expect(new URL(target.url()).hash).toBe('');
+  }
+  async function retryExplicitly(password,label,endpoint) {
+    const statuses=posts(target,endpoint);
+    const field=target.getByLabel('New password',{exact:true});
+    await field.fill(password);
+    await clearCsrf();
+    await target.getByRole('button',{name:label,exact:true}).click();
+    await expect(refreshed).toBeVisible();
+    expect(statuses).toEqual([403]);
+    await expect(field).toHaveValue(password);
+    expect(new URL(target.url()).hash).toBe('');
+    await target.getByRole('button',{name:label,exact:true}).click();
+    await expect(target).toHaveURL(primary+'/account');
+    expect(statuses).toEqual([403,204]);
+  }
+  try {
+    const invitation=await ok(page,path+'/invite',{email:recipient});
+    await openWithStalePreview(invitation.url,'/invite');
+    await retryExplicitly(oldPassword,'Accept invitation','/invite/accept');
+    expect((await ok(target,projectApi+'/account')).email).toBe(recipient);
+
+    const recovery=await ok(page,path+'/recover',{user:first.id});
+    await openWithStalePreview(recovery.url,'/recover');
+    await retryExplicitly(recoveryPassword,'Reset password','/recover/finish');
+    expect((await ok(target,projectApi+'/account')).id).toBe(first.id);
+    await target.goto(recovery.url);
+    await expect(target.getByRole('alert')).toContainText('This password recovery link expired or was already used.');
+    await expect(target.getByRole('button',{name:'Reset password',exact:true})).toHaveCount(0);
+
+    await target.goto(primary+'/login');
+    await target.getByLabel('Email',{exact:true}).fill(email);
+    await target.getByLabel('Password',{exact:true}).fill(recoveryPassword);
+    const statuses=posts(target,'/login');
+    await clearCsrf();
+    const other=await context.newPage();
+    await signIn(other,primary,otherEmail,oldPassword);
+    await target.getByRole('button',{name:'Sign in',exact:true}).click();
+    await expect(refreshed).toBeVisible();
+    expect(statuses).toEqual([403]);
+    expect((await ok(other,projectApi+'/account')).email).toBe(otherEmail);
+    await expect(target.getByLabel('Email',{exact:true})).toHaveValue(email);
+    await expect(target.getByLabel('Password',{exact:true})).toHaveValue(recoveryPassword);
+    await target.getByRole('button',{name:'Sign in',exact:true}).click();
+    await expect(target).toHaveURL(primary+'/account');
+    expect(statuses).toEqual([403,204]);
+    expect((await ok(other,projectApi+'/account')).id).toBe(first.id);
+  } finally {
+    await context.close();
+  }
+}
+
 test('personal session management and password changes preserve account and project boundaries',async({page,browser})=>{
   test.setTimeout(180_000);
   page.setDefaultTimeout(15_000);
@@ -257,6 +338,7 @@ test('personal session management and password changes preserve account and proj
     expect((await ok(page,consoleApi+'/passkeys')).account.id).toBe(consoleOwner);
     expect(sql(`SELECT count(*) FROM audit_events WHERE action='account.password_changed'
       AND ((project_id IS NOT NULL AND actor_id='${first.id}') OR (project_id IS NULL AND actor_id='${consoleOwner}'))`)).toBe('2');
+    await exerciseProjectCsrf({page,browser,path,first});
   } finally {
     await remote.context().close();
     await swapContext.close();
