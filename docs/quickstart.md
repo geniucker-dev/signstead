@@ -15,13 +15,13 @@ SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 
 Domains you manage yourself can be pre-confirmed in `SIGNSTEAD_PROJECT_HOSTS`. For domains provided by someone else, the person who controls DNS adds a project-specific TXT record to confirm binding. Both modes can be used at the same time, and both still finish with an HTTPS check. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
 
-Make sure Docker Compose (with `!reset`/`!override` and JSON config support), Bash, Python 3, OpenSSL, and `stat`, `ln`, `wc`, `cmp`, and `tr` are available on the host, then initialize the database credentials and key encryption key (KEK) once from the repository root:
+Make sure Docker Compose (with `!reset`/`!override` and JSON config support), Bash, OpenSSL, Python 3 (with `os.link` and `os.unlink`), GNU-compatible `stat -c`, `mkdir`, `chmod`, `cat`, `wc`, and `tr` are available on the host, then initialize the database credentials and key encryption key (KEK) once from the repository root:
 
 ```sh
 bash scripts/prepare-secrets.sh init
 ```
 
-Back up `secrets/signing_kek` offline alongside your recovery materials before starting the stack. Keep the `secrets` directory private; `init` rejects an existing `secrets` directory that is a symlink or has group/other permissions without modifying or writing files.
+Back up `secrets/signing_kek` offline alongside your recovery materials before starting the stack. Keep the `secrets` directory private; `init` rejects an existing `secrets` directory that is a symlink or has group/other permissions without modifying or writing files. If an interrupted run leaves `secrets/database_url.new` or `secrets/signing_kek.new`, `init` stops without changing files; when no preparation process is running, remove a pending path only if it is confirmed to be a hard link to the regular published file (keep any unconfirmed file for inspection) and retry `init`.
 
 After initialization succeeds and the offline backup is saved, start the services:
 

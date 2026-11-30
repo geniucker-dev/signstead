@@ -15,13 +15,13 @@ SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 
 部署者自己管理的域名可预先列入 `SIGNSTEAD_PROJECT_HOSTS` 直接确认；其他人提供的域名则由能修改 DNS 的人添加项目专属 TXT 记录来确认绑定。两种方式可同时使用，最后都需要完成 HTTPS 检查。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
 
-确认宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、Python 3、OpenSSL 以及 `stat`、`ln`、`wc`、`cmp`、`tr`，然后在仓库根目录初始化一次数据库凭据和密钥加密密钥（KEK）：
+确认宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、OpenSSL、Python 3（含 `os.link` 与 `os.unlink`）、GNU 兼容的 `stat -c` 以及 `mkdir`、`chmod`、`cat`、`wc`、`tr`，然后在仓库根目录初始化一次数据库凭据和密钥加密密钥（KEK）：
 
 ```sh
 bash scripts/prepare-secrets.sh init
 ```
 
-启动服务前，请先将 `secrets/signing_kek` 与恢复资料一起离线备份。保持 `secrets` 目录私密；如果已有的 `secrets` 目录是符号链接或存在组/其他用户权限，`init` 会直接拒绝且不会修改权限或写入文件。
+启动服务前，请先将 `secrets/signing_kek` 与恢复资料一起离线备份。保持 `secrets` 目录私密；如果已有的 `secrets` 目录是符号链接或存在组/其他用户权限，`init` 会直接拒绝且不会修改权限或写入文件。如果上次中断遗留了 `secrets/database_url.new` 或 `secrets/signing_kek.new`，`init` 会停止且不改动文件；在确认没有并发准备进程后，仅当确认该暂存路径是指向对应正式常规文件的硬链接时才可按确切路径删除并重试（保留任何无法确认的文件供核对）。
 
 初始化成功并完成离线备份后，再启动服务：
 
