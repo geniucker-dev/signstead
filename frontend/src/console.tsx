@@ -1,3 +1,4 @@
+import { ConfirmPasskey, PasskeyLogin, PasskeySettings } from './passkeys';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
 import { Administrators, AdministratorLink } from './console_administrators';
 import { useEffect, useRef, useState } from 'react';
@@ -14,7 +15,7 @@ type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
 type Details = { domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { url: string } | { id: string; secret: string };
+type Credential = { url: string; recovery?: boolean } | { id: string; secret: string };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -23,6 +24,7 @@ type PendingDelivery = {
   groups?: string[];
 };
 type Section = 'overview'|'members'|'groups'|'websites'|'audit';
+const securityPage = location.pathname === '/console/security';
 const claimPage = location.pathname.endsWith('/claim');
 const base = '/api/console';
 
@@ -108,7 +110,7 @@ function Console() {
   useEffect(() => {
     function authRequired(event: Event) {
       const code = (event as CustomEvent<string>).detail;
-      if (code === 'recent_login_required' && listing) {
+      if (code === 'recent_login_required' && listing && !securityPage) {
         setReauthenticated(false);
         setReauthenticate(true);
       } else if (code === 'authentication_required' && listing) {
@@ -226,7 +228,7 @@ function Console() {
     setDelivery(undefined);
   }
 
-  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients', body: unknown, groups?: string[]) {
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients' | '/recover', body: unknown, groups?: string[]) {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
     deliveryProject.current = project.id;
@@ -248,7 +250,7 @@ function Console() {
       if (action === '/clients') {
         setTokenAuthMethod('client_secret_basic');
         setWebsiteFormVersion(version => version + 1);
-      } else {
+      } else if (action === '/invite') {
         setInviteFormVersion(version => version + 1);
       }
     } catch (error) {
@@ -326,17 +328,23 @@ function Console() {
     {!ready && !error && <main className="center"><p role="status">{t('Loading…','加载中…')}</p></main>}
     {ready && !listing && <main className="center"><section className="panel auth-panel">
       <h1>{claimPage ? t('Claim Signstead','认领 Signstead') : t('Sign in to the console','登录管理控制台')}</h1>
+      {!claimPage && <PasskeyLogin base={base} zh={zh} done={()=>location.assign(securityPage?'/console/security':'/console')}/>}
       <Form zh={zh} submit={claimPage ? t('Create administrator','创建管理员') : t('Sign in','登录')}
         action={async fields => {
           await api(base + (claimPage ? '/claim' : '/login'), claimPage ? {...fields, token: claimToken} : fields);
-          location.assign('/console');
+          location.assign(securityPage?'/console/security':'/console');
         }}>
         <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
         <Field name="password" type="password" label={t('Password','密码')}
           autocomplete={claimPage ? 'new-password' : 'current-password'} minLength={claimPage ? 12 : undefined}/>
       </Form>
     </section></main>}
-    {listing && reauthenticate && <section className="panel">
+    {listing && securityPage && <main className="center"><section className="panel auth-panel">
+      <h1>{t('Account security','账号安全')}</h1>
+      <a href="/console">{t('Back to projects','返回项目')}</a>
+      <PasskeySettings key={listing.email} base={base} zh={zh}/>
+    </section></main>}
+    {listing && !securityPage && reauthenticate && <section className="panel">
       <h2>{t('Confirm your password','确认密码')}</h2>
       <p>{t('Confirm your password to continue with this change.','请确认密码后继续此操作。')}</p>
       <Form zh={zh} submit={t('Confirm password','确认密码')} action={async fields => {
@@ -347,11 +355,17 @@ function Console() {
       }}>
         <Field name="reauth-password" type="password" label={t('Current password','当前密码')} autocomplete="current-password"/>
       </Form>
+      <ConfirmPasskey base={base} zh={zh} done={()=>{
+        setReauthenticate(false);
+        setReauthenticated(true);
+        window.dispatchEvent(new Event('signstead-console-reauthenticated'));
+      }}/>
     </section>}
     {listing && reauthenticated && <p className="banner" role="status">{t('Password confirmed. Retry the change.','密码已确认，请重试操作。')}</p>}
-    {listing && <div className="workspace">
+    {listing && !securityPage && <div className="workspace">
       <aside>
         <nav aria-label={t('Console navigation','控制台导航')}>
+          {!(delivery || adminDelivery) && <a className="nav-button" href="/console/security">{t('Account security','账号安全')}</a>}
           <button className="nav-button" aria-current={!selected && !showAdministrators ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => {
             if (deliveryLocked.current) return;
             setShowAdministrators(false);
@@ -421,10 +435,21 @@ function Console() {
             <section className="panel"><h2>{t('Members','成员')}</h2>
               {!details.members.length && <p>{t('No members yet.','尚无成员。')}</p>}
               <ul className="rows">{details.members.map(member => <li key={member.id}>
-                {member.email}
+                <span>{member.email}</span>
                 {details.groups.filter(group => group.member_ids.includes(member.id)).map(group => (
                   <span className="member-group" key={group.id}> · {group.name}</span>
                 ))}
+                {project.state === 'active' && <details>
+                  <summary>{t('Recover account','恢复账号')}</summary>
+                  <p>{t('Verify the member’s identity before sending a recovery link privately.',
+                    '请先核实成员身份，再私下发送恢复链接。')}</p>
+                  <Form zh={zh} secondary submit={t('Create recovery link','创建恢复链接')} action={fields=>
+                    prepareDelivery(project,member.email,'/recover',{user:member.id,revoke_passkeys:fields.revocation==='on'})}>
+                    <label className="check"><input type="checkbox" name="revocation"/>
+                      {t('Revoke existing passkeys and sessions now','立即吊销现有通行密钥及会话')}
+                    </label>
+                  </Form>
+                </details>}
               </li>)}</ul>
             </section>
             {project.state === 'active' && <section className="panel"><h2>{t('Invite a member','邀请成员')}</h2>
@@ -565,7 +590,7 @@ function Console() {
         </>}
       </main>
     </div>}
-    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? t('Member invitation','成员邀请') : t('Client credentials','客户端凭据')}
+    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : t('Client credentials','客户端凭据')}
       close={closeDelivery} closeLabel={t('Done','完成')}>
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
@@ -573,8 +598,10 @@ function Console() {
         <dt>{'url' in credential ? t('Recipient','收件人') : t('Website','网站')}</dt><dd>{delivery.target}</dd>
         {delivery.groups && delivery.groups.length > 0 && <><dt>{t('Initial groups','初始用户组')}</dt><dd>{delivery.groups.join(' · ')}</dd></>}
       </dl>
-      {'url' in credential ? <><p>{t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
-        <CopyCredential zh={zh} label={t('Invitation link','邀请链接')} value={credential.url}/></>
+      {'url' in credential ? <><p>{credential.recovery
+          ? t('Send this single-use link privately. It expires in 30 minutes.','请私下发送此单次链接，有效期为 30 分钟。')
+          : t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
+        <CopyCredential zh={zh} label={credential.recovery?t('Recovery link','恢复链接'):t('Invitation link','邀请链接')} value={credential.url}/></>
         : <><p>{t('Copy the client secret now. It is shown once.','请立即复制客户端密钥，此密钥仅显示一次。')}</p>
           <dl><dt>{t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
           <CopyCredential zh={zh} label={t('Client secret','客户端密钥')} value={credential.secret}/></>}

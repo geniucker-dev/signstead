@@ -1,10 +1,13 @@
+import { PasskeyLogin, PasskeySettings } from './passkeys';
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
 
 const base = '/api/project';
 const invite = location.pathname === '/invite';
-const account = location.pathname === '/account';
+const recovery = location.pathname === '/recover';
+const securityPage = location.pathname === '/account/security';
+const account = location.pathname === '/account' || securityPage;
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
@@ -17,6 +20,7 @@ function Auth() {
   const [project, setProject] = useState('');
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
+  const [revokedPasskeys,setRevokedPasskeys] = useState(false);
   const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
   const [authorization, setAuthorization] = useState<Authorization>();
@@ -33,6 +37,12 @@ function Auth() {
         if (!current) return;
         setEmail(email);
         setInviteGroups(groups);
+      }
+      if (recovery) {
+        const result=await api<{email:string;revoke_passkeys:boolean}>(base+'/recover',{token});
+        if (!current) return;
+        setEmail(result.email);
+        setRevokedPasskeys(result.revoke_passkeys);
       }
       if (account) {
         try { setMember(await api<Account>(base + '/account')); }
@@ -56,7 +66,7 @@ function Auth() {
     <header className="top"><Brand/>{switcher}</header>
     <main className="center"><section className="panel auth-panel">
       {project && <p className="context">{project}</p>}
-      <h1>{failed ? t('Website sign-in unavailable','无法登录网站') : denied ? t('Website access required','需要网站访问权限') : invite ? t('Join this project','加入此项目') : account ? t('Your account','你的账号') : t('Sign in','登录')}</h1>
+      <h1>{failed ? t('Website sign-in unavailable','无法登录网站') : denied ? t('Website access required','需要网站访问权限') : invite ? t('Join this project','加入此项目') : recovery ? t('Reset your password','重设密码') : securityPage ? t('Account security','账号安全') : account ? t('Your account','你的账号') : t('Sign in','登录')}</h1>
       {Boolean(error) && <p className="error" role="alert">{message(error, zh)}</p>}
       {problem && <p role="alert">{problem === 'invalid-request'
         ? t('This website sign-in request is invalid. Return to the website and start again.', '此网站登录请求无效，请返回网站重新发起登录。')
@@ -72,12 +82,28 @@ function Auth() {
           <Field name="password" label={t('New password','新密码')} type="password" autocomplete="new-password" minLength={12}/>
         </Form>
       </>}
-      {ready && !account && !invite && !failed && (!authorization || authorization.status === 'login') && <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
+      {ready && recovery && <>
+        <p>{email}</p>
+        <p>{revokedPasskeys
+          ? t('Existing sessions and passkeys are revoked. You can add a new passkey after resetting your password.',
+              '原有会话和通行密钥已吊销。重设密码后可添加新通行密钥。')
+          : t('Resetting your password signs out existing sessions and keeps registered passkeys.',
+              '重设密码会退出现有会话，并保留已登记的通行密钥。')}</p>
+        <Form zh={zh} submit={t('Reset password','重设密码')} action={async fields=>{
+          await api(base+'/recover/finish',{token,password:fields.password});
+          location.assign('/account');
+        }}>
+          <Field name="password" label={t('New password','新密码')} type="password" autocomplete="new-password" minLength={12}/>
+        </Form>
+      </>}
+      {ready && !account && !invite && !recovery && !failed && (!authorization || authorization.status === 'login') && <>
+      <PasskeyLogin base={base} zh={zh} done={complete}/>
+      <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
         await api(base + '/login', fields); complete();
       }}>
         <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
         <Field name="password" type="password" label={t('Password','密码')} autocomplete="current-password"/>
-      </Form>}
+      </Form></>}
       {ready && !failed && authorization && <>
         {denied && <p>{t('The account', '账号')} <strong>{authorization.email}</strong> {t('does not have access to', '没有权限访问')} <strong>{authorization.client}</strong>{t('. Ask your project administrator for access.', '。请联系项目管理员开通权限。')}</p>}
         {authorization.status === 'ready' && <p>{t('Continue to', '继续前往')} <strong>{authorization.client}</strong></p>}
@@ -96,8 +122,10 @@ function Auth() {
           }
         }}/>
       </>}
-      {member && <>
+      {member && securityPage && <><p>{member.email}</p><a href="/account">{t('Back to your account','返回账号')}</a><PasskeySettings base={base} zh={zh}/></>}
+      {member && !securityPage && <>
         <p>{member.email}</p>
+        <p><a href="/account/security">{t('Account security','账号安全')}</a></p>
         <h2>{t('Assigned websites','已分配的网站')}</h2>
         {member.apps.length ? <ul className="rows">{member.apps.map(app => <li key={app.id}><a href={app.login_uri}>{app.name}</a></li>)}</ul>
           : <p>{t('There are no websites assigned to your account yet.','你的账号尚未获分配网站。')}</p>}

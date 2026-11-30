@@ -44,6 +44,7 @@ export const errorText: Record<string, [string, string]> = {
   csrf_refreshed: ['This form was refreshed. Review the change and submit again.', '表单已刷新，请核对变更后再次提交。'],
   invalid_admin_scope: ['Choose instance access or one or more projects that have not been retired.', '请选择实例管理权限，或选择一个或多个未退役项目。'],
   invalid_admin_invite: ['This administrator invitation expired, was revoked, or was already used.', '此管理员邀请已过期、已撤销或已使用。'],
+  invalid_member_recovery: ['This password recovery link expired or was already used.', '此密码恢复链接已过期或已使用。'],
   invalid_admin_recovery: ['This recovery link expired or was already used.', '此恢复链接已过期或已使用。'],
   admin_sign_in_to_accept: ['Sign in to your existing console account to accept this invitation.', '请登录现有控制台账号以接受邀请。'],
   admin_invite_wrong_account: ['Switch to the console account named on this invitation.', '请切换至此邀请指定的控制台账号。'],
@@ -61,6 +62,11 @@ export const errorText: Record<string, [string, string]> = {
   invalid_invite: ['This invitation has expired, was used, or is invalid.', '此邀请已过期、已使用或无效。'],
   invalid_email: ['Enter a valid email address.', '请输入有效的邮箱地址。'],
   invalid_name: ['Enter a name of up to 100 characters.', '请输入不超过 100 个字符的名称。'],
+  passkey_invalid: ['This passkey request expired or could not be verified. Try again.', '通行密钥请求已过期或无法验证，请重试。'],
+  passkey_missing: ['This account has no passkey for this sign-in address. Use your password.', '此账号在该登录地址没有通行密钥，请使用密码。'],
+  passkey_cancelled: ['The passkey operation did not complete. Try again or use your password.', '通行密钥操作未完成，请重试或使用密码。'],
+  passkey_duplicate: ['This authenticator already holds a passkey for this account.', '此验证器已保存此账号的通行密钥。'],
+  passkey_limit: ['You can keep up to eight passkeys for this sign-in address.', '此登录地址最多可保留八枚通行密钥。'],
   invalid_password: ['Use a password with at least 12 characters and at most 1024 bytes.', '密码至少 12 个字符，最多 1024 字节。'],
   invalid_website_url: ['Use an exact HTTPS URL without a fragment.', '请输入不含片段的精确 HTTPS URL。'],
   invalid_client: ['Confirm first-party trust and enter valid URLs on the same website origin.', '请确认一方应用信任，并输入同一网站来源下的有效网址。'],
@@ -111,11 +117,11 @@ export function useLanguage() {
 export function Brand() {
   return <div className="brand"><span className="brand-mark" aria-hidden="true">S</span>Signstead</div>;
 }
-export function Field({ name, label, type = 'text', autocomplete, minLength, initial }: {
-  name: string; label: string; type?: string; autocomplete?: string; minLength?: number; initial?: string;
+export function Field({ name, label, type = 'text', autocomplete, minLength, maxLength, initial }: {
+  name: string; label: string; type?: string; autocomplete?: string; minLength?: number; maxLength?: number; initial?: string;
 }) {
   return <div className="field"><Label.Root htmlFor={name}>{label}</Label.Root>
-    <input id={name} name={name} type={type} required autoComplete={autocomplete} minLength={minLength} defaultValue={initial}/>
+    <input id={name} name={name} type={type} required autoComplete={autocomplete} minLength={minLength} maxLength={maxLength} defaultValue={initial}/>
   </div>;
 }
 export function Form({ children, action, zh, submit, secondary = false, disabled = false }: {

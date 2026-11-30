@@ -3,7 +3,7 @@ mod domains;
 
 #[path = "console_admins.rs"]
 mod admins;
-pub use admins::issue_recovery;
+pub use admins::{authority_lock, issue_recovery};
 
 #[path = "console_groups.rs"]
 mod groups;
@@ -15,7 +15,7 @@ use axum::{
 };
 use security::{digest, token};
 
-const COOKIE: &str = "__Host-signstead-console";
+pub(crate) const COOKIE: &str = "__Host-signstead-console";
 pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candidate_host,
     domain_external,domain_verified,COALESCE(domain_expires_at>clock_timestamp(),false) AS domain_live,
     domain_expires_at::text AS domain_deadline FROM projects";
@@ -40,6 +40,10 @@ pub fn router() -> Router<App> {
             get(delivery_status),
         )
         .route("/api/console/projects/{id}/invite", post(invite))
+        .route(
+            "/api/console/projects/{id}/recover",
+            post(project_recovery::issue),
+        )
         .route("/api/console/projects/{id}/clients", post(client))
         .route("/api/console/projects/{id}/grant", post(grant))
 }
@@ -199,7 +203,11 @@ async fn reauthenticate(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn issue_session(mut tx: Tx<'_>, headers: &HeaderMap, id: Uuid) -> Result<Response> {
+pub(crate) async fn issue_session(
+    mut tx: Tx<'_>,
+    headers: &HeaderMap,
+    id: Uuid,
+) -> Result<Response> {
     clear_session(&mut tx, headers).await?;
     let value = token();
     sqlx::query("INSERT INTO console_sessions (digest,user_id) VALUES ($1,$2)")
@@ -240,7 +248,11 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
 const SESSION_VALID: &str = "s.user_id=u.id AND u.disabled_at IS NULL AND s.digest=$1
     AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '12 hours'";
 
-async fn actor(tx: &mut Tx<'_>, headers: &HeaderMap, recent: bool) -> Result<(Uuid, String)> {
+pub(crate) async fn actor(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    recent: bool,
+) -> Result<(Uuid, String)> {
     admins::authority_lock(tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
     let (id, email, fresh): (Uuid, String, bool) = sqlx::query_as(
@@ -425,7 +437,7 @@ fn label(raw: &str) -> Result<&str> {
     Ok(value)
 }
 
-async fn active_admin(
+pub(crate) async fn active_admin(
     app: &App,
     headers: &HeaderMap,
     id: Uuid,

@@ -1,0 +1,709 @@
+use crate::*;
+use axum::{Extension, routing::post};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
+use security::{digest, token};
+use sqlx::types::Json as Stored;
+use webauthn_rs::prelude::*;
+
+const MAX_KEYS: usize = 8;
+
+pub fn router(prefix: &str) -> Router<App> {
+    let routes = Router::new()
+        .route("/passkeys", get(list))
+        .route("/passkeys/register/start", post(register_start))
+        .route("/passkeys/register/finish", post(register_finish))
+        .route("/passkeys/assert/start", post(assert_start))
+        .route("/passkeys/assert/finish", post(assert_finish))
+        .route("/passkeys/change", post(change));
+    if prefix == "/api/project" {
+        Router::new().nest(
+            prefix,
+            routes.route("/reauthenticate", post(project_password)),
+        )
+    } else {
+        Router::new().nest(prefix, routes)
+    }
+}
+
+#[derive(Clone)]
+enum Scope {
+    Console,
+    Project(Project),
+}
+
+impl From<Option<Extension<Project>>> for Scope {
+    fn from(value: Option<Extension<Project>>) -> Self {
+        match value {
+            Some(Extension(project)) => Self::Project(project),
+            None => Self::Console,
+        }
+    }
+}
+
+impl Scope {
+    fn project(&self) -> Option<Uuid> {
+        match self {
+            Self::Console => None,
+            Self::Project(project) => Some(project.id),
+        }
+    }
+
+    fn id(&self) -> Uuid {
+        self.project().unwrap_or_else(Uuid::nil)
+    }
+
+    fn rp<'a>(&'a self, app: &'a App) -> Result<&'a str> {
+        match self {
+            Self::Console => Ok(&app.0.admin),
+            Self::Project(project) => project.host.as_deref().ok_or_else(Error::missing),
+        }
+    }
+
+    fn webauthn(&self, app: &App) -> Result<Webauthn> {
+        let rp = self.rp(app)?;
+        let origin = Url::parse(&format!("https://{rp}")).map_err(|_| Error::internal())?;
+        WebauthnBuilder::new(rp, &origin)
+            .map_err(|_| Error::internal())?
+            .rp_name("Signstead")
+            .allow_subdomains(false)
+            .allow_any_port(false)
+            .build()
+            .map_err(|_| Error::internal())
+    }
+
+    async fn lock(&self, app: &App) -> Result<Tx<'static>> {
+        match self {
+            Self::Console => {
+                let mut tx = app.0.db.begin().await?;
+                console::authority_lock(&mut tx, true).await?;
+                Ok(tx)
+            }
+            Self::Project(project) => project::changing_session(app, project).await,
+        }
+    }
+
+    fn session_digest(&self, headers: &HeaderMap) -> Option<Vec<u8>> {
+        let name = match self {
+            Self::Console => console::COOKIE,
+            Self::Project(_) => project::COOKIE,
+        };
+        security::cookie(headers, name).map(|value| digest(&value))
+    }
+
+    async fn actor(
+        &self,
+        tx: &mut Tx<'_>,
+        headers: &HeaderMap,
+        recent: bool,
+    ) -> Result<(Uuid, String)> {
+        match self {
+            Self::Console => console::actor(tx, headers, recent).await,
+            Self::Project(project) => {
+                let (id, session) = project::session(tx, headers, project.id)
+                    .await?
+                    .ok_or_else(Error::unauthorized)?;
+                let (email, fresh): (String, bool) = sqlx::query_as(
+                    "SELECT u.email,s.authenticated_at>clock_timestamp()-interval '10 minutes'
+                     FROM project_sessions s JOIN project_users u ON (s.project_id,s.user_id)=(u.project_id,u.id)
+                     WHERE s.project_id=$1 AND s.digest=$2")
+                    .bind(project.id).bind(session).fetch_one(&mut **tx).await?;
+                if recent && !fresh {
+                    return Err(Error::bad("recent_login_required"));
+                }
+                Ok((id, email))
+            }
+        }
+    }
+
+    async fn by_email(&self, tx: &mut Tx<'_>, email: &str) -> Result<Option<Uuid>> {
+        match self {
+            Self::Console => Ok(sqlx::query_scalar(
+                "SELECT id FROM console_users WHERE email=$1 AND disabled_at IS NULL",
+            )
+            .bind(email)
+            .fetch_optional(&mut **tx)
+            .await?),
+            Self::Project(project) => Ok(sqlx::query_scalar(
+                "SELECT id FROM project_users WHERE email=$1 AND project_id=$2",
+            )
+            .bind(email)
+            .bind(project.id)
+            .fetch_optional(&mut **tx)
+            .await?),
+        }
+    }
+
+    async fn confirm(&self, tx: &mut Tx<'_>, headers: &HeaderMap) -> Result<()> {
+        let proof = self
+            .session_digest(headers)
+            .ok_or_else(Error::unauthorized)?;
+        let update = match self {
+            Self::Console => sqlx::query("UPDATE console_sessions SET authenticated_at=clock_timestamp() WHERE digest=$1 AND expires_at>clock_timestamp()")
+                .bind(proof).execute(&mut **tx).await?,
+            Self::Project(project) => sqlx::query("UPDATE project_sessions SET authenticated_at=clock_timestamp() WHERE digest=$1 AND project_id=$2 AND expires_at>clock_timestamp()")
+                .bind(proof).bind(project.id).execute(&mut **tx).await?,
+        };
+        if update.rows_affected() != 1 {
+            return Err(Error::unauthorized());
+        }
+        Ok(())
+    }
+}
+
+async fn keys(tx: &mut Tx<'_>, scope: Uuid, rp: &str, user: Uuid) -> Result<Vec<Vec<u8>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT credential_id FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3 ORDER BY id",
+    )
+    .bind(scope)
+    .bind(rp)
+    .bind(user)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+fn browser(headers: &HeaderMap) -> Result<Vec<u8>> {
+    security::cookie(headers, "__Host-signstead-csrf")
+        .filter(|value| value.len() == 43)
+        .map(|value| digest(&value))
+        .ok_or_else(invalid)
+}
+
+fn invalid() -> Error {
+    Error::bad("passkey_invalid")
+}
+
+fn json_error(_: serde_json::Error) -> Error {
+    Error::internal()
+}
+
+const REGISTER: &str = "register";
+const EMAIL: &str = "email";
+const DISCOVER: &str = "discover";
+const REAUTH: &str = "reauthenticate";
+
+struct Ceremony {
+    user: Option<Uuid>,
+    purpose: &'static str,
+    state: Value,
+}
+
+async fn store(
+    tx: &mut Tx<'_>,
+    scope: &Scope,
+    app: &App,
+    headers: &HeaderMap,
+    ceremony: Ceremony,
+    options: Value,
+) -> Result<Json<Value>> {
+    // Serialized ceremony state stays on the server. The browser gets only an
+    // opaque lookup token and the public challenge options.
+    let id = token();
+    sqlx::query("INSERT INTO passkey_ceremonies(digest,scope,rp,browser_digest,session_digest,user_id,purpose,state)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(digest(&id)).bind(scope.id()).bind(scope.rp(app)?).bind(browser(headers)?)
+        .bind(scope.session_digest(headers)).bind(ceremony.user).bind(ceremony.purpose).bind(ceremony.state)
+        .execute(&mut **tx).await?;
+    Ok(Json(json!({"id":id,"publicKey":options})))
+}
+
+#[derive(sqlx::FromRow)]
+struct Pending {
+    user_id: Option<Uuid>,
+    purpose: String,
+    state: Value,
+    started: String,
+}
+
+async fn take(
+    tx: &mut Tx<'_>,
+    scope: &Scope,
+    app: &App,
+    headers: &HeaderMap,
+    id: &str,
+    register: bool,
+) -> Result<Pending> {
+    if id.len() != 43 {
+        return Err(invalid());
+    }
+    sqlx::query_as("DELETE FROM passkey_ceremonies WHERE digest=$1 AND scope=$2 AND rp=$3 AND browser_digest=$4
+                    AND session_digest IS NOT DISTINCT FROM $5 AND (purpose='register')=$6 AND expires_at>clock_timestamp()
+                    RETURNING user_id,purpose,state,created_at::text AS started")
+        .bind(digest(id)).bind(scope.id()).bind(scope.rp(app)?).bind(browser(headers)?)
+        .bind(scope.session_digest(headers)).bind(register).fetch_optional(&mut **tx).await?.ok_or_else(invalid)
+}
+
+// Refused assertions consume their challenge in the same transaction as the
+// project and account checks. Storage failures still roll back.
+async fn refuse<T>(tx: Tx<'_>, error: Error) -> Result<T> {
+    if error.0.is_client_error() {
+        tx.commit().await?;
+    }
+    Err(error)
+}
+
+async fn list(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let scope = Scope::from(scope);
+    let mut tx = scope.lock(&app).await?;
+    let (id, _) = scope.actor(&mut tx, &headers, false).await?;
+    let keys: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',id,'name',name) FROM passkeys
+                   WHERE scope=$1 AND rp=$2 AND user_id=$3 ORDER BY name,id",
+    )
+    .bind(scope.id())
+    .bind(scope.rp(&app)?)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!(keys)))
+}
+
+async fn register_start(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let scope = Scope::from(scope);
+    let mut tx = scope.lock(&app).await?;
+    let (user, email) = scope.actor(&mut tx, &headers, true).await?;
+    app.limit(scope.project(), "passkey.register", &user.to_string())?;
+    let existing = keys(&mut tx, scope.id(), scope.rp(&app)?, user).await?;
+    if existing.len() >= MAX_KEYS {
+        return Err(Error::bad("passkey_limit"));
+    }
+    let (options, state) = scope
+        .webauthn(&app)?
+        .start_passkey_registration(user, &email, &email, Some(existing))
+        .map_err(|_| Error::internal())?;
+    let mut options = serde_json::to_value(options).map_err(json_error)?;
+    // Require discoverable credentials in the browser while retaining the
+    // library's standard, unattested Passkey policy with mandatory UV.
+    options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
+    options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
+    let response = store(
+        &mut tx,
+        &scope,
+        &app,
+        &headers,
+        Ceremony {
+            user: Some(user),
+            purpose: REGISTER,
+            state: serde_json::to_value(state).map_err(json_error)?,
+        },
+        options["publicKey"].take(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    id: String,
+    name: String,
+    credential: RegisterPublicKeyCredential,
+}
+
+fn name(raw: &str) -> Result<&str> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > 100 || raw.chars().any(char::is_control) {
+        return Err(Error::bad("invalid_name"));
+    }
+    Ok(raw)
+}
+
+async fn register_finish(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+    Json(input): Json<Registration>,
+) -> Result<StatusCode> {
+    let scope = Scope::from(scope);
+    let mut tx = scope.lock(&app).await?;
+    let pending = take(&mut tx, &scope, &app, &headers, &input.id, true).await?;
+    let (user, _) = match scope.actor(&mut tx, &headers, true).await {
+        Ok(actor) => actor,
+        Err(error) => return refuse(tx, error).await,
+    };
+    if pending.user_id != Some(user) {
+        return refuse(tx, invalid()).await;
+    }
+    let label = match name(&input.name) {
+        Ok(label) => label,
+        Err(error) => return refuse(tx, error).await,
+    };
+    if keys(&mut tx, scope.id(), scope.rp(&app)?, user)
+        .await?
+        .len()
+        >= MAX_KEYS
+    {
+        return refuse(tx, Error::bad("passkey_limit")).await;
+    }
+    let state: PasskeyRegistration = serde_json::from_value(pending.state).map_err(json_error)?;
+    let key = match scope
+        .webauthn(&app)?
+        .finish_passkey_registration(&input.credential, &state)
+    {
+        Ok(key) => key,
+        Err(_) => return refuse(tx, invalid()).await,
+    };
+    let id = Uuid::new_v4();
+    let inserted = sqlx::query(
+        "INSERT INTO passkeys (id,project_id,user_id,rp,credential_id,credential,name)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope,rp,credential_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(scope.project())
+    .bind(user)
+    .bind(scope.rp(&app)?)
+    .bind(key.cred_id().as_slice())
+    .bind(Stored(&key))
+    .bind(label)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return refuse(tx, invalid()).await;
+    }
+    audit(
+        &mut tx,
+        scope.project(),
+        Some(user),
+        "passkey.registered",
+        &id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct StartAssertion {
+    email: Option<String>,
+    #[serde(default)]
+    reauthenticate: bool,
+}
+
+fn decoy(app: &App, rp: &str, email: &str, index: usize) -> Vec<u8> {
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(&app.0.kek).expect("HMAC accepts a 32-byte key");
+    mac.update(b"signstead passkey allow list\0");
+    mac.update(rp.as_bytes());
+    mac.update(b"\0");
+    mac.update(email.as_bytes());
+    mac.update(&[index as u8]);
+    mac.finalize().into_bytes().to_vec()
+}
+
+async fn assert_start(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+    Json(input): Json<StartAssertion>,
+) -> Result<Json<Value>> {
+    let scope = Scope::from(scope);
+    let rp = scope.rp(&app)?;
+    let browser_id = browser(&headers)?;
+    app.limit(
+        scope.project(),
+        "passkey.browser",
+        &URL_SAFE_NO_PAD.encode(&browser_id),
+    )?;
+    let mut tx = scope.lock(&app).await?;
+    let (purpose, user, email) = if input.reauthenticate {
+        let (user, email) = scope.actor(&mut tx, &headers, false).await?;
+        (REAUTH, Some(user), email)
+    } else if let Some(email) = input.email {
+        let email = security::email(&email)?;
+        app.limit(scope.project(), "passkey.email", &email)?;
+        let user = scope.by_email(&mut tx, &email).await?;
+        (EMAIL, user, email)
+    } else {
+        (DISCOVER, None, String::new())
+    };
+    let (options, state) = scope
+        .webauthn(&app)?
+        .start_discoverable_authentication()
+        .map_err(|_| Error::internal())?;
+    let mut options = serde_json::to_value(options).map_err(json_error)?;
+    if purpose != DISCOVER {
+        let mut ids = match user {
+            Some(user) => keys(&mut tx, scope.id(), rp, user).await?,
+            None => Vec::new(),
+        };
+        if purpose == EMAIL {
+            // Use stable padding for known and unknown addresses alike.
+            ids.extend((ids.len()..MAX_KEYS).map(|index| decoy(&app, rp, &email, index)));
+        } else if ids.is_empty() {
+            return Err(Error::bad("passkey_missing"));
+        }
+        ids.sort();
+        options["publicKey"]["allowCredentials"] = json!(
+            ids.iter()
+                .map(|id| json!({"type":"public-key","id":URL_SAFE_NO_PAD.encode(id)}))
+                .collect::<Vec<_>>()
+        );
+    }
+    let response = store(
+        &mut tx,
+        &scope,
+        &app,
+        &headers,
+        Ceremony {
+            user,
+            purpose,
+            state: serde_json::to_value(state).map_err(json_error)?,
+        },
+        options["publicKey"].take(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Assertion {
+    id: String,
+    credential: PublicKeyCredential,
+}
+
+async fn asserted_user(
+    tx: &mut Tx<'_>,
+    scope: &Scope,
+    app: &App,
+    headers: &HeaderMap,
+    pending: Pending,
+    credential: &PublicKeyCredential,
+) -> Result<(Uuid, Uuid, Passkey)> {
+    let webauthn = scope.webauthn(app)?;
+    let user = if pending.purpose == DISCOVER {
+        webauthn
+            .identify_discoverable_authentication(credential)
+            .map_err(|_| invalid())?
+            .0
+    } else {
+        let owner = pending.user_id.ok_or_else(invalid)?;
+        if credential
+            .get_user_unique_id()
+            .is_some_and(|handle| handle != owner.as_bytes())
+        {
+            return Err(invalid());
+        }
+        if pending.purpose == REAUTH && scope.actor(tx, headers, false).await?.0 != owner {
+            return Err(invalid());
+        }
+        owner
+    };
+    let allowed: bool = match scope.project() {
+        None => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM console_users WHERE id=$1
+            AND disabled_at IS NULL AND passkeys_valid_after<=$2::text::timestamptz)",
+            )
+            .bind(user)
+            .bind(&pending.started)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        Some(project) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM project_users WHERE id=$1
+            AND project_id=$3 AND passkeys_valid_after<=$2::text::timestamptz)",
+            )
+            .bind(user)
+            .bind(&pending.started)
+            .bind(project)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+    };
+    if !allowed {
+        return Err(invalid());
+    }
+    let (key_id, Stored(mut key)): (Uuid, Stored<Passkey>) = sqlx::query_as(
+        "SELECT id,credential FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3 AND credential_id=$4 FOR UPDATE")
+        .bind(scope.id()).bind(scope.rp(app)?).bind(user).bind(credential.get_credential_id())
+        .fetch_optional(&mut **tx).await?.ok_or_else(invalid)?;
+    let state: DiscoverableAuthentication =
+        serde_json::from_value(pending.state).map_err(json_error)?;
+    let result = webauthn
+        .finish_discoverable_authentication_v2(credential, state, &key)
+        .map_err(|_| invalid())?;
+    if !result.user_verified() || key.update_credential(&result).is_none() {
+        return Err(invalid());
+    }
+    Ok((user, key_id, key))
+}
+
+async fn assert_finish(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+    Json(input): Json<Assertion>,
+) -> Result<Response> {
+    let scope = Scope::from(scope);
+    let mut tx = scope.lock(&app).await?;
+    let pending = take(&mut tx, &scope, &app, &headers, &input.id, false).await?;
+    let reauthenticate = pending.purpose == REAUTH;
+    let (user, key_id, key) =
+        match asserted_user(&mut tx, &scope, &app, &headers, pending, &input.credential).await {
+            Ok(result) => result,
+            Err(error) => return refuse(tx, error).await,
+        };
+    sqlx::query("UPDATE passkeys SET credential=$2 WHERE id=$1")
+        .bind(key_id)
+        .bind(Stored(&key))
+        .execute(&mut *tx)
+        .await?;
+    if reauthenticate {
+        scope.confirm(&mut tx, &headers).await?;
+    }
+    audit(
+        &mut tx,
+        scope.project(),
+        Some(user),
+        if reauthenticate {
+            "passkey.reauthenticated"
+        } else {
+            "passkey.login"
+        },
+        &key_id.to_string(),
+    )
+    .await?;
+    if reauthenticate {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    match scope.project() {
+        Some(project) => project::issue(tx, &headers, project, user).await,
+        None => console::issue_session(tx, &headers, user).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct Change {
+    id: Uuid,
+    name: Option<String>,
+}
+
+async fn change(
+    State(app): State<App>,
+    scope: Option<Extension<Project>>,
+    headers: HeaderMap,
+    Json(input): Json<Change>,
+) -> Result<StatusCode> {
+    let scope = Scope::from(scope);
+    let mut tx = scope.lock(&app).await?;
+    let (user, _) = scope.actor(&mut tx, &headers, true).await?;
+    let rp = scope.rp(&app)?;
+    let (updated, event) = if let Some(label) = input.name {
+        (
+            sqlx::query(
+                "UPDATE passkeys SET name=$5 WHERE id=$1 AND scope=$2 AND rp=$3 AND user_id=$4",
+            )
+            .bind(input.id)
+            .bind(scope.id())
+            .bind(rp)
+            .bind(user)
+            .bind(name(&label)?)
+            .execute(&mut *tx)
+            .await?,
+            "passkey.renamed",
+        )
+    } else {
+        (
+            sqlx::query("DELETE FROM passkeys WHERE id=$1 AND scope=$2 AND rp=$3 AND user_id=$4")
+                .bind(input.id)
+                .bind(scope.id())
+                .bind(rp)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?,
+            "passkey.deleted",
+        )
+    };
+    if updated.rows_affected() != 1 {
+        return Err(Error::missing());
+    }
+    audit(
+        &mut tx,
+        scope.project(),
+        Some(user),
+        event,
+        &input.id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PasswordInput {
+    password: String,
+}
+
+async fn project_password(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Json(input): Json<PasswordInput>,
+) -> Result<StatusCode> {
+    let scope = Scope::Project(project);
+    let mut tx = scope.lock(&app).await?;
+    let (user, email) = scope.actor(&mut tx, &headers, false).await?;
+    app.limit(scope.project(), "project.reauthenticate", &email)?;
+    let hash: String =
+        sqlx::query_scalar("SELECT password_hash FROM project_users WHERE project_id=$1 AND id=$2")
+            .bind(scope.id())
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !password(&app, input.password, Some(hash)).await? {
+        return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
+    scope.confirm(&mut tx, &headers).await?;
+    audit(
+        &mut tx,
+        scope.project(),
+        Some(user),
+        "member.reauthenticated",
+        &user.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// Watermark also invalidates ownerless discoverable challenges created before
+// recovery or disabling. No credential identifier is required for that check.
+pub(crate) async fn invalidate(
+    tx: &mut Tx<'_>,
+    project: Option<Uuid>,
+    user: Uuid,
+    revoke: bool,
+) -> Result<()> {
+    let scope = project.unwrap_or_else(Uuid::nil);
+    match project {
+        None => sqlx::query("UPDATE console_users SET passkeys_valid_after=clock_timestamp() WHERE id=$1")
+            .bind(user).execute(&mut **tx).await?,
+        Some(project) => sqlx::query("UPDATE project_users SET passkeys_valid_after=clock_timestamp() WHERE id=$1 AND project_id=$2")
+            .bind(user).bind(project).execute(&mut **tx).await?,
+    };
+    sqlx::query("DELETE FROM passkey_ceremonies WHERE scope=$1 AND user_id=$2")
+        .bind(scope)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    if revoke {
+        sqlx::query("DELETE FROM passkeys WHERE scope=$1 AND user_id=$2")
+            .bind(scope)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}

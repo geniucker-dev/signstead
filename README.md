@@ -61,6 +61,14 @@ To return to the console, open the root of your admin host. Members can open the
 
 From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more projects that have not been retired to a console account. Existing console accounts sign in and confirm their password before accepting. If instance administrators lose access, run `docker compose exec signstead signstead recovery reset-console <email>` in an interactive terminal. Open the private 30-minute link to reset the named administrator’s password. The account keeps its identity and the recovery revokes its previous console sessions.
 
+### Passkeys and recovery
+
+Members can open **Account security** from the project portal. Console users can open it from the console navigation. Sign in or confirm your identity before adding, naming or removing your passkeys. A passkey belongs to the exact HTTPS sign-in host. The browser can select a passkey directly or use the email entered at that host. Password sign-in remains available.
+
+In **Members & invites**, open **Recover account** for the member after verifying their identity. Send the 30-minute recovery link privately. A regular reset signs out existing Signstead sessions and preserves passkeys. Select **Revoke existing passkeys and sessions now** for a lost or compromised authenticator. For the console, append `--revoke-passkeys` to the documented local recovery command for the same immediate revocation. In either case, finish the reset before enrolling a new authenticator.
+
+Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) under MPL-2.0. Release source for the library and related WebAuthn crates is available from [upstream](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d). The selected RustCrypto backend uses the existing Rust image. Passkey enrollment needs a secure browser context with the standard WebAuthn JSON APIs.
+
 ### New API rc.52
 
 The tested build uses `client_secret_post` and sends no PKCE challenge. Register a dedicated first-party client and enable the legacy PKCE exception for that client. Set New API’s server address to its public HTTPS origin. Register `https://<new-api-host>/oauth/oidc` as the exact callback and `https://<new-api-host>/login` as the login URL. Configure New API with the project’s discovery URL and the client credentials. It requests `openid profile email` and reads the email address from UserInfo. On this tested build, save the discovery URL and client credentials while OIDC is disabled, then enable OIDC and save again.

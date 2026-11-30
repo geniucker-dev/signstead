@@ -1,7 +1,9 @@
 mod console;
 mod domain_dns;
 mod oidc;
+mod passkeys;
 mod project;
+mod project_recovery;
 mod security;
 mod website_access;
 
@@ -271,10 +273,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let email = args
             .next()
             .ok_or("Recovery requires the existing instance administrator email")?;
-        if args.next().is_some() {
-            return Err("Unexpected recovery arguments".into());
-        }
-        let token = console::issue_recovery(&db, &email)
+        let revoke_passkeys = match args.next().as_deref() {
+            None => false,
+            Some("--revoke-passkeys") if args.next().is_none() => true,
+            _ => return Err("Unexpected recovery arguments".into()),
+        };
+        let token = console::issue_recovery(&db, &email, revoke_passkeys)
             .await
             .map_err(|_| "Recovery unavailable for this administrator")?;
         println!("https://{admin}/console/recovery#token={token}");
@@ -321,13 +325,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         key_slots: tokio::sync::Semaphore::new(1),
     }));
     let admin = static_files(
-        console::router(),
+        console::router().merge(passkeys::router("/api/console")),
         "console",
         &[
             "/console",
             "/console/claim",
             "/console/invite",
             "/console/recovery",
+            "/console/security",
         ],
     )
     .route("/", get(async || Redirect::to("/console")))
@@ -338,9 +343,18 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     .layer(middleware::from_fn(protect))
     .with_state(app.clone());
     let auth = static_files(
-        project::router().merge(oidc::router()),
+        project::router()
+            .merge(oidc::router())
+            .merge(project_recovery::router())
+            .merge(passkeys::router("/api/project")),
         "auth",
-        &["/login", "/invite", "/account"],
+        &[
+            "/login",
+            "/invite",
+            "/account",
+            "/account/security",
+            "/recover",
+        ],
     )
     .route("/", get(async || Redirect::to("/account")))
     .route_layer(middleware::from_fn_with_state(
@@ -384,6 +398,8 @@ async fn prune(db: PgPool) {
                 FOR UPDATE SKIP LOCKED
              ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
                domain_verified=false,domain_external=false,probe='' FROM claims WHERE p.id=claims.id",
+            "DELETE FROM project_recoveries WHERE expires_at <= clock_timestamp()",
+            "DELETE FROM passkey_ceremonies WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorization_codes WHERE expires_at <= clock_timestamp()",
             "DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()",

@@ -1,3 +1,4 @@
+import { ConfirmPasskey, PasskeyLogin } from './passkeys';
 import { useEffect, useState } from 'react';
 import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, message, useLanguage, useLinkToken } from './shared';
 
@@ -143,6 +144,7 @@ export function AdministratorLink({ recovery }: {recovery:boolean}) {
   const { t, zh, switcher } = useLanguage();
   const token = useLinkToken();
   const [preview, setPreview] = useState<Preview>();
+  const [revokePasskeys,setRevokePasskeys]=useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState<string>();
   const [account, setAccount] = useState<string>();
   const [confirmed, setConfirmed] = useState(false);
@@ -160,8 +162,11 @@ export function AdministratorLink({ recovery }: {recovery:boolean}) {
     void (async () => {
       await init(base+'/csrf');
       if (recovery) {
-        const result = await api<{email:string}>(base+'/recovery/preview',{token});
-        if (current) setRecoveryEmail(result.email);
+        const result = await api<{email:string;revoke_passkeys:boolean}>(base+'/recovery/preview',{token});
+        if (current) {
+          setRecoveryEmail(result.email);
+          setRevokePasskeys(result.revoke_passkeys);
+        }
       } else {
         const result = await api<Preview>(base+'/admin-invite',{token});
         if (!current) return;
@@ -191,7 +196,9 @@ export function AdministratorLink({ recovery }: {recovery:boolean}) {
     <main className="center"><section className="panel auth-panel">
       <h1>{title}</h1>
       {Boolean(error) && <p role="alert">{message(error,zh)}</p>}
-      {ready && recoveryEmail && <p>{recoveryEmail}</p>}
+      {ready && recoveryEmail && <><p>{recoveryEmail}</p><p>{revokePasskeys
+        ? t('Existing console sessions and passkeys are revoked.','现有控制台会话和通行密钥已吊销。')
+        : t('This reset signs out existing console sessions and preserves registered passkeys.','此次重设会退出现有控制台会话，并保留已登记的通行密钥。')}</p></>}
       {ready && preview && <p>{preview.email} · {preview.instance_admin
         ? t('Instance administrator','实例管理员') : preview.projects.join(' · ')}</p>}
       {ready && (recovery || !preview?.existing) && <Form zh={zh} submit={recovery ? t('Reset password','重置密码') : t('Accept administrator invitation','接受管理员邀请')} action={async fields => {
@@ -200,22 +207,26 @@ export function AdministratorLink({ recovery }: {recovery:boolean}) {
       }}>
         <Field name="password" label={t('New password','新密码')} type="password" autocomplete="new-password" minLength={12}/>
       </Form>}
-      {ready && preview?.existing && !account && <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
+      {ready && preview?.existing && !account && <>
+        <PasskeyLogin base={base} zh={zh} done={loadAccount}/>
+        <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
         await api(base+'/login',fields); await loadAccount();
       }}>
         <Field name="email" label={t('Email','邮箱')} type="email" initial={preview.email} autocomplete="username"/>
         <Field name="password" label={t('Password','密码')} type="password" autocomplete="current-password"/>
-      </Form>}
+      </Form></>}
       {ready && preview?.existing && account && <>
         {account !== preview.email ? <p role="alert">{t('Switch to the account on the invitation.','请切换至邀请指定的账号。')}</p>
           : confirmed ? <Form zh={zh} submit={t('Accept administrator invitation','接受管理员邀请')} action={() => authenticatedAction(async () => {
               await api(base+'/admin-invite/accept',{token}); location.assign('/console');
             })}/>
-            : <Form zh={zh} submit={t('Confirm password','确认密码')} action={fields => authenticatedAction(async () => {
+            : <><Form zh={zh} submit={t('Confirm password','确认密码')} action={fields => authenticatedAction(async () => {
                 await api(base+'/reauthenticate',fields); setConfirmed(true);
               })}>
                 <Field name="password" label={t('Current password','当前密码')} type="password" autocomplete="current-password"/>
-              </Form>}
+              </Form>
+              <ConfirmPasskey base={base} zh={zh} done={()=>setConfirmed(true)}/>
+              </>}
         <Form zh={zh} secondary submit={t('Switch console account','切换控制台账号')} action={async () => {
           await api(base+'/logout',{}); setAccount(undefined); setConfirmed(false);
         }}/>

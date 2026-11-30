@@ -77,7 +77,7 @@ pub async fn active(app: &App, project: &Project) -> Result<Tx<'static>> {
 
 // Replacing or deleting a session cascades to its outstanding codes and tokens.
 // Take the exclusive project lock before touching them, in the same order as revocation.
-async fn changing_session(app: &App, project: &Project) -> Result<Tx<'static>> {
+pub(crate) async fn changing_session(app: &App, project: &Project) -> Result<Tx<'static>> {
     lock_active(app, project, "FOR UPDATE").await
 }
 
@@ -200,8 +200,13 @@ async fn login(
     if !password(&app, input.password, row.as_ref().map(|(_, h)| h.clone())).await? {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    let id = row.ok_or_else(Error::unauthorized)?.0;
+    let (id, hash) = row.ok_or_else(Error::unauthorized)?;
     let mut tx = changing_session(&app, &project).await?;
+    let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND id=$2 AND password_hash=$3)")
+        .bind(project.id).bind(id).bind(hash).fetch_one(&mut *tx).await?;
+    if !current {
+        return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
     audit(
         &mut tx,
         Some(project.id),
@@ -223,7 +228,12 @@ async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -> Result<()
     }
     Ok(())
 }
-async fn issue(mut tx: Tx<'_>, headers: &HeaderMap, project: Uuid, id: Uuid) -> Result<Response> {
+pub(crate) async fn issue(
+    mut tx: Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+    id: Uuid,
+) -> Result<Response> {
     clear(&mut tx, headers, project).await?;
     let value = token();
     sqlx::query("INSERT INTO project_sessions (project_id,digest,user_id) VALUES ($1,$2,$3)")

@@ -361,6 +361,7 @@ async fn invalidate_sessions(tx: &mut Tx<'_>, target: Uuid) -> Result<()> {
         .bind(target)
         .execute(&mut **tx)
         .await?;
+    passkeys::invalidate(tx, None, target, false).await?;
     Ok(())
 }
 
@@ -439,7 +440,7 @@ async fn change(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn issue_recovery(db: &PgPool, email: &str) -> Result<String> {
+pub async fn issue_recovery(db: &PgPool, email: &str, revoke_passkeys: bool) -> Result<String> {
     let mut tx = db.begin().await?;
     authority_lock(&mut tx, true).await?;
     let id: Uuid =
@@ -451,14 +452,21 @@ pub async fn issue_recovery(db: &PgPool, email: &str) -> Result<String> {
     let secret = token();
     invalidate_sessions(&mut tx, id).await?;
     invalidate_invites(&mut tx, id, None).await?;
-    sqlx::query("INSERT INTO console_recoveries (user_id,digest,expires_at) VALUES ($1,$2,clock_timestamp()+interval '30 minutes')
-        ON CONFLICT (user_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at")
-        .bind(id).bind(digest(&secret)).execute(&mut *tx).await?;
+    if revoke_passkeys {
+        passkeys::invalidate(&mut tx, None, id, true).await?;
+    }
+    sqlx::query("INSERT INTO console_recoveries (user_id,digest,expires_at,revoke_passkeys) VALUES ($1,$2,clock_timestamp()+interval '30 minutes',$3)
+        ON CONFLICT (user_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at,revoke_passkeys=excluded.revoke_passkeys")
+        .bind(id).bind(digest(&secret)).bind(revoke_passkeys).execute(&mut *tx).await?;
     audit(
         &mut tx,
         None,
         None,
-        "console.recovery_issued_by_operator",
+        if revoke_passkeys {
+            "console.compromise_recovery_issued_by_operator"
+        } else {
+            "console.recovery_issued_by_operator"
+        },
         &id.to_string(),
     )
     .await?;
@@ -467,15 +475,17 @@ pub async fn issue_recovery(db: &PgPool, email: &str) -> Result<String> {
 }
 
 async fn recovery_preview(State(app): State<App>, Json(input): Json<Link>) -> Result<Json<Value>> {
-    let email: String = sqlx::query_scalar(
-        "SELECT u.email FROM console_recoveries r JOIN console_users u ON u.id=r.user_id
+    let (email, revoke_passkeys): (String,bool) = sqlx::query_as(
+        "SELECT u.email,r.revoke_passkeys FROM console_recoveries r JOIN console_users u ON u.id=r.user_id
          WHERE r.digest=$1 AND r.expires_at>clock_timestamp() AND u.instance_admin",
     )
     .bind(digest(&input.token))
     .fetch_optional(&app.0.db)
     .await?
     .ok_or_else(|| Error::bad("invalid_admin_recovery"))?;
-    Ok(Json(json!({"email":email})))
+    Ok(Json(
+        json!({"email":email,"revoke_passkeys":revoke_passkeys}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -504,7 +514,7 @@ async fn reset(
     let password = new_password(&app, input.password).await?;
     let mut tx = app.0.db.begin().await?;
     authority_lock(&mut tx, true).await?;
-    let id: Uuid = sqlx::query_scalar("DELETE FROM console_recoveries WHERE digest=$1 AND expires_at>clock_timestamp() RETURNING user_id")
+    let (id,revoke_passkeys): (Uuid,bool) = sqlx::query_as("DELETE FROM console_recoveries WHERE digest=$1 AND expires_at>clock_timestamp() RETURNING user_id,revoke_passkeys")
         .bind(proof).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     let updated = sqlx::query(
         "UPDATE console_users SET password_hash=$2,disabled_at=NULL WHERE id=$1 AND instance_admin",
@@ -518,12 +528,19 @@ async fn reset(
         return Err(invalid());
     }
     invalidate_sessions(&mut tx, id).await?;
+    if revoke_passkeys {
+        passkeys::invalidate(&mut tx, None, id, true).await?;
+    }
     invalidate_invites(&mut tx, id, None).await?;
     audit(
         &mut tx,
         None,
         Some(id),
-        "console.recovery_completed",
+        if revoke_passkeys {
+            "console.compromise_recovery_completed"
+        } else {
+            "console.recovery_completed"
+        },
         &id.to_string(),
     )
     .await?;

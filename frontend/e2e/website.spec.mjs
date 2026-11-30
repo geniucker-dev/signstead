@@ -1,3 +1,4 @@
+import { exercisePasskeys } from './passkeys.mjs';
 import { exerciseDomains } from './domains.mjs';
 import { exerciseDelegation } from './delegation.mjs';
 import { exerciseGroupAccess } from './groups.mjs';
@@ -162,7 +163,7 @@ async function signIn(page, expectedIssuer, password) {
   await expect(page).toHaveURL(new RegExp('^' + expectedIssuer + '/login'));
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password').fill(password);
-  await page.getByRole('button',{name:'Sign in'}).click();
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
 }
 async function tokenExchange(issuer, credentials, code, verifier, redirect = callback, overrideMethod) {
   const method = overrideMethod ?? credentials.authMethod;
@@ -562,6 +563,9 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const bCode = new URL(beforeRetire.headers.get('location')).searchParams.get('code');
   expect(bCode).toBeTruthy();
 
+  await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
+    expectedAccount:{...original,note:'saved market observation'}});
+  await page.getByRole('button',{name:'Second',exact:true}).click();
   await page.getByRole('button',{name:'Overview'}).click();
   await page.getByLabel('Confirm this change').check();
   await page.getByRole('button',{name:'Permanently retire project'}).click();

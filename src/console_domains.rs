@@ -395,6 +395,8 @@ async fn activate(
 
 async fn revoke_runtime(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     for statement in [
+        "DELETE FROM passkey_ceremonies WHERE scope=$1",
+        "DELETE FROM project_recoveries WHERE project_id=$1",
         "DELETE FROM project_sessions WHERE project_id=$1",
         "DELETE FROM authorizations WHERE project_id=$1",
         "DELETE FROM invites WHERE project_id=$1 AND consumed_at IS NULL",

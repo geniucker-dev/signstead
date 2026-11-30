@@ -10,6 +10,7 @@ axum = "0.8"
 base64 = "0.22"
 cookie = "0.18"
 dotenvy = "0.15"
+hmac = "0.12"
 jsonwebtoken = { version = "9", default-features = false }
 percent-encoding = "2"
 psl = "2"
@@ -24,3 +25,4 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+webauthn-rs = { version = "0.6.2", features = ["conditional-ui", "danger-allow-state-serialisation"] }
