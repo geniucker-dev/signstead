@@ -9,6 +9,8 @@ use security::{digest, token};
 use sqlx::types::Json as Stored;
 use webauthn_rs::prelude::*;
 
+use account_security::{SessionContext, check_session};
+
 const MAX_KEYS: usize = 8;
 
 pub fn router(prefix: &str) -> Router<App> {
@@ -267,11 +269,6 @@ async fn list(
     ))
 }
 
-#[derive(Deserialize)]
-struct AccountInput {
-    account_id: Uuid,
-}
-
 pub(crate) fn check_account(actual: Uuid, expected: Uuid) -> Result<()> {
     if actual != expected {
         return Err(Error::conflict("passkey_account_changed"));
@@ -279,16 +276,25 @@ pub(crate) fn check_account(actual: Uuid, expected: Uuid) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn check_console_session(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    user: Uuid,
+    expected: Uuid,
+) -> Result<()> {
+    check_session(&Scope::Console, tx, headers, user, expected).await
+}
+
 async fn register_start(
     State(app): State<App>,
     scope: Option<Extension<Project>>,
     headers: HeaderMap,
-    Json(input): Json<AccountInput>,
+    Json(input): Json<SessionContext>,
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
     let (user, email) = scope.actor(&mut tx, &headers, true).await?;
-    check_account(user, input.account_id)?;
+    input.check(&scope, &mut tx, &headers, user).await?;
     app.limit(scope.project(), "passkey.register", &user.to_string())?;
     let existing = keys(&mut tx, scope.id(), scope.rp(&app)?, user).await?;
     if existing.len() >= MAX_KEYS {
@@ -330,6 +336,8 @@ async fn register_start(
 
 #[derive(Deserialize)]
 struct Registration {
+    #[serde(flatten)]
+    context: SessionContext,
     id: String,
     name: String,
     credential: RegisterPublicKeyCredential,
@@ -351,11 +359,9 @@ async fn register_finish(
 ) -> Result<StatusCode> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
+    let (user, _) = scope.actor(&mut tx, &headers, true).await?;
+    input.context.check(&scope, &mut tx, &headers, user).await?;
     let pending = take(&mut tx, &scope, &app, &headers, &input.id, true).await?;
-    let (user, _) = match scope.actor(&mut tx, &headers, true).await {
-        Ok(actor) => actor,
-        Err(error) => return refuse(tx, error).await,
-    };
     if pending.user_id != Some(user) {
         return refuse(tx, invalid()).await;
     }
@@ -411,6 +417,7 @@ async fn register_finish(
 struct StartAssertion {
     email: Option<String>,
     account_id: Option<Uuid>,
+    current_session_id: Option<Uuid>,
     #[serde(default)]
     reauthenticate: bool,
 }
@@ -445,6 +452,9 @@ async fn assert_start(
         let (user, email) = scope.actor(&mut tx, &headers, false).await?;
         if let Some(expected) = input.account_id {
             check_account(user, expected)?;
+        }
+        if let Some(expected) = input.current_session_id {
+            check_session(&scope, &mut tx, &headers, user, expected).await?;
         }
         (REAUTH, Some(user), email)
     } else if let Some(email) = input.email {
@@ -497,6 +507,8 @@ async fn assert_start(
 
 #[derive(Deserialize)]
 struct Assertion {
+    account_id: Option<Uuid>,
+    current_session_id: Option<Uuid>,
     id: String,
     credential: PublicKeyCredential,
 }
@@ -577,6 +589,13 @@ async fn assert_finish(
 ) -> Result<Response> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
+    if let Some(expected) = input.current_session_id {
+        let (user, _) = scope.actor(&mut tx, &headers, false).await?;
+        if let Some(account) = input.account_id {
+            check_account(user, account)?;
+        }
+        check_session(&scope, &mut tx, &headers, user, expected).await?;
+    }
     let pending = take(&mut tx, &scope, &app, &headers, &input.id, false).await?;
     let reauthenticate = pending.purpose == REAUTH;
     let (user, key_id, key) =
@@ -617,7 +636,8 @@ async fn assert_finish(
 #[derive(Deserialize)]
 struct Change {
     id: Uuid,
-    account_id: Uuid,
+    #[serde(flatten)]
+    context: SessionContext,
     name: Option<String>,
 }
 
@@ -630,7 +650,7 @@ async fn change(
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
     let (user, _) = scope.actor(&mut tx, &headers, true).await?;
-    check_account(user, input.account_id)?;
+    input.context.check(&scope, &mut tx, &headers, user).await?;
     let rp = scope.rp(&app)?;
     let (updated, event) = if let Some(label) = input.name {
         (
@@ -677,6 +697,7 @@ async fn change(
 struct PasswordInput {
     password: String,
     account_id: Option<Uuid>,
+    current_session_id: Option<Uuid>,
 }
 
 async fn project_password(
@@ -690,6 +711,9 @@ async fn project_password(
     let (user, email) = scope.actor(&mut tx, &headers, false).await?;
     if let Some(expected) = input.account_id {
         check_account(user, expected)?;
+    }
+    if let Some(expected) = input.current_session_id {
+        check_session(&scope, &mut tx, &headers, user, expected).await?;
     }
     app.limit(scope.project(), "project.reauthenticate", &email)?;
     let hash: String =

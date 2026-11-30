@@ -3,6 +3,7 @@ import { api, ApiError, Field, Form, message } from './shared';
 
 type Challenge<T> = {id:string; publicKey:T};
 type Key = {id:string; name:string};
+type SessionContext = {account_id:string;current_session_id:string};
 type Session = {id:string;current:boolean;last_seen:string;expires_at:string};
 type Security = {account:{id:string;email:string};keys:Key[];sessions:Session[]};
 const currentSession=(value:Security)=>value.sessions.find(session=>session.current)?.id;
@@ -31,22 +32,22 @@ async function credential(action: () => Promise<Credential|null>) {
   throw new ApiError(400,'passkey_cancelled');
 }
 
-async function assertKey(base:string, email?:string, reauthenticate=false, account?:string, before?:()=>Promise<unknown>) {
+async function assertKey(base:string, email?:string, reauthenticate=false, context?:SessionContext, before?:()=>Promise<unknown>) {
   const request = await api<Challenge<PublicKeyCredentialRequestOptionsJSON>>(
-    base+'/passkeys/assert/start', {email,reauthenticate,account_id:account});
+    base+'/passkeys/assert/start', {email,reauthenticate,...context});
   await before?.();
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(request.publicKey);
   const assertion = await credential(() => navigator.credentials.get({publicKey}));
-  await api(base+'/passkeys/assert/finish',{id:request.id,credential:assertion});
+  await api(base+'/passkeys/assert/finish',{id:request.id,credential:assertion,...context});
 }
 
-async function addKey(base:string, name:string, account:string, before:()=>Promise<unknown>) {
+async function addKey(base:string, name:string, context:SessionContext, before:()=>Promise<unknown>) {
   const request = await api<Challenge<PublicKeyCredentialCreationOptionsJSON>>(
-    base+'/passkeys/register/start',{account_id:account});
+    base+'/passkeys/register/start',context);
   await before();
   const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(request.publicKey);
   const registration = await credential(() => navigator.credentials.create({publicKey}));
-  await api(base+'/passkeys/register/finish',{id:request.id,name,credential:registration});
+  await api(base+'/passkeys/register/finish',{id:request.id,name,credential:registration,...context});
 }
 
 export function PasskeyLogin({base,zh,done}:{base:string;zh:boolean;done:()=>void|Promise<void>}) {
@@ -102,7 +103,7 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
     return ()=>{generation.current++;current.current=undefined;};
   },[base]);
 
-  async function act(action:(account:string,before:()=>Promise<Security>)=>Promise<void>,signOut=false) {
+  async function act(action:(before:()=>Promise<Security>)=>Promise<void>,signOut=false) {
     const initial=current.current;
     if (!initial) return false;
     const started=++generation.current;
@@ -115,7 +116,7 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
       return value;
     };
     try {
-      await action(initial.account.id,check);
+      await action(check);
       if (signOut) {
         if (generation.current===started) location.replace(signInPath);
         return true;
@@ -153,7 +154,7 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
     }
   }
 
-  async function confirmIdentity(action:(account:string,before:()=>Promise<Security>)=>Promise<void>) {
+  async function confirmIdentity(action:(before:()=>Promise<Security>)=>Promise<void>) {
     if (await act(action)) {
       setConfirm(false);
       setConfirmed(true);
@@ -169,18 +170,17 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
     <h2>{t('Sign-in and security','登录与安全')}</h2>
     {snapshot&&<p><strong>{snapshot.account.email}</strong></p>}
     {Boolean(error) && <p role="alert">{message(error,zh)}</p>}
-    {snapshot&&<div key={context ? context.account_id+'/'+context.current_session_id : snapshot.account.id}>
+    {snapshot&&context&&<div key={context.account_id+'/'+context.current_session_id}>
       {confirm && <section>
         <h3>{t('Confirm your identity','确认身份')}</h3>
         <Form zh={zh} secondary submit={t('Confirm password','确认密码')} action={fields=>
-          confirmIdentity(account=>api(base+'/reauthenticate',{password:fields['security-password'],account_id:account}))}>
+          confirmIdentity(()=>api(base+'/reauthenticate',{password:fields['security-password'],...context}))}>
           <Field name="security-password" label={t('Current password','当前密码')} type="password" autocomplete="current-password"/>
         </Form>
         {Boolean(snapshot.keys.length) && available() && <Form zh={zh} secondary submit={t('Confirm with a passkey','使用通行密钥确认')}
-          action={()=>confirmIdentity((account,before)=>assertKey(base,undefined,true,account,before))}/>}
+          action={()=>confirmIdentity(before=>assertKey(base,undefined,true,context,before))}/>}
       </section>}
       {confirmed && <p role="status">{t('Identity confirmed. Retry the change.','身份已确认，请重试变更。')}</p>}
-      {context && <>
         <h3>{t('Signed-in sessions','登录会话')}</h3>
         {!consoleAccount && <p>{t('Ending a session also ends its website authorization codes and access tokens. Connected apps and website sessions are managed separately.',
           '结束会话也会使它的网站授权码和访问令牌失效。已连接的应用和网站会话分别管理。')}</p>}
@@ -206,12 +206,11 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
           <Field name="new-account-password" type="password" label={t('New password','新密码')} autocomplete="new-password" minLength={12} maxLength={1024}/>
           <Field name="repeat-account-password" type="password" label={t('Confirm new password','确认新密码')} autocomplete="new-password" minLength={12} maxLength={1024}/>
         </Form>
-      </>}
       <h3>{t('Passkeys','通行密钥')}</h3>
       <p>{t('Manage passkeys for this sign-in address. Your password remains available.','管理此登录地址的通行密钥。你仍可使用密码登录。')}</p>
       {snapshot.keys.length===0 && <p>{t('No passkeys registered yet.','尚未登记通行密钥。')}</p>}
       {available() && <Form key={version} zh={zh} disabled={confirm} submit={t('Add passkey','添加通行密钥')} action={async fields=>{
-        if (await act((account,before)=>addKey(base,fields['new-passkey-name'],account,before))) {
+        if (await act(before=>addKey(base,fields['new-passkey-name'],context,before))) {
           setVersion(v=>v+1);
           setConfirmed(false);
         }
@@ -222,12 +221,12 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
       <ul className="rows">{snapshot.keys.map(key=><li key={key.id}>
         <h3>{key.name}</h3>
         <Form zh={zh} secondary disabled={confirm} submit={t('Rename passkey','重命名通行密钥')} action={async fields=>{
-          if (await act(account=>api(base+'/passkeys/change',{id:key.id,account_id:account,name:fields['name-'+key.id]}))) setConfirmed(false);
+          if (await act(()=>api(base+'/passkeys/change',{id:key.id,...context,name:fields['name-'+key.id]}))) setConfirmed(false);
         }}>
           <Field name={'name-'+key.id} label={t('Passkey name','通行密钥名称')} initial={key.name} maxLength={100}/>
         </Form>
         <Form zh={zh} secondary disabled={confirm} submit={t('Remove passkey','移除通行密钥')} action={async()=>{
-          if (await act(account=>api(base+'/passkeys/change',{id:key.id,account_id:account}))) setConfirmed(false);
+          if (await act(()=>api(base+'/passkeys/change',{id:key.id,...context}))) setConfirmed(false);
         }}>
           <label className="check"><input type="checkbox" required/>{t('Confirm removal','确认移除')}</label>
         </Form>

@@ -37,7 +37,7 @@ pub(super) async fn sessions(
 }
 
 #[derive(Deserialize)]
-struct SessionContext {
+pub(super) struct SessionContext {
     account_id: Uuid,
     current_session_id: Uuid,
 }
@@ -50,7 +50,30 @@ async fn authorize(
     recent: bool,
 ) -> Result<Uuid> {
     let (user, _) = scope.actor(tx, headers, recent).await?;
-    check_account(user, input.account_id)?;
+    input.check(scope, tx, headers, user).await?;
+    Ok(user)
+}
+
+impl SessionContext {
+    pub(super) async fn check(
+        &self,
+        scope: &Scope,
+        tx: &mut Tx<'_>,
+        headers: &HeaderMap,
+        user: Uuid,
+    ) -> Result<()> {
+        check_account(user, self.account_id)?;
+        check_session(scope, tx, headers, user, self.current_session_id).await
+    }
+}
+
+pub(super) async fn check_session(
+    scope: &Scope,
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    user: Uuid,
+    expected: Uuid,
+) -> Result<()> {
     let (table, filter, _) = scope.session_table();
     let id: Uuid = sqlx::query_scalar(&format!(
         "SELECT id FROM {table} WHERE user_id=$1 AND {filter} AND digest=$3"
@@ -60,10 +83,10 @@ async fn authorize(
     .bind(scope.session_digest(headers))
     .fetch_one(&mut **tx)
     .await?;
-    if id != input.current_session_id {
+    if id != expected {
         return Err(Error::conflict("security_session_changed"));
     }
-    Ok(user)
+    Ok(())
 }
 
 #[derive(Deserialize)]

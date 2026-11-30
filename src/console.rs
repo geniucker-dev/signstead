@@ -175,6 +175,7 @@ async fn login(
 struct Reauthentication {
     password: String,
     account_id: Option<Uuid>,
+    current_session_id: Option<Uuid>,
 }
 
 async fn reauthenticate(
@@ -186,6 +187,9 @@ async fn reauthenticate(
     let (id, email) = actor(&mut tx, &headers, false).await?;
     if let Some(expected) = input.account_id {
         passkeys::check_account(id, expected)?;
+    }
+    if let Some(expected) = input.current_session_id {
+        passkeys::check_console_session(&mut tx, &headers, id, expected).await?;
     }
     app.limit(None, "console.reauthenticate", &email)?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM console_users WHERE id=$1")
