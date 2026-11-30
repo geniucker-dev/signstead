@@ -7,6 +7,7 @@ mod passkeys;
 mod project;
 mod project_recovery;
 mod security;
+mod signing_keys;
 mod website_access;
 
 use axum::{
@@ -235,10 +236,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let action = args.next().unwrap_or_else(|| "serve".into());
     if !matches!(
         action.as_str(),
-        "serve" | "migrate" | "bootstrap-token" | "recovery"
+        "serve" | "migrate" | "bootstrap-token" | "recovery" | "key"
     ) {
         return Err(
-            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL]".into(),
+            "Usage: signstead [serve|migrate|bootstrap-token|recovery reset-console EMAIL|key ...]"
+                .into(),
         );
     }
     let database_url = match std::env::var_os("DATABASE_URL_FILE") {
@@ -253,6 +255,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "Database connection failed")?;
     sqlx::migrate!().run(&db).await?;
     if action == "migrate" {
+        return Ok(());
+    }
+    if action == "key" {
+        println!("{}", signing_keys::cli(&db, args.collect()).await?);
         return Ok(());
     }
     let admin = security::host(&std::env::var("SIGNSTEAD_ADMIN_HOST")?)
@@ -297,11 +303,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if reserved.contains(&admin) {
         return Err("The admin host cannot be allocated to projects".into());
     }
-    let kek: [u8; 32] = std::fs::read(std::env::var("SIGNSTEAD_KEK_FILE")?)?
-        .try_into()
-        .map_err(|_| "KEK file must contain exactly 32 raw bytes")?;
+    let kek = signing_keys::load_legacy_kek()?;
     let keys = sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>)>(
-        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE state IN ('active','suspended')")
+        "SELECT project_id,kid,encrypted_key FROM signing_keys JOIN projects ON projects.id = project_id WHERE projects.state IN ('active','suspended') AND encrypted_key IS NOT NULL")
         .fetch_all(&db).await?;
     for (project, kid, envelope) in keys {
         security::decrypt(&kek, project, kid, &envelope)

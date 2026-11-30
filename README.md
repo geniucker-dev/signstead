@@ -73,6 +73,19 @@ Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) unde
 
 For a private website, register its exact OIDC callback on the Personal project and assign only your own project member account. The local test RP uses a synthetic observation and checks both login and direct access to its protected page and data. The real website controls its own page, data and existing session authorization.
 
+### Rotate a project's signing key
+
+Run the operator CLI with the same database and read-only KEK configuration as Signstead. Use the project UUID and choose a fresh UUID as the new key ID. Keep the same key ID when retrying an operation.
+
+```sh
+signstead key status PROJECT_UUID
+signstead key rotate PROJECT_UUID publish NEW_KID
+signstead key rotate PROJECT_UUID activate NEW_KID
+signstead key rotate PROJECT_UUID retire OLD_KID
+```
+
+After publishing, check that the project's public JWKS contains both keys. Activation opens after the 60-second JWKS freshness window. Resuming a paused project restarts the window for any pending key. During the overlap existing tokens verify with the old public key. Retire it only after the CLI's reported retention deadline, which covers old ID token expiry and 60 seconds of clock skew. Configure the edge and relying parties to respect the advertised JWKS freshness deadline. The CLI reports key IDs, phases and deadlines.
+
 ### Member invitations and offboarding
 
 Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Resending requires confirming the status shown in the invitation list. Existing members confirm their current password before accepting additional group membership with the same account.

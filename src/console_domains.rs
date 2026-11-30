@@ -406,8 +406,9 @@ async fn activate(
     }
     let host = check_probe(&app, &project, &input.probe)?;
     let _permit = app.0.key_slots.try_acquire().map_err(|_| Error::busy())?;
-    let (kid, envelope, jwk) = security::signing_key(app.0.kek, id).await?;
-    sqlx::query("INSERT INTO signing_keys VALUES ($1,$2,1,$3,$4)")
+    let kid = Uuid::new_v4();
+    let (envelope, jwk) = security::signing_key(app.0.kek, id, kid).await?;
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
         .bind(id)
         .bind(kid)
         .bind(envelope)
@@ -547,6 +548,8 @@ async fn resume(
     if updated != 1 {
         return Err(Error::bad("domain_check_expired"));
     }
+    sqlx::query("UPDATE signing_keys SET published_at=clock_timestamp() WHERE project_id=$1 AND state='next'")
+        .bind(id).execute(&mut *tx).await?;
     audit(
         &mut tx,
         Some(id),

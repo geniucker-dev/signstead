@@ -144,16 +144,15 @@ fn key_aad(project: Uuid, kid: Uuid) -> String {
     format!("signstead:v1:{project}:{kid}")
 }
 
-pub async fn signing_key(kek: [u8; 32], project: Uuid) -> Result<(Uuid, Vec<u8>, Value)> {
+pub async fn signing_key(kek: [u8; 32], project: Uuid, kid: Uuid) -> Result<(Vec<u8>, Value)> {
     tokio::task::spawn_blocking(move || {
         let failure = |_| Error::internal();
         let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(failure)?;
-        let kid = Uuid::new_v4();
         let der = key.to_pkcs1_der().map_err(|_| Error::internal())?;
         let envelope = seal(&kek, key_aad(project, kid).as_bytes(), der.as_bytes())?;
         let jwk = json!({"kty":"RSA","use":"sig","alg":"RS256","kid":kid,
             "n":encode(&key.n().to_bytes_be()),"e":encode(&key.e().to_bytes_be())});
-        Ok((kid, envelope, jwk))
+        Ok((envelope, jwk))
     })
     .await
     .map_err(|_| Error::internal())?

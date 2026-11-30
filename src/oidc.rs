@@ -101,12 +101,35 @@ async fn oauth_metadata(
 
 async fn jwks(State(app): State<App>, Extension(project): Extension<Project>) -> Result<Response> {
     let mut tx = project::active(&app, &project).await?;
-    let key: Value = sqlx::query_scalar("SELECT jwk FROM signing_keys WHERE project_id=$1")
-        .bind(project.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let keys: Vec<Value> = sqlx::query_scalar(
+        "SELECT jwk FROM signing_keys WHERE project_id=$1
+        AND state IN ('next','active','retiring') ORDER BY published_at,kid",
+    )
+    .bind(project.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let seconds: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
-    Ok(public(json!({"keys":[key]})))
+    let date = std::time::UNIX_EPOCH
+        + Duration::from_secs(seconds.try_into().map_err(|_| Error::internal())?);
+    Ok((
+        [
+            (
+                header::CACHE_CONTROL,
+                format!(
+                    "public, max-age={}, must-revalidate",
+                    signing_keys::JWKS_MAX_AGE
+                ),
+            ),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_owned()),
+            (header::DATE, httpdate::fmt_http_date(date)),
+        ],
+        Json(json!({"keys":keys})),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -730,16 +753,20 @@ async fn exchange(
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
             .fetch_one(&mut *tx)
             .await?;
-    let (kid, envelope): (Uuid, Vec<u8>) =
-        sqlx::query_as("SELECT kid,encrypted_key FROM signing_keys WHERE project_id=$1")
-            .bind(project.id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let expiry = now + signing_keys::TOKEN_LIFETIME;
+    let (kid, envelope): (Uuid, Vec<u8>) = sqlx::query_as(
+        "UPDATE signing_keys SET last_token_expires=GREATEST(last_token_expires,$2)
+            WHERE project_id=$1 AND state='active' RETURNING kid,encrypted_key",
+    )
+    .bind(project.id)
+    .bind(expiry)
+    .fetch_one(&mut *tx)
+    .await?;
     let der = security::decrypt(&app.0.kek, project.id, kid, &envelope)?;
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = Some(kid.to_string());
     let mut claims =
-        json!({"iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":now+300});
+        json!({"iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":expiry});
     if let Some(nonce) = request.nonce {
         claims["nonce"] = json!(nonce);
     }

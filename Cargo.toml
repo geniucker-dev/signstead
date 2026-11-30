@@ -11,6 +11,7 @@ base64 = "0.22"
 cookie = "0.18"
 dotenvy = "0.15"
 hmac = "0.12"
+httpdate = "1"
 jsonwebtoken = { version = "9", default-features = false }
 percent-encoding = "2"
 psl = "2"

@@ -2627,6 +2627,7 @@ dependencies = [
  "cookie",
  "dotenvy",
  "hmac 0.12.1",
+ "httpdate",
  "jsonwebtoken",
  "percent-encoding",
  "psl",
