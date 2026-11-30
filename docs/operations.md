@@ -29,6 +29,12 @@ After publishing, check that the project's public JWKS contains both keys. Activ
 
 ## Rewrap encrypted storage with a new KEK version
 
+Choose your deployment path before running any command:
+
+- **Compose installation still using single-file v1**: go to [First v1-to-v2 switch in Compose](#first-v1-to-v2-switch-in-compose).
+- **Compose installation already using a version directory (including v2-only via explicit `-f`)**: go to [Deployments already switched via explicit `-f` (including v2-only)](#deployments-already-switched-via-explicit--f-including-v2-only).
+- **Direct (non-Compose) deployment**: follow the generic `signstead key` CLI steps below.
+
 The original `SIGNSTEAD_KEK_FILE` is version 1. For rotation, mount a read-only key directory and set `SIGNSTEAD_KEK_DIR`. Each `VERSION.key` file contains exactly 32 random bytes. Keep each version bound to its original bytes and retain the source copy in offline backup.
 
 Use a maintenance window. Stop pre-0016 servers before the upgrade and keep them stopped during rewrap. Install both versions for the operator CLI, read the current revision from `kek-status`, and run `rewrap` against the same database (for example, moving from version 1 to version 2 at revision 0):
@@ -44,6 +50,8 @@ Rewrap updates encrypted signing keys, pending DNS challenges, passkey padding, 
 Restart with the destination key available, check readiness, sign in to a relying party, and confirm any pending TXT handoff. Remove the source from the online mount after verification, back up the database, and retain the matching active KEK version offline. On the first start or rewrap after 0016, an initialized 0014 installation keeps its existing derived passkey padding, while a fresh installation or a direct upgrade from 0013 or earlier generates independent padding once. Existing passkey credentials remain valid across this one-time change, and subsequent rewraps preserve the padding.
 
 ### First v1-to-v2 switch in Compose
+
+If your Compose deployment already uses a version directory (including v2-only), skip this section and go to [Deployments already switched via explicit `-f` (including v2-only)](#deployments-already-switched-via-explicit--f-including-v2-only).
 
 Both Compose branches below require Docker Compose (with `!reset`/`!override` and JSON config support), Bash, OpenSSL, Python 3 (with `os.link` and `os.unlink`), GNU-compatible `stat -c`, `mkdir`, `chmod`, `cat`, `wc`, `tr`, and `cmp` on the host. Keep the outer `secrets` directory private (a real directory with no group or other permission bits), and run key preparation and offline backup with a host identity authorized to read those files (do not widen valid owner/group access to make a check pass). If an interrupted run leaves any of `secrets/database_url.new`, `secrets/signing_kek.new`, `secrets/kek/1.key.new`, or `secrets/kek/2.key.new`, the helper stops without changing files; when no preparation process is running, remove a pending path only if it is confirmed to be a hard link to the regular published file (keep any unconfirmed file for inspection) and retry.
 
@@ -87,7 +95,7 @@ If `key kek-status` reports version 1 and revision 0, run the rewrap and recreat
 )
 ```
 
-From a new ordinary shell, run [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy) and verify a fresh website sign-in and any pending TXT handoff **before** retiring online version 1. Run `check-kek-directory 1 2` again before removing the two explicit online v1 paths (`secrets/kek/1.key` and `secrets/signing_kek`), then check version 2, recreate with ordinary commands, and repeat the readiness and sign-in checks:
+From a new ordinary shell, run [Check container health and configure Caddy](quickstart.md#2-check-container-health-and-configure-caddy) and verify a fresh website sign-in and any pending TXT handoff **before** retiring online version 1. Confirm both offline originals, the current active version, and that this transition matches, then run `check-kek-directory 1 2` again before removing the two explicit online v1 paths (`secrets/kek/1.key` and `secrets/signing_kek`), check version 2, recreate with ordinary commands, and repeat the readiness and sign-in checks:
 
 ```sh
 (
@@ -103,21 +111,22 @@ Keep version 1 offline with older backups.
 
 ### Deployments already switched via explicit `-f` (including v2-only)
 
-Do not run `prepare-kek-directory`, generate a new key, restore version 1, or rewrap. Using your known-working original `-f` and `-p` selection, record the active version and revision (`key kek-status` against the already-running compatible service—do not invoke a newer binary on a live database of uncertain schema), project/volume identity, and readiness.
+Do not run `prepare-kek-directory`, generate a new key, restore version 1, or rewrap. Using your known-working original `-f` and `-p` selection, record the active version (and `revision` if the compatible service reports it; otherwise record the active version, project/volume identity, and readiness, and read the first `revision` after upgrading—do not invoke a newer binary on a live database of uncertain schema).
 
 Meet the host tool and private `secrets` directory prerequisites from [First v1-to-v2 switch in Compose](#first-v1-to-v2-switch-in-compose). Persist the exact existing Compose file list, order, and separator (for example `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`)—and `COMPOSE_PROJECT_NAME` if a project name was previously selected with `-p`—by editing `.env` in place without replacing other settings. Retain the original project name, existing custom secret targets, and the database volume.
 
-From a fresh ordinary shell using that persistent selection, build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available, then run `check-kek-directory 2` using the active version reported by `key kek-status` (a failure leaves the existing service running). If upgrading from an older or unknown schema, stop the old Signstead processes after preflight and before starting or querying the new image, then recreate:
+From a fresh ordinary shell using that persistent selection, build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available. Run the no-database preflight `check-kek-directory 2` using the active version (a failure leaves the existing service running), then stop all old Signstead processes for this database (`docker compose stop signstead`) before recreating (`docker compose up -d --no-deps --force-recreate signstead`); do not continue if any step fails:
 
 ```sh
 (
   set -e
   bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose stop signstead
   docker compose up -d --no-deps --force-recreate signstead
 )
 ```
 
-Verify internal readiness, that the active policy and revision are unchanged, and a fresh sign-in at the original issuer. Offline version 1 stays offline.
+Verify internal readiness, that the active key version is unchanged (compare `revision` against the recorded value if the earlier service reported one; otherwise record the first `revision` after migration), the original project, database volume, and issuer, and a fresh sign-in. Offline version 1 stays offline.
 
 ## Restore an instance from backup
 

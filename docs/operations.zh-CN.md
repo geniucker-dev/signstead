@@ -29,6 +29,12 @@ signstead key rotate PROJECT_UUID retire OLD_KID
 
 ## 使用新 KEK 版本重加密存储
 
+执行任何命令前，请先按当前部署选择对应路径：
+
+- **仍在使用单文件 v1 的 Compose 部署**：前往[Compose 首次从 v1 切换至 v2](#compose-首次从-v1-切换至-v2)。
+- **已使用密钥目录的 Compose 部署（含通过显式 `-f` 切换至仅剩 v2）**：前往[已通过显式 `-f` 切换的部署（含仅剩 v2）](#已通过显式--f-切换的部署含仅剩-v2)。
+- **直接（非 Compose）部署**：按下方通用 `signstead key` CLI 步骤操作。
+
 初始 `SIGNSTEAD_KEK_FILE` 为版本 1。轮换时需挂载只读密钥目录并设置 `SIGNSTEAD_KEK_DIR`。每个 `VERSION.key` 文件包含恰好 32 字节随机数据。保持每个版本号与原始字节严格对应，并将源文件保存在离线备份中。
 
 请在维护窗口操作。升级前停止 0016 之前的服务实例，并在重加密期间保持停止。为运维 CLI 挂载新旧两个版本的密钥，通过 `kek-status` 读取当前修订号（revision），然后对同一数据库执行 `rewrap`（例如在修订号 0 将版本 1 切换至版本 2）：
@@ -44,6 +50,8 @@ signstead key kek-status
 使用目标版本密钥重启服务，检查就绪状态，登录一个依赖方网站，并确认所有待处理的 TXT 交接。验证完成后，从在线挂载中移除源版本密钥，备份数据库，并将匹配的活动 KEK 版本离线保存。0016 之后的首次启动或重加密时，已初始化的 0014 安装会保留原有的派生通行密钥填充，全新安装或从 0013 及更早版本直接升级则会生成一次独立填充；现有通行密钥凭据在该一次性变更中保持有效，后续重加密会保留该填充。
 
 ### Compose 首次从 v1 切换至 v2
+
+如果当前 Compose 部署已在使用密钥目录（含仅剩 v2），请跳过本节，直接前往[已通过显式 `-f` 切换的部署（含仅剩 v2）](#已通过显式--f-切换的部署含仅剩-v2)。
 
 以下两个 Compose 分支均要求宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、OpenSSL、Python 3（含 `os.link` 与 `os.unlink`）、GNU 兼容的 `stat -c` 以及 `mkdir`、`chmod`、`cat`、`wc`、`tr`、`cmp`。保持外层 `secrets` 目录私密（真实目录且无组/其他用户权限），并使用有权限读取这些文件的宿主机身份执行准备和离线备份（不要为通过检查而放宽正常的属主/属组权限）。如果上次中断遗留了 `secrets/database_url.new`、`secrets/signing_kek.new`、`secrets/kek/1.key.new` 或 `secrets/kek/2.key.new`，脚本会停止且不改动文件；在确认没有并发准备进程后，仅当确认该暂存路径是指向对应正式常规文件的硬链接时才可按确切路径删除并重试（保留任何无法确认的文件供核对）。
 
@@ -87,7 +95,7 @@ bash scripts/prepare-secrets.sh check-kek-directory 1 2
 )
 ```
 
-在新的普通终端中，**先**运行[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)并验证一次原账号登录及待处理的 TXT 交接，**再**退役在线版本 1。在删除两个明确的在线 v1 路径（`secrets/kek/1.key` 和 `secrets/signing_kek`）前再次运行 `check-kek-directory 1 2`，随后检查版本 2 并用常规命令重建服务，重复就绪和登录检查：
+在新的普通终端中，**先**运行[检查容器健康并配置 Caddy](quickstart.zh-CN.md#2-检查容器健康并配置-caddy)并验证一次原账号登录及待处理的 TXT 交接，**再**退役在线版本 1。核实两份离线原件、当前活动版本以及本次转换一致后，在删除两个明确的在线 v1 路径（`secrets/kek/1.key` 和 `secrets/signing_kek`）前再次运行 `check-kek-directory 1 2`，随后检查版本 2 并用常规命令重建服务，重复就绪和登录检查：
 
 ```sh
 (
@@ -103,21 +111,22 @@ bash scripts/prepare-secrets.sh check-kek-directory 1 2
 
 ### 已通过显式 `-f` 切换的部署（含仅剩 v2）
 
-不要运行 `prepare-kek-directory`、生成新密钥、取回 v1 或重新加密。先在已知有效的原 `-f` 与 `-p` 组合下记录当前活动版本与修订号（尽量通过原 Compose 组合查询运行中的兼容服务，不要在 schema 不确定的在线数据库上调用新镜像二进制）、项目/卷身份以及就绪状态。
+不要运行 `prepare-kek-directory`、生成新密钥、取回 v1 或重新加密。先在已知有效的原 `-f` 与 `-p` 组合下记录当前活动版本（如果兼容的运行中服务报告了 `revision`，一并记录并比对；若无此字段，则记录当前活动版本、项目/卷身份以及就绪状态，待升级后再读取首个 `revision`——不要在 schema 不确定的旧库上调用新二进制）。
 
 确认满足[Compose 首次从 v1 切换至 v2](#compose-首次从-v1-切换至-v2)中的宿主机工具与私有 `secrets` 目录前提。在 `.env` 中就地持久化原有的完整 Compose 文件列表、顺序和分隔符（例如 `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`），如果此前通过 `-p` 指定过项目名称，同时在 `.env` 中持久化对应的 `COMPOSE_PROJECT_NAME`，保留原有项目名称、其他 `.env` 设置、自定义密钥 `target` 和数据库卷。
 
-在使用该持久配置的全新普通终端中，构建或更新本地 `signstead` 镜像（`docker compose build signstead`）以获取 `signstead key check-files`，然后按 `key kek-status` 报告的活动版本运行 `check-kek-directory 2`（检查失败会保持现有服务继续运行）。如果从旧版本或未知 schema 升级，在预检通过后、启动或查询新镜像前停止旧 Signstead 进程，然后重建服务：
+在使用该持久配置的全新普通终端中，构建或更新本地 `signstead` 镜像（`docker compose build signstead`）以获取 `signstead key check-files`。先运行无数据库的 `check-kek-directory 2` 预检（检查失败会保持现有服务继续运行），再停止该数据库的所有旧 Signstead 进程（`docker compose stop signstead`），然后重建服务（`docker compose up -d --no-deps --force-recreate signstead`）；任一步骤失败都不得继续：
 
 ```sh
 (
   set -e
   bash scripts/prepare-secrets.sh check-kek-directory 2
+  docker compose stop signstead
   docker compose up -d --no-deps --force-recreate signstead
 )
 ```
 
-检查内部就绪状态、确认当前策略与修订号未变，并在原签发方完成一次新登录。离线版本 1 保持离线。
+检查内部就绪状态、确认活动密钥版本未变（若旧服务曾报告 `revision` 则比对旧值，否则记录迁移后的首个 `revision`），核对原项目、数据库卷与签发方，并完成一次新登录。离线版本 1 保持离线。
 
 ## 从备份恢复实例
 
