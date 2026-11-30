@@ -22,7 +22,7 @@ function parseDefinitions(text:string) {
 
 export function McpAdmin({configuration,members,groups,active,zh,register,change,changeSecret}:{
   configuration:McpConfiguration;
-  members:{id:string;email:string}[];
+  members:{id:string;email:string;disabled:boolean}[];
   groups:{id:string;name:string}[];
   active:boolean;
   zh:boolean;
@@ -35,6 +35,8 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
   return <>
     <section className="panel">
       <h2>{t('Resources and clients','资源与客户端')}</h2>
+      {!active && <p>{t('MCP is unavailable for this project. Saved permissions are shown below.',
+        '此项目当前无法使用 MCP。下方仍显示已保存的权限配置。')}</p>}
       {!configuration.resources.length && <p>{t('No MCP resources registered.','尚未登记 MCP 资源。')}</p>}
       {configuration.resources.map(resource=>{
         const sources=configuration.sources.filter(source=>source.resource_id===resource.id);
@@ -57,10 +59,12 @@ export function McpAdmin({configuration,members,groups,active,zh,register,change
           <h4>{t('Permission sources','权限来源')}</h4>
           {!sources.length&&<p>{t('No permissions assigned.','尚未分配权限。')}</p>}
           <ul className="rows">{sources.map(source=>{
-            const name=source.kind==='member'?members.find(user=>user.id===source.subject)?.email:
+            const member=source.kind==='member'?members.find(user=>user.id===source.subject):undefined;
+            const name=source.kind==='member'?member?.email:
               groups.find(group=>group.id===source.subject)?.name;
             return <li className="assignment" key={source.kind+source.subject+source.scope}>
               <span>{source.kind==='member'?t('Member','成员'):t('Group','组')} {name} · <code>{source.scope}</code></span>
+              {member?.disabled && <span>{t('Unavailable: member disabled','不可用：成员已禁用')}</span>}
               {active&&<Form zh={zh} secondary submit={t('Remove resource permission','撤销资源权限')}
                 action={()=>change('/mcp/access',{...source,resource:resource.id,allow:false})}/>}
             </li>;

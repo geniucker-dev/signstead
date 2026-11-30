@@ -115,7 +115,7 @@ export async function exerciseGroupAccess({
   await page.getByRole('button',{name:'Applications'}).click();
   await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(2);
   await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
-  await expect(app.getByRole('heading',{name:'Effective access'})).toHaveCount(1);
+  await expect(app.getByRole('heading',{name:'Configured access'})).toHaveCount(1);
   await expect(app.getByRole('button',{name:'Remove group access'})).toHaveCount(2);
   await update('/grant',{client_id:client.client,user_id:ungrouped,allow:false});
 
@@ -184,6 +184,23 @@ export async function exerciseGroupAccess({
   await cancelled.context().close();
   const sameName = (await details(second)).groups.find(g => g.id === secondReaders);
   expect(sameName.name).toBe('Readers');
+  await switchProject(page,'Second');
+  await switchProject(page,'Personal');
+  await page.getByRole('button',{name:'Applications'}).click();
+  await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(1);
+  await update('/groups/'+readers+'/grant',{client_id:client.client,allow:true});
+  await update('/grant',{client_id:client.client,user_id:grouped,allow:true});
+  const groupedAccess=app.locator('li').filter({has:page.getByText(groupOnlyEmail+' · Group Readers · Direct',{exact:true})});
+  for (const disabled of [true,false]) {
+    await update('/member/status',{id:grouped,disabled});
+    await switchProject(page,'Second');
+    await switchProject(page,'Personal');
+    await page.getByRole('button',{name:'Applications'}).click();
+    await expect(groupedAccess).toBeVisible();
+    await expect(groupedAccess.getByText('Unavailable: member disabled',{exact:true})).toHaveCount(disabled?1:0);
+  }
+  await update('/grant',{client_id:client.client,user_id:grouped,allow:false});
+  await update('/groups/'+readers+'/grant',{client_id:client.client,allow:false});
   await switchProject(page,'Second');
   await switchProject(page,'Personal');
   await page.getByRole('button',{name:'Applications'}).click();

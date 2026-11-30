@@ -270,10 +270,32 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     await connect(browserClient);
     await allow(browserClient);
 
+    for(const disabled of [true,false]) {
+      await owner.getByRole('button',{name:'Members & invites',exact:true}).click();
+      const member=owner.getByRole('listitem').filter({has:owner.getByText(email,{exact:true})});
+      await member.getByText('Membership status',{exact:true}).click();
+      await member.getByRole('checkbox',{name:'Confirm membership change'}).check();
+      await member.getByRole('button',{name:disabled?'Disable member':'Enable member',exact:true}).click();
+      await expect(member.getByText(/· Disabled/)).toHaveCount(disabled?1:0);
+      await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+      await expect(direct).toBeVisible();
+      await expect(direct.getByText('Unavailable: member disabled',{exact:true})).toHaveCount(disabled?1:0);
+      expect((await call(browserClient)).status).toBe(401);
+    }
+    await connect(browserClient);
+    await signInForConsent(browserClient,email);
+    await allow(browserClient);
+    expect((await call(browserClient)).status).toBe(200);
     await owner.getByRole('button',{name:'Overview',exact:true}).click();
     await owner.getByRole('checkbox',{name:/Pause sign-in/}).check();
     await owner.getByRole('button',{name:'Pause login domain',exact:true}).click();
     await expect(owner.getByText('Paused',{exact:true})).toBeVisible();
+    await owner.getByRole('button',{name:'Applications',exact:true}).click();
+    await expect(owner.getByText('Project sign-in is unavailable. Saved assignments are shown below.')).toBeVisible();
+    await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+    await expect(owner.getByText('MCP is unavailable for this project. Saved permissions are shown below.')).toBeVisible();
+    await expect(direct).toBeVisible();
+    await owner.getByRole('button',{name:'Overview',exact:true}).click();
     expect(await call(browserClient)).toEqual({status:503,body:{error:'introspection_unavailable'},challenge:null});
     await owner.getByRole('button',{name:'Start same-domain review',exact:true}).click();
     await expect(owner.getByRole('link',{name:'Open HTTPS probe',exact:true})).toBeVisible();

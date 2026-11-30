@@ -588,6 +588,8 @@ function Console() {
           </>}
           {section === 'websites' && <>
             <section className="panel"><h2>{t('Registered websites','已登记的网站')}</h2>
+              {project.state!=='active' && <p>{t('Project sign-in is unavailable. Saved assignments are shown below.',
+                '项目登录当前不可用。下方仍显示已保存的准入配置。')}</p>}
               {!details.clients.length && <p>{t('No websites yet.','尚无网站。')}</p>}
               <ul className="rows">{details.clients.map(client => <li key={client.id}>
                 <strong>{client.name}</strong>
@@ -622,12 +624,14 @@ function Console() {
                           .map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select>
                       </div>
                     </Form>}
-                  <h3>{t('Effective access','有效准入')}</h3>
+                  <h3>{t('Configured access','已配置的准入')}</h3>
                   <ul className="rows">{details.members.map(member => {
                     const sources = details.access.filter(source => source.client_id === client.id && source.user_id === member.id);
-                    return sources.length ? <li key={member.id}>{member.email} · {sources.map(source => source.group_id
+                    return sources.length ? <li key={member.id}><span>{member.email} · {sources.map(source => source.group_id
                       ? t('Group','用户组') + ' ' + details.groups.find(group => group.id === source.group_id)?.name
-                      : t('Direct','直接分配')).join(' · ')}</li> : null;
+                      : t('Direct','直接分配')).join(' · ')}</span>
+                      {member.disabled && <> · <span>{t('Unavailable: member disabled','不可用：成员已禁用')}</span></>}
+                    </li> : null;
                   })}</ul>
                 </>}
                 {project.state === 'active' && details.members.some(member => !details.grants.some(g => g.user_id === member.id && g.client_id === client.id)) &&
