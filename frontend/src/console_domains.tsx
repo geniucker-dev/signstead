@@ -8,8 +8,9 @@ export type DomainProject = {
 
 export type DomainRecord = {name:string;type:'TXT';value:string};
 
-export function DomainPanel({project,instance,zh,change,websites,record}:{
+export function DomainPanel({project,instance,zh,change,websites,record,recordStatus,refresh}:{
   project:DomainProject; instance:boolean; zh:boolean; websites:string[]; record?:DomainRecord|null;
+  recordStatus:'checking'|'ready'|'unavailable'; refresh:()=>void;
   change:<T=void>(action:string,body:unknown)=>Promise<T>;
 }) {
   const t=(en:string,cn:string)=>zh?cn:en;
@@ -21,6 +22,7 @@ export function DomainPanel({project,instance,zh,change,websites,record}:{
   });
   return <section className="panel">
     <h2>{t('Login domain','登录域名')}</h2>
+    <button type="button" className="secondary" onClick={refresh}>{t('Refresh domain status','刷新域名状态')}</button>
     <dl>
       {draft && <><dt>{t('Candidate host','候选域名')}</dt><dd>{project.candidate_host??'—'}</dd></>}
       <dt>{t('Host','域名')}</dt><dd>{project.host??'—'}</dd>
@@ -47,15 +49,18 @@ export function DomainPanel({project,instance,zh,change,websites,record}:{
       action={()=>change('/domain/release',{host:project.host,revision:project.domain_revision})}/>}
     {awaitingTxt && <>
       <h3>{t('Verify domain ownership','验证域名所有权')}</h3>
-      <p>{t('Publish this record or send all three fields to the person who manages DNS. The instance administrator verifies it. Reload the project to check for a replacement.',
-        '请发布此记录，或把名称、类型和值交给 DNS 管理员。由实例管理员完成验证。重新加载项目可查看是否有新记录。')}</p>
+      <p>{t('Publish this record or send all three fields to the person who manages DNS. The instance administrator verifies it.',
+        '请发布此记录，或把名称、类型和值交给 DNS 管理员。由实例管理员完成验证。')}</p>
       <p>{t('Point the login host to the instance entry using the A, AAAA or CNAME record provided by the instance administrator.',
         '请按实例管理员提供的 A、AAAA 或 CNAME 记录，将登录域名指向实例入口。')}</p>
       {record ? <>
         <dl><dt>{t('TXT record name','TXT 记录名称')}</dt><dd><code>{record.name}</code></dd>
           <dt>{t('Record type','记录类型')}</dt><dd><code>{record.type}</code></dd></dl>
-        <CopyCredential zh={zh} label={t('TXT record value','TXT 记录值')} value={record.value}/>
-      </> : <p>{instance
+        <CopyCredential key={project.domain_revision} zh={zh} label={t('TXT record value','TXT 记录值')} value={record.value}/>
+      </> : recordStatus==='checking' ? <p role="status">{t('Checking the current TXT record…','正在核对当前 TXT 记录…')}</p>
+        : recordStatus==='unavailable' ? <p>{t('Could not check the current TXT record. Refresh domain status to try again.',
+          '无法核对当前 TXT 记录，请刷新域名状态后重试。')}</p>
+        : <p>{instance
         ? t('The current value is unavailable. Replace the TXT challenge to show a fresh record here.',
             '当前记录值不可用，请更换 TXT 挑战以显示新记录。')
         : t('Ask the instance administrator to replace the TXT challenge. The new record will appear here.',

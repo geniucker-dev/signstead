@@ -167,8 +167,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await page.getByRole('button',{name:'Audit',exact:true}).click();
   await page.getByRole('button',{name:'Overview',exact:true}).click();
   await expect(page.getByLabel('TXT record value')).toHaveValue(firstRecord);
-  await delegate.reload();
-  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
+  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
   await expect(delegate.getByLabel('TXT record value')).toHaveValue(firstRecord);
   await expect(delegate.getByText('_signstead.'+host,{exact:true})).toBeVisible();
   await expect(delegate.getByText('TXT',{exact:true})).toBeVisible();
@@ -178,15 +177,52 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await expect(delegate.getByLabel('TXT 记录值')).toHaveValue(firstRecord);
   await expect(delegate.getByText(/将登录域名指向实例入口/)).toBeVisible();
   await delegate.getByLabel('语言').selectOption('en');
+  await delegate.context().grantPermissions(['clipboard-read','clipboard-write'],{origin:new URL(delegate.url()).origin});
+  await delegate.getByRole('button',{name:'Copy',exact:true}).click();
+  await expect(delegate.getByText('Copied',{exact:true})).toBeVisible();
+  expect(await delegate.evaluate(()=>navigator.clipboard.readText())).toBe(firstRecord);
+  await delegate.getByRole('button',{name:'Audit',exact:true}).click();
   await page.getByRole('button',{name:'Replace TXT challenge'}).click();
   await expect(page.getByLabel('TXT record value')).not.toHaveValue(firstRecord);
-  const expected=await page.getByLabel('TXT record value').inputValue();
+  const replaced=await page.getByLabel('TXT record value').inputValue();
   await peer.getByRole('button',{name:'Replace TXT challenge'}).click();
-  await expect(peer.getByLabel('TXT record value')).toHaveValue(expected);
-  await delegate.reload();
-  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
-  await expect(delegate.getByLabel('TXT record value')).toHaveValue(expected);
+  await expect(peer.getByLabel('TXT record value')).toHaveValue(replaced);
+  await delegate.getByRole('button',{name:'Overview',exact:true}).click();
+  await expect(delegate.getByLabel('TXT record value')).toHaveValue(replaced);
+  await expect(delegate.getByText('Copied',{exact:true})).toHaveCount(0);
+  const delayed=await holdConsoleResponse(delegate,'','GET');
+  let latest;
+  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
+  await delayed.seen;
+  try {
+    await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
+    await page.getByRole('button',{name:'Replace TXT challenge'}).click();
+    await expect(page.getByLabel('TXT record value')).not.toHaveValue(replaced);
+    latest=await page.getByLabel('TXT record value').inputValue();
+    // Chromium headless does not emit focus when bringing a tab forward.
+    await delegate.bringToFront();
+    await delegate.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
+    await expect(delegate.getByLabel('TXT record value')).toHaveValue(latest);
+  } finally {
+    await delayed.release();
+  }
+  await expect(delegate.getByLabel('TXT record value')).toHaveValue(latest);
   const dnsValue=await delegate.getByLabel('TXT record value').inputValue();
+  await delegate.getByRole('button',{name:'Copy',exact:true}).click();
+  await expect(delegate.getByText('Copied',{exact:true})).toBeVisible();
+  expect(await delegate.evaluate(()=>navigator.clipboard.readText())).toBe(dnsValue);
+  const losingScope=await holdConsoleResponse(delegate,'','GET');
+  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
+  await losingScope.seen;
+  try {
+    const principal=(await control(page,'/administrators')).body.users.find(user=>user.email==='domain-proposer@example.test');
+    expect((await control(page,'/administrators/'+principal.id+'/access',{operation:'remove_project',project_id:project})).status).toBe(204);
+    await delegate.getByRole('button',{name:'Refresh domain status'}).click();
+    await expect(delegate.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  } finally {
+    await losingScope.release();
+  }
+  await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
   expect((await fixtureFetch(external+probe)).status).toBe(404);
   expect((await control(page,path+'/activate',{probe:'unverified'})).body.error).toBe('domain_ownership_required');
   await publish('_signstead.'+host,firstRecord);
@@ -228,9 +264,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const active=(await control(page,path)).body;
   expect(active.project.state).toBe('active');
   expect(active.events.some(event=>event.action==='domain.retired')).toBe(false);
-  await delegate.reload();
-  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
-  await expect(delegate.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+  await expect(delegate.getByRole('button',{name:'Independent project',exact:true})).toHaveCount(0);
   await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
   await delegate.context().close();
 
@@ -309,7 +343,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
 
   await page.getByRole('button',{name:'Start same-domain review'}).click();
   const resumeTxt=await page.getByLabel('TXT record value').inputValue();
-  expect(resumeTxt).not.toBe(expected);
+  expect(resumeTxt).not.toBe(dnsValue);
   await page.getByRole('button',{name:'Verify DNS TXT'}).click();
   await expect(page.getByRole('alert')).toContainText('expected TXT value');
   await publish('_signstead.'+host,resumeTxt);

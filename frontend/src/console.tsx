@@ -64,6 +64,7 @@ function Console() {
   const scopeRequest = useRef(0);
   const selectedProject = useRef('');
   const [refreshing, setRefreshing] = useState(false);
+  const [recordStatus, setRecordStatus] = useState<'checking'|'ready'|'unavailable'>('checking');
   const [selected, setSelected] = useState('');
   const [showAdministrators, setShowAdministrators] = useState(false);
   const path = `${base}/projects/${selected}`;
@@ -153,6 +154,7 @@ function Console() {
   async function refreshDetails(projectPath: string, projectView: number) {
     if (view.current !== projectView) return;
     const request = ++detailsRequest.current;
+    setRecordStatus('checking');
     try {
       const result = await api<Details>(projectPath);
       if (view.current === projectView && detailsRequest.current === request) {
@@ -161,9 +163,13 @@ function Console() {
           setError(new ApiError(409,'delivery_project_inactive'));
         }
         setDetails(result);
+        setRecordStatus('ready');
       }
     } catch (error) {
-      if (view.current === projectView && detailsRequest.current === request) throw error;
+      if (view.current === projectView && detailsRequest.current === request) {
+        setRecordStatus('unavailable');
+        throw error;
+      }
     }
   }
 
@@ -207,6 +213,21 @@ function Console() {
       if (view.current === projectView) setRefreshing(false);
     });
   }, [path, selected]);
+
+  function refreshOverview() {
+    if (!selected || selectedProject.current !== selected) return;
+    const projectView=view.current;
+    void refreshDetails(path,projectView).catch(async error=>{
+      try { await projectError(error,projectView); report(projectView,error); }
+      catch (refreshError) { report(projectView,refreshError); }
+    });
+  }
+
+  useEffect(()=>{
+    if (!selected || section!=='overview') return;
+    window.addEventListener('focus',refreshOverview);
+    return ()=>window.removeEventListener('focus',refreshOverview);
+  },[path,selected,section]);
 
   async function changeProject<T = void>(action: string, body: unknown): Promise<T> {
     const projectView = view.current;
@@ -381,7 +402,11 @@ function Console() {
             <select id="project-switch" value={selected} disabled={Boolean(delivery) || adminDelivery} onChange={e => selectProject(e.target.value)}>
               {listing.projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
             </select>
-            {nav.map(([key, label]) => <button className="nav-button" key={key} aria-current={section === key ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => { if (!deliveryLocked.current) setSection(key); }}>{label}</button>)}
+            {nav.map(([key, label]) => <button className="nav-button" key={key} aria-current={section === key ? 'page' : undefined} disabled={Boolean(delivery) || adminDelivery} onClick={() => {
+              if (deliveryLocked.current) return;
+              if (key==='overview') refreshOverview();
+              setSection(key);
+            }}>{label}</button>)}
           </>}
         </nav>
       </aside>
@@ -421,7 +446,8 @@ function Console() {
             <span className="state">{stateLabel(project.state)}</span></div>
           {section === 'overview' && <>
             <DomainPanel key={project.id} project={project} instance={listing.instance_admin} zh={zh} change={changeProject}
-              websites={details.clients.map(client => client.name)} record={details.domain_record}/>
+              websites={details.clients.map(client => client.name)} record={recordStatus==='ready'?details.domain_record:undefined}
+              recordStatus={recordStatus} refresh={refreshOverview}/>
             {project.state !== 'retired' && listing.instance_admin && <section className="panel">
               <h2>{project.state === 'draft' ? t('Release draft','取消草稿') : t('Retire login domain','退役登录域名')}</h2>
               {project.state !== 'draft' && <p>{t('Retirement is permanent. It revokes Signstead sessions and shuts down the project login domain. Existing website sessions are managed by each website.', '退役不可逆，将吊销 Signstead 会话并关闭项目登录域名。现有网站会话由各网站自行管理。')}</p>}
