@@ -220,7 +220,7 @@ export function McpConsent() {
         </>}
         {request.status==='unavailable'&&<p role="status">{t('Your account cannot grant all requested operations. Ask your project administrator for access.',
           '当前账号无法授权全部请求操作，请联系项目管理员。')}</p>}
-        {request.status==='consent'&&<Form zh={zh} disabled={blocked} submit={t('Allow connection','允许连接')}
+        {request.status==='consent'&&<Form key={request.review} zh={zh} disabled={blocked} submit={t('Allow connection','允许连接')}
           action={fields=>decide(true,fields.offline==='on')}>
           {request.offline&&<label className="check"><input name="offline" type="checkbox"/>
             {t('Allow this client to use the listed permissions after I leave, for up to 30 days.',

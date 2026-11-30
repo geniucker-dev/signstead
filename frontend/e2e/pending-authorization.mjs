@@ -42,3 +42,30 @@ export async function holdAuthorizationRead(page, endpoint) {
     },
   };
 }
+
+export async function mountWithoutFocus(page, pathname) {
+  await page.addInitScript(pathname=>{
+    if (location.pathname!==pathname || sessionStorage.getItem('fixture-unfocused')) return;
+    sessionStorage.setItem('fixture-unfocused','1');
+    Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true});
+  },pathname);
+}
+
+export async function restoreVisibilityWithoutFocus(page) {
+  await page.evaluate(async()=>{
+    Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true});
+    Object.defineProperty(document,'hidden',{value:true,configurable:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+}
+
+export async function firstAuthorizationFocus(page) {
+  await page.bringToFront();
+  await page.evaluate(()=>{
+    delete document.hasFocus;
+    window.dispatchEvent(new FocusEvent('focus'));
+  });
+}

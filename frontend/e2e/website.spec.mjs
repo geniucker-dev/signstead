@@ -1,5 +1,5 @@
 import { exerciseMcp } from './mcp-flow.mjs';
-import { backgroundAuthorization, foregroundAuthorization, holdAuthorizationRead } from './pending-authorization.mjs';
+import { backgroundAuthorization, firstAuthorizationFocus, foregroundAuthorization, holdAuthorizationRead, mountWithoutFocus, restoreVisibilityWithoutFocus } from './pending-authorization.mjs';
 import { exercisePasskeyReview } from './passkey-review.mjs';
 import { exercisePasskeys } from './passkeys.mjs';
 import { exerciseDomains } from './domains.mjs';
@@ -439,9 +439,12 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   }
   const tabs = await browser.newContext();
   const contextRead = '/api/project/authorization';
-  async function openPending(state, prompt, delay=false) {
+  async function openPending(state, prompt, delay=false, unfocused=false) {
     const tab = await tabs.newPage();
     const held = delay ? await holdAuthorizationRead(tab,contextRead) : undefined;
+    if (unfocused) await mountWithoutFocus(tab,'/login');
+    let reads=0;
+    tab.on('request',r=>{if(new URL(r.url()).pathname===contextRead) reads++;});
     await tab.bringToFront();
     const verifier = randomBytes(32).toString('base64url');
     await tab.goto(primary + '/oauth/authorize?' + new URLSearchParams({
@@ -450,8 +453,11 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
       ...(prompt ? {prompt} : {})
     }));
     if (held) expect(await held.captured).toMatchObject({status:'login'});
-    else await expect(tab.getByLabel('Email')).toBeVisible();
-    return {tab,state,verifier,held};
+    else if (unfocused) {
+      await expect(tab.getByText('Checking sign-in…',{exact:true})).toBeVisible();
+      await expect(tab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
+    } else await expect(tab.getByLabel('Email')).toBeVisible();
+    return {tab,state,verifier,held,reads:()=>reads};
   }
   const attempts = [await openPending('tab-one'),await openPending('tab-two',undefined,true)];
   const {tab:secondTab,held:initial} = attempts[1];
@@ -481,7 +487,11 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await forcedTab.getByLabel('Password',{exact:true}).fill(memberPassword);
   const focusRead = await holdAuthorizationRead(forcedTab,contextRead);
   await backgroundAuthorization(forcedTab,secondTab);
-  await foregroundAuthorization(forcedTab);
+  const beforeVisible=forced.reads();
+  await restoreVisibilityWithoutFocus(forcedTab);
+  await expect(oldForm).toBeDisabled();
+  expect(forced.reads()).toBe(beforeVisible);
+  await firstAuthorizationFocus(forcedTab);
   expect(await focusRead.captured).toMatchObject({status:'login'});
   await expect(oldForm).toBeDisabled();
   await expect(forcedTab.getByRole('button',{name:'Sign in with a passkey'})).toBeDisabled();
@@ -527,7 +537,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await assignedApp.getByRole('button',{name:'Assign website'}).click();
   await expect(assignedApp.getByRole('button',{name:'Remove access'})).toHaveCount(2);
 
-  const stale = await openPending('reviewed-account','login');
+  const stale = await openPending('reviewed-account','login',false,true);
   const reviewed = stale.tab;
   const loginTab = await tabs.newPage();
   const loginAs = async address => {
@@ -536,10 +546,10 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     await expect(loginTab).toHaveURL(primary+'/account');
   };
   const capture = () => reviewed.waitForResponse(response=>new URL(response.url()).pathname===contextRead);
-  await backgroundAuthorization(reviewed,loginTab);
   await loginAs(email);
-  let current=capture();
-  await foregroundAuthorization(reviewed);
+  expect(stale.reads()).toBe(0);
+  const current=capture();
+  await firstAuthorizationFocus(reviewed);
   let proof=(await (await current).json()).review;
   await expect(reviewed.getByText(email,{exact:true})).toBeVisible();
   const transaction=new URL(reviewed.url()).searchParams.get('transaction');
@@ -755,7 +765,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
     expectedAccount:{...original,note:'saved test note'}});
   await exercisePasskeyReview({owner:page,browser,email,memberPassword});
-  await exerciseMcp({owner:page,browser,email,memberPassword,websiteAccess:activeB.access,ageRecords});
+  await exerciseMcp({owner:page,browser,email,memberPassword,reviewedMember:secondEmail,websiteAccess:activeB.access,ageRecords});
   await page.getByRole('button',{name:'Second',exact:true}).click();
   await page.getByRole('button',{name:'Overview'}).click();
   await page.getByLabel('Confirm this change').check();

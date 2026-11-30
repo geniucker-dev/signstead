@@ -14,7 +14,7 @@ export function usePendingAuthorization<T>(path?: string) {
     let generation = 0;
     let checked = false;
     let expired = false;
-    let away = document.hidden;
+    let away = document.hidden || !document.hasFocus();
     let initialized: Promise<string> | undefined;
     const invalidate = () => {
       generation++;
@@ -59,7 +59,7 @@ export function usePendingAuthorization<T>(path?: string) {
       invalidate();
     };
     const visibility = () => {
-      if (document.hidden) background();
+      if (document.hidden || !document.hasFocus()) background();
       else foreground();
     };
     controls.current = {
@@ -74,7 +74,7 @@ export function usePendingAuthorization<T>(path?: string) {
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('blur', background);
     window.addEventListener('focus', foreground);
-    foreground();
+    if (!away) foreground();
     return () => {
       generation++;
       controls.current = undefined;

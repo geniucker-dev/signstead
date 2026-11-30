@@ -1,5 +1,5 @@
 import {expect} from '@playwright/test';
-import {backgroundAuthorization,foregroundAuthorization,holdAuthorizationRead} from './pending-authorization.mjs';
+import {backgroundAuthorization,firstAuthorizationFocus,foregroundAuthorization,holdAuthorizationRead,mountWithoutFocus} from './pending-authorization.mjs';
 import {fixtureFetch, primary, secondary, rp} from './network.mjs';
 import {resourceURI, rootResourceURI, otherResourceURI, clientCallback, metadataPath} from './mcp-fixture.mjs';
 
@@ -84,7 +84,7 @@ async function allow(page,offline=false) {
   await expect(page.locator('body')).toContainText('"offline":'+offline);
 }
 
-export async function exerciseMcp({owner,browser,email,memberPassword,websiteAccess,ageRecords}) {
+export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMember,websiteAccess,ageRecords}) {
   const resourceName='Synthetic sample resource';
   owner.setDefaultTimeout(10_000);
   await openProject(owner,'Second');
@@ -330,7 +330,7 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     await expect(owner.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
-    await exerciseOffline({owner,browser,email,region,ageRecords});
+    await exerciseOffline({owner,browser,email,region,ageRecords,memberPassword,reviewedMember});
     await exerciseRootResource({owner,browser,email,subject});
     await owner.getByRole('button',{name:'Projects',exact:true}).click();
   } finally {
@@ -395,7 +395,69 @@ async function exerciseRootResource({owner,browser,email,subject}) {
   }
 }
 
-async function exerciseOffline({owner,browser,email,region,ageRecords}) {
+async function verifyOfflineReview({browser,region,email,reviewedMember,memberPassword}) {
+  const otherEmail=reviewedMember;
+  const slot='offline-review';
+  await applyPermission(region,otherEmail,scope);
+  const context=await browser.newContext();
+  try {
+    const consent=await context.newPage();
+    const login=await context.newPage();
+    const enter=async(address,password)=>{
+      await login.goto(primary+'/login');
+      await login.getByLabel('Email',{exact:true}).fill(address);
+      await login.getByLabel('Password',{exact:true}).fill(password);
+      await login.getByRole('button',{name:'Sign in',exact:true}).click();
+      await expect(login.getByText(address,{exact:true})).toBeVisible();
+    };
+    const endpoint='/api/project/mcp/consent';
+    const read=()=>consent.waitForResponse(r=>new URL(r.url()).pathname===endpoint && r.request().method()==='GET');
+    const choice=consent.getByRole('checkbox',{name:offlineConsent,exact:true});
+    await mountWithoutFocus(consent,'/consent');
+    let reads=0;
+    consent.on('request',r=>{if(new URL(r.url()).pathname===endpoint) reads++;});
+    await connect(consent,scope,{client:slot,offline:'1'});
+    await expect(consent.getByText('Checking sign-in…',{exact:true})).toBeVisible();
+    await expect(consent.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
+    const ownerPassword='member recovered password for passkey test again';
+    await enter(email,ownerPassword);
+    expect(reads).toBe(0);
+    await firstAuthorizationFocus(consent);
+    await expect(consent.getByText(email,{exact:true})).toBeVisible();
+    await expect(choice).not.toBeChecked();
+    await choice.check();
+    await backgroundAuthorization(consent,login);
+    const sameReview=read();
+    await foregroundAuthorization(consent);
+    await sameReview;
+    await expect(choice).toBeChecked();
+
+    // Keep the old UI in the headless shell, then let the real stale submit
+    // return 409 and drive the page's own read path.
+    await enter(email,ownerPassword);
+    const conflict=consent.waitForResponse(r=>new URL(r.url()).pathname===endpoint && r.status()===409);
+    await consent.getByRole('button',{name:'Allow connection'}).click();
+    await conflict;
+    await expect(choice).not.toBeChecked();
+
+    await choice.check();
+    await backgroundAuthorization(consent,login);
+    await enter(otherEmail,memberPassword);
+    await foregroundAuthorization(consent);
+    await expect(consent.getByText(otherEmail,{exact:true})).toBeVisible();
+    await expect(choice).not.toBeChecked();
+    await allow(consent);
+    expect(await refresh(consent)).toMatchObject({status:400,body:{error:'no_refresh_token'}});
+    await approveOffline(consent,slot);
+    expect(await refresh(consent)).toMatchObject({status:200,body:{scope}});
+    await consent.goto(primary+'/account');
+    const connection=consent.getByRole('listitem').filter({has:consent.getByRole('heading',{name:'Offline review client',exact:true})});
+    await connection.getByRole('button',{name:'Disconnect',exact:true}).click();
+    await expect(connection).toHaveCount(0);
+  } finally { await context.close(); }
+}
+
+async function exerciseOffline({owner,browser,email,region,ageRecords,memberPassword,reviewedMember}) {
   await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
   async function register(name,slot,allowOffline) {
     await region.getByLabel('MCP client name',{exact:true}).fill(name);
@@ -431,6 +493,8 @@ async function exerciseOffline({owner,browser,email,region,ageRecords}) {
     expect((await (await fixtureFetch(primary+'/.well-known/openid-configuration')).json()).grant_types_supported)
       .toEqual(['authorization_code']);
     await register('Independent sample reader','independent',true);
+    await register('Offline review client','offline-review',true);
+    await verifyOfflineReview({browser,region,email,reviewedMember,memberPassword});
 
     await connect(first,scope,{client:'offline',offline:'1'});
     await signInForConsent(first,email);
