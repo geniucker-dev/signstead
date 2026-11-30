@@ -116,32 +116,47 @@ struct Invitation {
 struct Acceptance {
     token: String,
     password: String,
+    #[serde(default)]
+    existing: bool,
 }
 
-async fn pending_email(db: &PgPool, project: Uuid, proof: &[u8]) -> Result<String> {
-    sqlx::query_scalar("SELECT email FROM invites WHERE project_id=$1 AND digest=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp()")
-        .bind(project).bind(proof).fetch_optional(db).await?.ok_or_else(|| Error::bad("invalid_invite"))
+type MemberCredential = (Uuid, String, bool, String);
+const MEMBER_CREDENTIAL: &str =
+    "SELECT id,password_hash,disabled_at IS NOT NULL,passkeys_valid_after::text
+    FROM project_users WHERE project_id=$1 AND email=$2";
+const OPEN_INVITE: &str = "i.consumed_at IS NULL AND i.revoked_at IS NULL AND NOT i.replaced
+    AND i.expires_at>clock_timestamp()";
+
+fn invalid_invite() -> Error {
+    Error::bad("invalid_invite")
 }
+
 async fn preview(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     Json(input): Json<Invitation>,
 ) -> Result<Json<Value>> {
-    let (email, groups): (String, Vec<String>) = sqlx::query_as(
+    let mut tx = active(&app, &project).await?;
+    let (email, groups, existing): (String, Vec<String>, bool) = sqlx::query_as(&format!(
         "SELECT i.email, ARRAY(
             SELECT g.name FROM invite_groups ig JOIN project_groups g
               ON (g.project_id,g.id)=(ig.project_id,ig.group_id)
-            WHERE ig.project_id=i.project_id AND ig.invite_digest=i.digest ORDER BY lower(g.name))
-         FROM invites i WHERE i.project_id=$1 AND i.digest=$2 AND i.consumed_at IS NULL
-         AND i.expires_at>clock_timestamp()",
-    )
+            WHERE ig.project_id=i.project_id AND ig.invite_digest=i.digest ORDER BY lower(g.name)),
+            u.id IS NOT NULL
+         FROM invites i LEFT JOIN project_users u ON (u.project_id,u.email)=(i.project_id,i.email)
+         WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE} AND u.disabled_at IS NULL"
+    ))
     .bind(project.id)
     .bind(digest(&input.token))
-    .fetch_optional(&app.0.db)
+    .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| Error::bad("invalid_invite"))?;
-    Ok(Json(json!({"email":email,"groups":groups})))
+    .ok_or_else(invalid_invite)?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"email":email,"groups":groups,"existing":existing}),
+    ))
 }
+
 async fn accept(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -149,24 +164,70 @@ async fn accept(
     Json(input): Json<Acceptance>,
 ) -> Result<Response> {
     let proof = digest(&input.token);
-    pending_email(&app.0.db, project.id, &proof).await?;
-    let hash = new_password(&app, input.password).await?;
+    let email: String = sqlx::query_scalar(&format!(
+        "SELECT i.email FROM invites i WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE}"
+    ))
+    .bind(project.id)
+    .bind(&proof)
+    .fetch_optional(&app.0.db)
+    .await?
+    .ok_or_else(invalid_invite)?;
+    app.limit(Some(project.id), "member.invite.accept", &email)?;
+    let member: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
+        .bind(project.id)
+        .bind(&email)
+        .fetch_optional(&app.0.db)
+        .await?;
+    let new_hash = match &member {
+        Some((_, hash, false, _)) if input.existing => {
+            if !password(&app, input.password, Some(hash.clone())).await? {
+                return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+            }
+            None
+        }
+        None if !input.existing => Some(new_password(&app, input.password).await?),
+        _ => return Err(invalid_invite()),
+    };
     let mut tx = changing_session(&app, &project).await?;
-    let email: String = sqlx::query_scalar("UPDATE invites SET consumed_at=clock_timestamp()
-        WHERE project_id=$1 AND digest=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING email")
-        .bind(project.id).bind(&proof).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::bad("invalid_invite"))?;
-    let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO project_users VALUES ($1,$2,$3,$4)")
+    let current: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
+        .bind(project.id)
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if current != member {
+        return Err(invalid_invite());
+    }
+    let consumed = sqlx::query(&format!(
+        "UPDATE invites i SET consumed_at=clock_timestamp()
+        WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE}"
+    ))
+    .bind(project.id)
+    .bind(&proof)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if consumed == 0 {
+        return Err(invalid_invite());
+    }
+    let id = if let Some(hash) = new_hash {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO project_users (project_id,id,email,password_hash) VALUES ($1,$2,$3,$4)",
+        )
         .bind(project.id)
         .bind(id)
         .bind(email)
         .bind(hash)
         .execute(&mut *tx)
         .await?;
+        id
+    } else {
+        member.ok_or_else(invalid_invite)?.0
+    };
     let groups: Vec<Uuid> = sqlx::query_scalar(
         "INSERT INTO group_members (project_id,group_id,user_id)
          SELECT project_id,group_id,$3 FROM invite_groups WHERE project_id=$1 AND invite_digest=$2
-         RETURNING group_id",
+         ON CONFLICT DO NOTHING RETURNING group_id",
     )
     .bind(project.id)
     .bind(proof)
@@ -202,21 +263,30 @@ async fn login(
 ) -> Result<Response> {
     let email = security::email(&input.email)?;
     app.limit(Some(project.id), "project.login", &email)?;
-    let row = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id,password_hash FROM project_users WHERE project_id=$1 AND email=$2",
+    let row: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
+        .bind(project.id)
+        .bind(&email)
+        .fetch_optional(&app.0.db)
+        .await?;
+    let enabled = row.as_ref().filter(|(_, _, disabled, _)| !disabled);
+    if !password(
+        &app,
+        input.password,
+        enabled.map(|(_, hash, _, _)| hash.clone()),
     )
-    .bind(project.id)
-    .bind(email)
-    .fetch_optional(&app.0.db)
-    .await?;
-    if !password(&app, input.password, row.as_ref().map(|(_, h)| h.clone())).await? {
+    .await?
+    {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    let (id, hash) = row.ok_or_else(Error::unauthorized)?;
+    let (id, _, _, _) = enabled.ok_or_else(Error::unauthorized)?;
+    let id = *id;
     let mut tx = changing_session(&app, &project).await?;
-    let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND id=$2 AND password_hash=$3)")
-        .bind(project.id).bind(id).bind(hash).fetch_one(&mut *tx).await?;
-    if !current {
+    let current: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
+        .bind(project.id)
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if current != row {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
     audit(
@@ -248,12 +318,16 @@ pub(crate) async fn issue(
 ) -> Result<Response> {
     clear(&mut tx, headers, project).await?;
     let value = token();
-    sqlx::query("INSERT INTO project_sessions (project_id,digest,user_id) VALUES ($1,$2,$3)")
+    let inserted = sqlx::query("INSERT INTO project_sessions (project_id,digest,user_id)
+        SELECT $1,$2,u.id FROM project_users u WHERE u.project_id=$1 AND u.id=$3 AND u.disabled_at IS NULL")
         .bind(project)
         .bind(digest(&value))
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::unauthorized());
+    }
     tx.commit().await?;
     Ok((
         [(
@@ -289,6 +363,8 @@ pub async fn session(
     Ok(sqlx::query_as(
         "UPDATE project_sessions SET last_seen=clock_timestamp()
         WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() AND last_seen>clock_timestamp()-interval '7 days'
+        AND EXISTS (SELECT 1 FROM project_users u
+            WHERE (u.project_id,u.id)=(project_sessions.project_id,project_sessions.user_id) AND u.disabled_at IS NULL)
         RETURNING user_id,digest",
     )
     .bind(project)

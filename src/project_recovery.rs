@@ -23,7 +23,7 @@ pub(crate) async fn issue(
 ) -> Result<Json<Value>> {
     let (mut tx, actor, project) = console::active_admin(&app, &headers, project, true).await?;
     let target: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND id=$2)",
+        "SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND id=$2 AND disabled_at IS NULL)",
     )
     .bind(project.id)
     .bind(input.user)
@@ -108,7 +108,7 @@ async fn preview(
     let (email, revoke): (String, bool) = sqlx::query_as(
         &format!("SELECT u.email,r.revoke_passkeys FROM project_recoveries r
         JOIN project_users u ON (u.project_id,u.id)=(r.project_id,r.user_id)
-        WHERE r.project_id=$1 AND r.digest=$2 AND r.expires_at>clock_timestamp() AND {ISSUER_ACTIVE}"),
+        WHERE r.project_id=$1 AND r.digest=$2 AND r.expires_at>clock_timestamp() AND u.disabled_at IS NULL AND {ISSUER_ACTIVE}"),
     )
     .bind(project.id)
     .bind(digest(&input.token))
@@ -119,7 +119,7 @@ async fn preview(
     Ok(Json(json!({"email":email,"revoke_passkeys":revoke})))
 }
 
-async fn invalidate_sessions(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Result<()> {
+pub(crate) async fn invalidate_sessions(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM project_sessions WHERE project_id=$1 AND user_id=$2")
         .bind(project)
         .bind(user)
@@ -160,7 +160,7 @@ async fn finish(
     let password = new_password(&app, input.password).await?;
     let mut tx = lock_recovery(&app, &project, "FOR UPDATE").await?;
     let (user,revoke): (Uuid,bool) = sqlx::query_as(&format!("DELETE FROM project_recoveries r
-        WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() AND {ISSUER_ACTIVE} RETURNING user_id,revoke_passkeys"))
+        WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() AND EXISTS (SELECT 1 FROM project_users u WHERE (u.project_id,u.id)=(r.project_id,r.user_id) AND u.disabled_at IS NULL) AND {ISSUER_ACTIVE} RETURNING user_id,revoke_passkeys"))
         .bind(project.id).bind(proof).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     sqlx::query("UPDATE project_users SET password_hash=$3 WHERE project_id=$1 AND id=$2")
         .bind(project.id)

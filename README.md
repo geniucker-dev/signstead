@@ -69,6 +69,16 @@ In **Members & invites**, open **Recover account** for the member after verifyin
 
 Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) under MPL-2.0. Release source for the library and related WebAuthn crates is available from [upstream](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d). The transitive [crypto-glue 0.2.3 source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) is the exact unmodified release pinned in Cargo.lock and is licensed under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The selected RustCrypto backend uses the existing Rust image. Passkey enrollment needs a secure browser context with the standard WebAuthn JSON APIs.
 
+### Private website example
+
+For a private website, register its exact OIDC callback on the Personal project and assign only your own project member account. The local test RP uses a synthetic observation and checks both login and direct access to its protected page and data. The real website controls its own page, data and existing session authorization.
+
+### Member invitations and offboarding
+
+Open **Members & invites** in an active project. Enter up to 50 addresses, choose the initial groups and validity, then copy each link to its recipient. The default is seven days. The whole batch is rejected if an address is invalid, appears twice after normalization, belongs to a disabled member or already has a pending link. Use the invitation history to revoke or explicitly replace a pending, expired or revoked link. Existing members confirm their current password before accepting additional group membership with the same account.
+
+Disabling a member preserves the account, passkeys, group membership and assignments. It immediately ends Signstead sessions, the member’s pending invitations and recovery links, website authorization credentials and MCP connections, including offline access. Enabling the account restores sign-in and its saved assignments. Websites manage local sessions they have already established.
+
 ### Pre-registered MCP access
 
 In a project’s **MCP resources**, register the exact HTTPS resource URI and the scope identifiers and action descriptions it implements. Record the resource ID and one-time introspection secret. Register a dedicated confidential client under that resource with its exact HTTPS callback and permitted scope ceiling. Give each intended member or group explicit permission for each operation. A client ceiling and a scope definition do not grant access.

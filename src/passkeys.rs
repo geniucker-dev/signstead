@@ -125,7 +125,7 @@ impl Scope {
             .fetch_optional(&mut **tx)
             .await?),
             Self::Project(project) => Ok(sqlx::query_scalar(
-                "SELECT id FROM project_users WHERE email=$1 AND project_id=$2",
+                "SELECT id FROM project_users WHERE email=$1 AND project_id=$2 AND disabled_at IS NULL",
             )
             .bind(email)
             .bind(project.id)
@@ -530,7 +530,7 @@ async fn asserted_user(
         Some(project) => {
             sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM project_users WHERE id=$1
-            AND project_id=$3 AND passkeys_valid_after<=$2::text::timestamptz)",
+            AND project_id=$3 AND disabled_at IS NULL AND passkeys_valid_after<=$2::text::timestamptz)",
             )
             .bind(user)
             .bind(&pending.started)

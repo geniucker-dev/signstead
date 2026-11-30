@@ -297,11 +297,12 @@ async fn authorize(
     if let Some(error) = input.validation_error(allow_no_pkce) {
         return input.redirect(&project, "error", error);
     }
+    let active_session = project::session(&mut tx, &headers, project.id).await?;
     if input.prompt.as_deref() != Some("login")
-        && let Some((user, session)) = project::session(&mut tx, &headers, project.id).await?
+        && let Some((user, ref session)) = active_session
     {
         if website_access::assigned(&mut tx, project.id, input.client_id, user).await? {
-            return issue_code(tx, &project, input, user, session).await;
+            return issue_code(tx, &project, input, user, session.clone()).await;
         }
         if input.prompt.as_deref() == Some("none") {
             return input.redirect(&project, "error", "access_denied");
@@ -322,8 +323,8 @@ async fn authorize(
     }
     let browser = token();
     let transaction = token();
-    sqlx::query("INSERT INTO authorizations (project_id,digest,client_id,browser_digest,request) VALUES ($1,$2,$3,$4,$5)")
-        .bind(project.id).bind(digest(&transaction)).bind(input.client_id).bind(digest(&browser)).bind(SqlJson(&input))
+    sqlx::query("INSERT INTO authorizations (project_id,digest,client_id,browser_digest,request,member_id) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(project.id).bind(digest(&transaction)).bind(input.client_id).bind(digest(&browser)).bind(SqlJson(&input)).bind(active_session.map(|(user,_)|user))
         .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((
@@ -453,6 +454,12 @@ async fn authorization_context(
     let session =
         authorized_session(&mut tx, &headers, project.id, &input.transaction, &request).await?;
     let (status, email) = if let Some((user, _)) = session {
+        sqlx::query("UPDATE authorizations SET member_id=$3 WHERE project_id=$1 AND digest=$2")
+            .bind(project.id)
+            .bind(digest(&input.transaction))
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
             ("ready", None)
         } else {

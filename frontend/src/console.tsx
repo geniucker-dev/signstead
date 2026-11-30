@@ -8,15 +8,18 @@ import { api, ApiError, Brand, CopyCredential, Delivery, Field, Form, init, useL
 import * as Label from '@radix-ui/react-label';
 
 type Project = DomainProject;
-type Member = { id: string; email: string };
+type Member = { id: string; email: string; disabled: boolean };
+type InviteStatus = 'pending' | 'accepted' | 'expired' | 'revoked' | 'replaced';
+type Invitation = { id:string; email:string; status:InviteStatus; groups:string[]; expires_at:string };
+type InviteLink = { email:string; url:string; expires_at:string };
 type Client = { id: string; name: string; redirect_uri: string; login_uri: string; token_auth_method: string; allow_no_pkce: boolean };
 type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
-type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
+type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; invites:Invitation[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client' };
+type Credential = { links:InviteLink[] } | { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client' };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -34,6 +37,7 @@ function Console() {
   const claimToken = useLinkToken();
   const [listing, setListing] = useState<Listing>();
   const [inviteFormVersion, setInviteFormVersion] = useState(0);
+  const inviteRequest = useRef<{fingerprint:string;id:string}|undefined>(undefined);
   const [recoveryFormVersions, setRecoveryFormVersions] = useState<Record<string, number>>({});
   const [websiteFormVersion, setWebsiteFormVersion] = useState(0);
   const [tokenAuthMethod, setTokenAuthMethod] = useState('client_secret_basic');
@@ -162,6 +166,9 @@ function Console() {
     if (view.current !== projectView) return;
     if (!(error instanceof ApiError)) return;
     if (error.status === 404 || error.message === 'access_denied') await refreshList();
+    if (['invite_batch_already_sent','invite_already_pending','invite_status_changed'].includes(error.message)) {
+      await refreshDetails(path,projectView);
+    }
     if (['project_state_changed','domain_proposal_changed','domain_check_changed','domain_check_expired'].includes(error.message)) {
       await refreshList();
       await refreshDetails(path, projectView);
@@ -230,7 +237,7 @@ function Console() {
     setDelivery(undefined);
   }
 
-  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients' | '/recover' | McpRegistration, body: unknown, groups?: string[]) {
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/invite/resend' | '/clients' | '/recover' | McpRegistration, body: unknown, groups?: string[]) {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
     deliveryProject.current = project.id;
@@ -253,6 +260,7 @@ function Console() {
         setTokenAuthMethod('client_secret_basic');
         setWebsiteFormVersion(version => version + 1);
       } else if (action === '/invite') {
+        inviteRequest.current=undefined;
         setInviteFormVersion(version => version + 1);
       } else if (action === '/recover') {
         const key = project.id + '/' + target;
@@ -263,7 +271,7 @@ function Console() {
       await projectError(error, projectView);
       throw error;
     }
-    if (action === '/clients' || action.startsWith('/mcp/')) {
+    if (action === '/clients' || action.startsWith('/mcp/') || action.startsWith('/invite')) {
       try {
         await refreshDetails(path, projectView);
       } catch (error) {
@@ -444,7 +452,8 @@ function Console() {
                 {details.groups.filter(group => group.member_ids.includes(member.id)).map(group => (
                   <span className="member-group" key={group.id}> · {group.name}</span>
                 ))}
-                {project.state === 'active' && <details>
+                {member.disabled && <span className="member-group"> · {t('Disabled','已禁用')}</span>}
+                {project.state === 'active' && !member.disabled && <details>
                   <summary>{t('Recover account','恢复账号')}</summary>
                   <p>{t('Verify the member’s identity before sending a recovery link privately.',
                     '请先核实成员身份，再私下发送恢复链接。')}</p>
@@ -456,15 +465,42 @@ function Console() {
                     </label>
                   </Form>
                 </details>}
+                {project.state === 'active' && <details key={String(member.disabled)}>
+                  <summary>{t('Membership status','成员状态')}</summary>
+                  <p>{member.disabled
+                    ? t('Restores sign-in and existing assignments. The member must sign in and reconnect again.',
+                      '恢复登录及原有准入。该成员需要重新登录并重新连接应用。')
+                    : t('Ends Signstead sessions, pending requests tied to this member, and website and MCP credentials. Keeps the account, passkeys and assignments. Websites manage sessions they already created.',
+                      '结束该成员的 Signstead 会话、关联的待处理请求及网站和 MCP 凭据。保留账号、通行密钥与准入。网站已创建的本地会话由网站管理。')}</p>
+                  <Form zh={zh} secondary submit={member.disabled?t('Enable member','启用成员'):t('Disable member','禁用成员')}
+                    action={()=>changeProject('/member/status',{id:member.id,disabled:!member.disabled})}>
+                    <label className="check"><input type="checkbox" required/>{t('Confirm membership change','确认变更成员状态')}</label>
+                  </Form>
+                </details>}
               </li>)}</ul>
             </section>
-            {project.state === 'active' && <section className="panel"><h2>{t('Invite a member','邀请成员')}</h2>
+            {project.state === 'active' && <section className="panel"><h2>{t('Invite members','邀请成员')}</h2>
               <Form key={inviteFormVersion} zh={zh} submit={t('Create invitation','创建邀请')} action={fields => {
                 const groups = details.groups.filter(group => fields['group-' + group.id] === 'on');
-                return prepareDelivery(project, fields.email.trim().toLowerCase(), '/invite',
-                  {email: fields.email, group_ids: groups.map(group => group.id)}, groups.map(group => group.name));
+                const emails=fields.email.split(/[\n,]/).map(email=>email.trim().toLowerCase()).filter(Boolean);
+                const request={emails,group_ids:groups.map(group=>group.id),days:Number(fields.days)};
+                const fingerprint=JSON.stringify([project.id,request]);
+                if (inviteRequest.current?.fingerprint!==fingerprint) {
+                  inviteRequest.current={fingerprint,id:crypto.randomUUID()};
+                }
+                return prepareDelivery(project,emails.length===1?emails[0]:t('Multiple recipients','多个收件人'),'/invite',
+                  {...request,request_id:inviteRequest.current.id},groups.map(group=>group.name));
               }}>
-                <Field name="email" label={t('Member email','成员邮箱')} type="email" initial={listing.email}/>
+                <label className="field">{t('Member email','成员邮箱')}
+                  <textarea name="email" defaultValue={listing.email} rows={3} required maxLength={13000}
+                    aria-describedby="member-email-help"/>
+                </label>
+                <p id="member-email-help">{t('Enter up to 50 emails, one per line or separated by commas. Invalid or duplicate addresses stop the whole batch. Use the invitation list to replace an existing link.',
+                  '最多输入 50 个邮箱，每行一个或用逗号分隔。存在无效或重复邮箱时，整批不会签发。请在邀请列表中替换已有链接。')}</p>
+                <label className="field">{t('Invitation validity','邀请有效期')}
+                  <select name="days" defaultValue="7">{[1,3,7,14,30].map(days=>
+                    <option key={days} value={days}>{zh?days+' 天':days===1?'1 day':days+' days'}</option>)}</select>
+                </label>
                 {details.groups.length > 0 && <fieldset>
                   <legend>{t('Initial groups (optional)','初始用户组（可选）')}</legend>
                   {details.groups.map(group => <label className="check" key={group.id}>
@@ -473,6 +509,26 @@ function Console() {
                 </fieldset>}
               </Form>
             </section>}
+            <section className="panel"><h2>{t('Invitation history','邀请记录')}</h2>
+              {!details.invites.length && <p>{t('No invitations yet.','尚无邀请。')}</p>}
+              <ul className="rows">{details.invites.map(invite=>{
+                const status={pending:t('Pending','待接受'),accepted:t('Accepted','已接受'),expired:t('Expired','已过期'),
+                  revoked:t('Revoked','已撤销'),replaced:t('Replaced or closed','已替换或关闭')};
+                const canResend=project.state==='active' && !['accepted','replaced'].includes(invite.status)
+                  && !details.members.some(member=>member.email===invite.email && member.disabled);
+                return <li key={invite.id} aria-label={invite.email+' '+status[invite.status]}>
+                  <strong>{invite.email}</strong> · {status[invite.status]} · <time dateTime={invite.expires_at}>
+                    {new Date(invite.expires_at).toLocaleString(zh?'zh-CN':'en')}</time>
+                  {invite.groups.length>0 && <p>{invite.groups.join(' · ')}</p>}
+                  {project.state==='active' && invite.status==='pending' && <Form zh={zh} secondary
+                    submit={t('Revoke invitation','撤销邀请')} action={()=>changeProject('/invite/revoke',{id:invite.id})}/>}
+                  {canResend && <Form zh={zh} secondary submit={t('Resend invitation','重新签发邀请')}
+                    action={()=>prepareDelivery(project,invite.email,'/invite/resend',{id:invite.id},invite.groups)}>
+                    <label className="check"><input required type="checkbox"/>{t('Replace the old link','替换旧链接')}</label>
+                  </Form>}
+                </li>;
+              })}</ul>
+            </section>
           </>}
           {section === 'groups' && <>
             {project.state === 'active' && <section className="panel">
@@ -599,13 +655,13 @@ function Console() {
         </>}
       </main>
     </div>}
-    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : credential.kind==='mcp-resource'?t('Resource introspection credentials','资源自省凭据'):
+    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'links' in credential ? t('Member invitation','成员邀请') : 'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : credential.kind==='mcp-resource'?t('Resource introspection credentials','资源自省凭据'):
         credential.kind==='mcp-client'?t('MCP client credentials','MCP 客户端凭据'):t('Client credentials','客户端凭据')}
       close={closeDelivery} closeLabel={t('Done','完成')}>
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
-        <dt>{'url' in credential ? t('Recipient','收件人') : credential.kind?t('Registration','登记对象'):t('Website','网站')}</dt><dd>{delivery.target}</dd>
+        <dt>{'url' in credential || 'links' in credential ? t('Recipient','收件人') : credential.kind?t('Registration','登记对象'):t('Website','网站')}</dt><dd>{delivery.target}</dd>
         {'url' in credential && credential.recovery && <>
           <dt>{t('Recovery mode','恢复模式')}</dt>
           <dd>{credential.revoke_passkeys
@@ -614,7 +670,14 @@ function Console() {
         </>}
         {delivery.groups && delivery.groups.length > 0 && <><dt>{t('Initial groups','初始用户组')}</dt><dd>{delivery.groups.join(' · ')}</dd></>}
       </dl>
-      {'url' in credential ? <><p>{credential.recovery
+      {'links' in credential ? <>
+        <p>{t('Send each single-use link privately to its intended recipient. Copy it now.','请将各单次链接私下发给对应收件人，并立即复制。')}</p>
+        <ul className="rows">{credential.links.map(link=><li key={link.email}>
+          {credential.links.length>1 && <strong>{link.email}</strong>}
+          <p>{t('Expires','过期时间')} <time dateTime={link.expires_at}>{new Date(link.expires_at).toLocaleString(zh?'zh-CN':'en')}</time></p>
+          <CopyCredential zh={zh} label={credential.links.length===1?t('Invitation link','邀请链接'):t('Invitation link for','邀请链接收件人')+' '+link.email} value={link.url}/>
+        </li>)}</ul>
+      </> : 'url' in credential ? <><p>{credential.recovery
           ? t('Send this single-use link privately. It expires in 30 minutes.','请私下发送此单次链接，有效期为 30 分钟。')
           : t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
         <CopyCredential zh={zh} label={credential.recovery?t('Recovery link','恢复链接'):t('Invitation link','邀请链接')} value={credential.url}/></>

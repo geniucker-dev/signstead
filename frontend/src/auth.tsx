@@ -22,6 +22,7 @@ function Auth() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
   const [revokedPasskeys,setRevokedPasskeys] = useState(false);
+  const [existingInviteMember,setExistingInviteMember]=useState(false);
   const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
   const [authorization, setAuthorization] = useState<Authorization>();
@@ -84,10 +85,11 @@ function Auth() {
       if (!current) return;
       setProject(name);
       if (invite) {
-        const {email,groups} = await api<{email:string;groups:string[]}>(base + '/invite', {token});
+        const {email,groups,existing} = await api<{email:string;groups:string[];existing:boolean}>(base + '/invite', {token});
         if (!current) return;
         setEmail(email);
         setInviteGroups(groups);
+        setExistingInviteMember(existing);
       }
       if (recovery) {
         const result=await api<{email:string;revoke_passkeys:boolean}>(base+'/recover',{token});
@@ -125,10 +127,13 @@ function Auth() {
       {ready && invite && <>
         <p>{t('Invitation for','邀请对象')} <strong>{email}</strong></p>
         {inviteGroups.length > 0 && <p>{t('Initial groups','初始用户组')}{' · '}{inviteGroups.join(' · ')}</p>}
+        {existingInviteMember && <p>{t('Confirm your current password to accept with your existing project account.',
+          '请确认当前密码，使用已有的项目账号接受此邀请。')}</p>}
         <Form zh={zh} submit={t('Accept invitation','接受邀请')} action={async fields => {
-          await api(base + '/invite/accept', { ...fields, token }); location.assign('/account');
+          await api(base + '/invite/accept', { ...fields, token, existing:existingInviteMember }); location.assign('/account');
         }}>
-          <Field name="password" label={t('New password','新密码')} type="password" autocomplete="new-password" minLength={12}/>
+          <Field name="password" label={existingInviteMember?t('Current password','当前密码'):t('New password','新密码')}
+            type="password" autocomplete={existingInviteMember?'current-password':'new-password'} minLength={existingInviteMember?undefined:12}/>
         </Form>
       </>}
       {ready && recovery && <>

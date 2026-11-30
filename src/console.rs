@@ -40,7 +40,6 @@ pub fn router() -> Router<App> {
             "/api/console/projects/{id}/delivery-status",
             get(delivery_status),
         )
-        .route("/api/console/projects/{id}/invite", post(invite))
         .route(
             "/api/console/projects/{id}/recover",
             post(project_recovery::issue),
@@ -379,7 +378,7 @@ async fn details(
         .await?
         .ok_or_else(Error::missing)?;
     let members = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('id',id,'email',email)
+        "SELECT jsonb_build_object('id',id,'email',email,'disabled',disabled_at IS NOT NULL)
         FROM project_users WHERE project_id=$1 ORDER BY email",
     )
     .bind(id)
@@ -429,9 +428,10 @@ async fn details(
     .await?;
     let domain_record = domains::dns_record(&app, &mut tx, id).await?;
     let mcp = mcp::admin::configuration(&mut tx, id).await?;
+    let invites = member_management::invitations(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record,"mcp":mcp}),
+        json!({"project":project,"members":members,"invites":invites,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record,"mcp":mcp}),
     ))
 }
 
@@ -457,80 +457,6 @@ pub(crate) async fn active_admin(
         return Err(Error::bad("project_not_active"));
     }
     Ok((tx, actor, project))
-}
-
-#[derive(Deserialize)]
-struct Invite {
-    email: String,
-    #[serde(default)]
-    group_ids: HashSet<Uuid>,
-}
-async fn invite(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(input): Json<Invite>,
-) -> Result<Json<Value>> {
-    let email = security::email(&input.email)?;
-    let (mut tx, actor, project) = active_admin(&app, &headers, id, false).await?;
-    let groups: Vec<Uuid> = input.group_ids.into_iter().collect();
-    let found: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM project_groups WHERE project_id=$1 AND id=ANY($2)",
-    )
-    .bind(id)
-    .bind(&groups)
-    .fetch_one(&mut *tx)
-    .await?;
-    if found as usize != groups.len() {
-        return Err(Error::missing());
-    }
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM project_users WHERE project_id=$1 AND email=$2)",
-    )
-    .bind(id)
-    .bind(&email)
-    .fetch_one(&mut *tx)
-    .await?;
-    if exists {
-        return Err(Error::conflict("already_member"));
-    }
-    sqlx::query("DELETE FROM invites WHERE project_id=$1 AND email=$2 AND consumed_at IS NULL")
-        .bind(id)
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
-    let token = token();
-    let proof = digest(&token);
-    sqlx::query("INSERT INTO invites (project_id,digest,email) VALUES ($1,$2,$3)")
-        .bind(id)
-        .bind(&proof)
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO invite_groups (project_id,invite_digest,group_id)
-         SELECT $1,$2,id FROM unnest($3::uuid[]) AS selected(id)",
-    )
-    .bind(id)
-    .bind(proof)
-    .bind(&groups)
-    .execute(&mut *tx)
-    .await?;
-    audit(&mut tx, Some(id), Some(actor), "member.invited", &email).await?;
-    for group in groups {
-        audit(
-            &mut tx,
-            Some(id),
-            Some(actor),
-            "group.invite_selected",
-            &format!("{group}/{email}"),
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(Json(
-        json!({"url":format!("{}/invite#token={token}",project.origin()?)}),
-    ))
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]

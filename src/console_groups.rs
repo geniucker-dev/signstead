@@ -90,9 +90,9 @@ async fn delete(
 ) -> Result<StatusCode> {
     let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
     let cancelled: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM invites i USING invite_groups g
+        "UPDATE invites i SET revoked_at=COALESCE(i.revoked_at,clock_timestamp()),replaced=true FROM invite_groups g
          WHERE i.project_id=$1 AND g.project_id=i.project_id AND g.invite_digest=i.digest
-         AND g.group_id=$2 AND i.consumed_at IS NULL RETURNING i.email",
+         AND g.group_id=$2 AND i.consumed_at IS NULL AND NOT i.replaced RETURNING i.email",
     )
     .bind(id)
     .bind(group)

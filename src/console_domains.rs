@@ -440,7 +440,7 @@ async fn revoke_runtime(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         "DELETE FROM project_recoveries WHERE project_id=$1",
         "DELETE FROM project_sessions WHERE project_id=$1",
         "DELETE FROM authorizations WHERE project_id=$1",
-        "DELETE FROM invites WHERE project_id=$1 AND consumed_at IS NULL",
+        "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
     ] {
         sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }

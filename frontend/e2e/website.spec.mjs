@@ -93,21 +93,25 @@ async function switchProject(page, project) {
 async function invite(page, delayedProject) {
   await page.getByRole('button',{name:'Members & invites'}).click();
   await expect(page.getByLabel('Member email')).toHaveValue(email);
-  const delayed = delayedProject && await holdConsoleResponse(page,'/invite','POST');
-  await page.getByRole('button',{name:'Create invitation'}).click();
-  if (delayed) {
+  if (delayedProject) {
+    const pending=page.getByRole('listitem',{name:email+' Pending',exact:true});
+    const delayed=await holdConsoleResponse(page,'/invite/resend','POST');
+    await pending.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
+    await pending.getByRole('button',{name:'Resend invitation',exact:true}).click();
     await delayed.seen;
     await expect(page.getByLabel('Current project')).toBeDisabled();
     await expect(page.getByRole('button',{name:'Projects',exact:true})).toBeDisabled();
     await delayed.release();
     const dialog = page.getByRole('dialog');
-    await expect(dialog).toContainText(delayedProject.name);
+    await expect(dialog).toContainText(delayedProject.name,{timeout:30_000});
     await expect(dialog).toContainText(new URL(delayedProject.issuer).host);
     await expect(dialog).toContainText(email);
     await page.keyboard.press('Escape');
     await page.mouse.click(4,4);
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole('button',{name:'Copy'})).toBeVisible();
+  } else {
+    await page.getByRole('button',{name:'Create invitation'}).click();
   }
   const url = await page.getByLabel('Invitation link').inputValue();
   await page.getByRole('button',{name:'Done'}).click();

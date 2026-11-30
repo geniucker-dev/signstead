@@ -1,6 +1,7 @@
 mod console;
 mod domain_dns;
 mod mcp;
+mod member_management;
 mod oidc;
 mod passkeys;
 mod project;
@@ -327,7 +328,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         key_slots: tokio::sync::Semaphore::new(1),
     }));
     let admin = static_files(
-        console::router().merge(passkeys::router("/api/console")),
+        console::router()
+            .merge(member_management::router())
+            .merge(passkeys::router("/api/console")),
         "console",
         &[
             "/console",

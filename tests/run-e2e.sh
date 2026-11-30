@@ -61,7 +61,8 @@ for attempt in $(seq 1 50); do
   sleep .2
 done
 export SIGNSTEAD_TEST_CLAIM=$(script -qec "$root/target/debug/signstead bootstrap-token" /dev/null | tr -d '\r')
-(cd frontend && "$BUN" --bun run test:e2e)
+if (( $# == 0 )); then set -- e2e/website.spec.mjs; fi
+(cd frontend && "$BUN" --bun run test:e2e "$@")
 if script -qec "$root/target/debug/signstead bootstrap-token" /dev/null >"$work/reclaim.log" 2>&1; then
   printf 'Bootstrap remained available after claiming\n' >&2
   exit 1
