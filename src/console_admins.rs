@@ -398,6 +398,7 @@ async fn change(
                 .execute(&mut *tx)
                 .await?;
             invalidate_invites(&mut tx, id, Some(project_id)).await?;
+            project_recovery::revoke_issued(&mut tx, id, Some(project_id), false).await?;
             (Some(project_id), "console.delegation_revoked")
         }
         Change::Disable | Change::Enable | Change::RemoveInstance => {
@@ -424,6 +425,7 @@ async fn change(
             }
             if !matches!(input, Change::Enable) {
                 invalidate_invites(&mut tx, id, None).await?;
+                project_recovery::revoke_issued(&mut tx, id, None, false).await?;
                 sqlx::query("DELETE FROM console_recoveries WHERE user_id=$1")
                     .bind(id)
                     .execute(&mut *tx)
@@ -450,14 +452,17 @@ pub async fn issue_recovery(db: &PgPool, email: &str, revoke_passkeys: bool) -> 
             .await?
             .ok_or_else(Error::missing)?;
     let secret = token();
+    let revoke_passkeys:bool=sqlx::query_scalar("INSERT INTO console_recoveries (user_id,digest,expires_at,revoke_passkeys)
+        VALUES ($1,$2,clock_timestamp()+interval '30 minutes',$3)
+        ON CONFLICT (user_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at,
+        revoke_passkeys=excluded.revoke_passkeys OR (console_recoveries.revoke_passkeys AND console_recoveries.expires_at>clock_timestamp())
+        RETURNING revoke_passkeys").bind(id).bind(digest(&secret)).bind(revoke_passkeys).fetch_one(&mut *tx).await?;
     invalidate_sessions(&mut tx, id).await?;
     invalidate_invites(&mut tx, id, None).await?;
     if revoke_passkeys {
         passkeys::invalidate(&mut tx, None, id, true).await?;
+        project_recovery::revoke_issued(&mut tx, id, None, true).await?;
     }
-    sqlx::query("INSERT INTO console_recoveries (user_id,digest,expires_at,revoke_passkeys) VALUES ($1,$2,clock_timestamp()+interval '30 minutes',$3)
-        ON CONFLICT (user_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at,revoke_passkeys=excluded.revoke_passkeys")
-        .bind(id).bind(digest(&secret)).bind(revoke_passkeys).execute(&mut *tx).await?;
     audit(
         &mut tx,
         None,
@@ -530,6 +535,7 @@ async fn reset(
     invalidate_sessions(&mut tx, id).await?;
     if revoke_passkeys {
         passkeys::invalidate(&mut tx, None, id, true).await?;
+        project_recovery::revoke_issued(&mut tx, id, None, true).await?;
     }
     invalidate_invites(&mut tx, id, None).await?;
     audit(

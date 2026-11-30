@@ -249,7 +249,7 @@ async fn list(
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let (id, _) = scope.actor(&mut tx, &headers, false).await?;
+    let (id, email) = scope.actor(&mut tx, &headers, false).await?;
     let keys: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'name',name) FROM passkeys
                    WHERE scope=$1 AND rp=$2 AND user_id=$3 ORDER BY name,id",
@@ -260,17 +260,31 @@ async fn list(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(json!(keys)))
+    Ok(Json(json!({"account":{"id":id,"email":email},"keys":keys})))
+}
+
+#[derive(Deserialize)]
+struct AccountInput {
+    account_id: Uuid,
+}
+
+pub(crate) fn check_account(actual: Uuid, expected: Uuid) -> Result<()> {
+    if actual != expected {
+        return Err(Error::conflict("passkey_account_changed"));
+    }
+    Ok(())
 }
 
 async fn register_start(
     State(app): State<App>,
     scope: Option<Extension<Project>>,
     headers: HeaderMap,
+    Json(input): Json<AccountInput>,
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
     let (user, email) = scope.actor(&mut tx, &headers, true).await?;
+    check_account(user, input.account_id)?;
     app.limit(scope.project(), "passkey.register", &user.to_string())?;
     let existing = keys(&mut tx, scope.id(), scope.rp(&app)?, user).await?;
     if existing.len() >= MAX_KEYS {
@@ -384,6 +398,7 @@ async fn register_finish(
 #[derive(Deserialize)]
 struct StartAssertion {
     email: Option<String>,
+    account_id: Option<Uuid>,
     #[serde(default)]
     reauthenticate: bool,
 }
@@ -416,6 +431,9 @@ async fn assert_start(
     let mut tx = scope.lock(&app).await?;
     let (purpose, user, email) = if input.reauthenticate {
         let (user, email) = scope.actor(&mut tx, &headers, false).await?;
+        if let Some(expected) = input.account_id {
+            check_account(user, expected)?;
+        }
         (REAUTH, Some(user), email)
     } else if let Some(email) = input.email {
         let email = security::email(&email)?;
@@ -587,6 +605,7 @@ async fn assert_finish(
 #[derive(Deserialize)]
 struct Change {
     id: Uuid,
+    account_id: Uuid,
     name: Option<String>,
 }
 
@@ -599,6 +618,7 @@ async fn change(
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
     let (user, _) = scope.actor(&mut tx, &headers, true).await?;
+    check_account(user, input.account_id)?;
     let rp = scope.rp(&app)?;
     let (updated, event) = if let Some(label) = input.name {
         (
@@ -644,6 +664,7 @@ async fn change(
 #[derive(Deserialize)]
 struct PasswordInput {
     password: String,
+    account_id: Option<Uuid>,
 }
 
 async fn project_password(
@@ -655,6 +676,9 @@ async fn project_password(
     let scope = Scope::Project(project);
     let mut tx = scope.lock(&app).await?;
     let (user, email) = scope.actor(&mut tx, &headers, false).await?;
+    if let Some(expected) = input.account_id {
+        check_account(user, expected)?;
+    }
     app.limit(scope.project(), "project.reauthenticate", &email)?;
     let hash: String =
         sqlx::query_scalar("SELECT password_hash FROM project_users WHERE project_id=$1 AND id=$2")

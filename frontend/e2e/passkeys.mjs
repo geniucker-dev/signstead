@@ -40,19 +40,24 @@ async function challengeAssertion(page) {
   return {id:start.body.id,credential};
 }
 
-async function issueRecovery(operator, email, revoke) {
+async function issueRecovery(operator, email, revoke, effectiveRevocation = revoke) {
   await operator.getByRole('button',{name:'Members & invites',exact:true}).click();
   const row=operator.getByRole('listitem').filter({has:operator.getByText(email,{exact:true})});
   if (!(await row.getByRole('button',{name:'Create recovery link',exact:true}).isVisible())) {
     await row.getByText('Recover account',{exact:true}).click();
   }
-  if (revoke) {
-    await row.getByRole('checkbox',{name:'Revoke existing passkeys and sessions now'}).check();
-  }
+  const revocation=row.getByRole('checkbox',{name:'Revoke existing passkeys and sessions now'});
+  await expect(revocation).not.toBeChecked();
+  if (revoke) await revocation.check();
   await row.getByRole('button',{name:'Create recovery link',exact:true}).click();
   const dialog=operator.getByRole('dialog');
   const url=await dialog.getByLabel('Recovery link').inputValue();
+  await expect(dialog.getByText(email,{exact:true})).toBeVisible();
+  await expect(dialog.getByText(effectiveRevocation
+    ? 'Existing passkeys and sessions were revoked immediately.'
+    : 'Existing passkeys were kept. Sessions will end when the password is reset.',{exact:true})).toBeVisible();
   await dialog.getByRole('button',{name:'Done'}).click();
+  await expect(revocation).not.toBeChecked();
   return url;
 }
 
@@ -162,7 +167,11 @@ export async function exercisePasskeys({operator,browser,email,memberPassword,ag
     await page.goto(ordinary);
     await expect(page.getByRole('alert')).toContainText('already used');
 
-    const compromise=await issueRecovery(operator,email,true);
+    const firstCompromise=await issueRecovery(operator,email,true);
+    const compromise=await issueRecovery(operator,email,false,true);
+    expect(compromise).not.toBe(firstCompromise);
+    await page.goto(firstCompromise);
+    await expect(page.getByRole('alert')).toContainText('already used');
     await page.goto(compromise);
     await expect(page.getByText(/sessions and passkeys are revoked/)).toBeVisible();
     await page.getByLabel('New password').fill(password+' again');

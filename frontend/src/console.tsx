@@ -15,7 +15,7 @@ type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
 type Details = { domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { url: string; recovery?: boolean } | { id: string; secret: string };
+type Credential = { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -33,6 +33,7 @@ function Console() {
   const claimToken = useLinkToken();
   const [listing, setListing] = useState<Listing>();
   const [inviteFormVersion, setInviteFormVersion] = useState(0);
+  const [recoveryFormVersions, setRecoveryFormVersions] = useState<Record<string, number>>({});
   const [websiteFormVersion, setWebsiteFormVersion] = useState(0);
   const [tokenAuthMethod, setTokenAuthMethod] = useState('client_secret_basic');
   const [reauthenticate, setReauthenticate] = useState(false);
@@ -252,6 +253,9 @@ function Console() {
         setWebsiteFormVersion(version => version + 1);
       } else if (action === '/invite') {
         setInviteFormVersion(version => version + 1);
+      } else if (action === '/recover') {
+        const key = project.id + '/' + target;
+        setRecoveryFormVersions(versions => ({...versions, [key]: (versions[key] ?? 0) + 1}));
       }
     } catch (error) {
       if (epoch === authEpoch.current && projectView === view.current) closeDelivery();
@@ -318,7 +322,7 @@ function Console() {
   ];
 
   return <>
-    <header className="top"><Brand/><div className="top-actions">{listing?.email && <span>{listing.email}</span>}{switcher}
+    <header className="top"><Brand/><div className="top-actions">{!securityPage && listing?.email && <span>{listing.email}</span>}{switcher}
       {listing && <Form zh={zh} secondary disabled={Boolean(delivery) || adminDelivery} submit={t('Sign out','退出')} action={async () => {
         if (deliveryLocked.current) return;
         await api(base + '/logout', {}); location.assign('/console');
@@ -443,7 +447,8 @@ function Console() {
                   <summary>{t('Recover account','恢复账号')}</summary>
                   <p>{t('Verify the member’s identity before sending a recovery link privately.',
                     '请先核实成员身份，再私下发送恢复链接。')}</p>
-                  <Form zh={zh} secondary submit={t('Create recovery link','创建恢复链接')} action={fields=>
+                  <Form key={recoveryFormVersions[project.id + '/' + member.email] ?? 0}
+                    zh={zh} secondary submit={t('Create recovery link','创建恢复链接')} action={fields=>
                     prepareDelivery(project,member.email,'/recover',{user:member.id,revoke_passkeys:fields.revocation==='on'})}>
                     <label className="check"><input type="checkbox" name="revocation"/>
                       {t('Revoke existing passkeys and sessions now','立即吊销现有通行密钥及会话')}
@@ -596,6 +601,12 @@ function Console() {
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
         <dt>{'url' in credential ? t('Recipient','收件人') : t('Website','网站')}</dt><dd>{delivery.target}</dd>
+        {'url' in credential && credential.recovery && <>
+          <dt>{t('Recovery mode','恢复模式')}</dt>
+          <dd>{credential.revoke_passkeys
+            ? t('Existing passkeys and sessions were revoked immediately.','已立即吊销现有通行密钥及会话。')
+            : t('Existing passkeys were kept. Sessions will end when the password is reset.','已保留现有通行密钥。会话将在重设密码时结束。')}</dd>
+        </>}
         {delivery.groups && delivery.groups.length > 0 && <><dt>{t('Initial groups','初始用户组')}</dt><dd>{delivery.groups.join(' · ')}</dd></>}
       </dl>
       {'url' in credential ? <><p>{credential.recovery

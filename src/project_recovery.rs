@@ -34,11 +34,12 @@ pub(crate) async fn issue(
     }
     app.limit(Some(project.id), "member.recovery", &input.user.to_string())?;
     let secret = token();
-    sqlx::query("INSERT INTO project_recoveries (project_id,user_id,digest,revoke_passkeys) VALUES ($1,$2,$3,$4)
-        ON CONFLICT(project_id,user_id) DO UPDATE SET digest=excluded.digest,revoke_passkeys=excluded.revoke_passkeys,expires_at=excluded.expires_at")
-        .bind(project.id).bind(input.user).bind(digest(&secret)).bind(input.revoke_passkeys)
-        .execute(&mut *tx).await?;
-    if input.revoke_passkeys {
+    let revoke:bool=sqlx::query_scalar("INSERT INTO project_recoveries (project_id,user_id,digest,revoke_passkeys,issuer_id)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT(project_id,user_id) DO UPDATE SET digest=excluded.digest,
+        revoke_passkeys=excluded.revoke_passkeys OR (project_recoveries.revoke_passkeys AND project_recoveries.expires_at>clock_timestamp()),
+        expires_at=excluded.expires_at,issuer_id=excluded.issuer_id RETURNING revoke_passkeys")
+        .bind(project.id).bind(input.user).bind(digest(&secret)).bind(input.revoke_passkeys).bind(actor).fetch_one(&mut *tx).await?;
+    if revoke {
         invalidate_sessions(&mut tx, project.id, input.user).await?;
         passkeys::invalidate(&mut tx, Some(project.id), input.user, true).await?;
     }
@@ -46,7 +47,7 @@ pub(crate) async fn issue(
         &mut tx,
         Some(project.id),
         Some(actor),
-        if input.revoke_passkeys {
+        if revoke {
             "member.compromise_recovery_issued"
         } else {
             "member.recovery_issued"
@@ -56,8 +57,37 @@ pub(crate) async fn issue(
     .await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"url":format!("{}/recover#token={secret}",project.origin()?),"recovery":true}),
+        json!({"url":format!("{}/recover#token={secret}",project.origin()?),"recovery":true,"revoke_passkeys":revoke}),
     ))
+}
+
+// Called by the role or recovery transaction under the exclusive authority lock.
+pub(crate) async fn revoke_issued(
+    tx: &mut Tx<'_>,
+    issuer: Uuid,
+    project: Option<Uuid>,
+    force: bool,
+) -> Result<()> {
+    sqlx::query(&format!(
+        "DELETE FROM project_recoveries r WHERE r.issuer_id=$1
+        AND ($2::uuid IS NULL OR r.project_id=$2) AND ($3 OR NOT ({ISSUER_ACTIVE}))"
+    ))
+    .bind(issuer)
+    .bind(project)
+    .bind(force)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+const ISSUER_ACTIVE:&str="EXISTS(SELECT 1 FROM console_users c WHERE c.id=r.issuer_id AND c.disabled_at IS NULL
+    AND (c.instance_admin OR EXISTS(SELECT 1 FROM project_admins p WHERE p.user_id=c.id AND p.project_id=r.project_id)))";
+
+async fn lock_recovery(app: &App, project: &Project, lock: &'static str) -> Result<Tx<'static>> {
+    let mut tx = app.0.db.begin().await?;
+    console::authority_lock(&mut tx, false).await?;
+    project::require_active(&mut tx, project, lock).await?;
+    Ok(tx)
 }
 
 fn invalid() -> Error {
@@ -74,11 +104,11 @@ async fn preview(
     Extension(project): Extension<Project>,
     Json(input): Json<Preview>,
 ) -> Result<Json<Value>> {
-    let mut tx = project::active(&app, &project).await?;
+    let mut tx = lock_recovery(&app, &project, "FOR SHARE").await?;
     let (email, revoke): (String, bool) = sqlx::query_as(
-        "SELECT u.email,r.revoke_passkeys FROM project_recoveries r
+        &format!("SELECT u.email,r.revoke_passkeys FROM project_recoveries r
         JOIN project_users u ON (u.project_id,u.id)=(r.project_id,r.user_id)
-        WHERE r.project_id=$1 AND r.digest=$2 AND r.expires_at>clock_timestamp()",
+        WHERE r.project_id=$1 AND r.digest=$2 AND r.expires_at>clock_timestamp() AND {ISSUER_ACTIVE}"),
     )
     .bind(project.id)
     .bind(digest(&input.token))
@@ -123,9 +153,9 @@ async fn finish(
         return Err(invalid());
     }
     let password = new_password(&app, input.password).await?;
-    let mut tx = project::changing_session(&app, &project).await?;
-    let (user,revoke): (Uuid,bool) = sqlx::query_as("DELETE FROM project_recoveries
-        WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() RETURNING user_id,revoke_passkeys")
+    let mut tx = lock_recovery(&app, &project, "FOR UPDATE").await?;
+    let (user,revoke): (Uuid,bool) = sqlx::query_as(&format!("DELETE FROM project_recoveries r
+        WHERE project_id=$1 AND digest=$2 AND expires_at>clock_timestamp() AND {ISSUER_ACTIVE} RETURNING user_id,revoke_passkeys"))
         .bind(project.id).bind(proof).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     sqlx::query("UPDATE project_users SET password_hash=$3 WHERE project_id=$1 AND id=$2")
         .bind(project.id)

@@ -83,6 +83,15 @@ pub(crate) async fn changing_session(app: &App, project: &Project) -> Result<Tx<
 
 async fn lock_active(app: &App, project: &Project, lock: &'static str) -> Result<Tx<'static>> {
     let mut tx = app.0.db.begin().await?;
+    require_active(&mut tx, project, lock).await?;
+    Ok(tx)
+}
+
+pub(crate) async fn require_active(
+    tx: &mut Tx<'_>,
+    project: &Project,
+    lock: &'static str,
+) -> Result<()> {
     let query = format!(
         "SELECT id FROM projects WHERE id=$1 AND host=$2 AND issuer=$3 AND state='active' {lock}"
     );
@@ -90,10 +99,10 @@ async fn lock_active(app: &App, project: &Project, lock: &'static str) -> Result
         .bind(project.id)
         .bind(&project.host)
         .bind(project.origin()?)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(Error::missing)?;
-    Ok(tx)
+    Ok(())
 }
 
 #[derive(Deserialize)]

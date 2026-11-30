@@ -1,3 +1,4 @@
+import { exercisePasskeyReview } from './passkey-review.mjs';
 import { exercisePasskeys } from './passkeys.mjs';
 import { exerciseDomains } from './domains.mjs';
 import { exerciseDelegation } from './delegation.mjs';
@@ -565,6 +566,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
 
   await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
     expectedAccount:{...original,note:'saved market observation'}});
+  await exercisePasskeyReview({owner:page,browser,email,memberPassword});
   await page.getByRole('button',{name:'Second',exact:true}).click();
   await page.getByRole('button',{name:'Overview'}).click();
   await page.getByLabel('Confirm this change').check();

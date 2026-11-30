@@ -62,6 +62,8 @@ export const errorText: Record<string, [string, string]> = {
   invalid_invite: ['This invitation has expired, was used, or is invalid.', '此邀请已过期、已使用或无效。'],
   invalid_email: ['Enter a valid email address.', '请输入有效的邮箱地址。'],
   invalid_name: ['Enter a name of up to 100 characters.', '请输入不超过 100 个字符的名称。'],
+  passkey_account_changed: ['The signed-in account changed. Review the current account and confirm your identity before continuing.',
+    '登录账号已切换。请核对当前账号并确认身份后继续。'],
   passkey_invalid: ['This passkey request expired or could not be verified. Try again.', '通行密钥请求已过期或无法验证，请重试。'],
   passkey_missing: ['This account has no passkey for this sign-in address. Use your password.', '此账号在该登录地址没有通行密钥，请使用密码。'],
   passkey_cancelled: ['The passkey operation did not complete. Try again or use your password.', '通行密钥操作未完成，请重试或使用密码。'],

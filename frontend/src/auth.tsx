@@ -122,7 +122,7 @@ function Auth() {
           }
         }}/>
       </>}
-      {member && securityPage && <><p>{member.email}</p><a href="/account">{t('Back to your account','返回账号')}</a><PasskeySettings base={base} zh={zh}/></>}
+      {member && securityPage && <><a href="/account">{t('Back to your account','返回账号')}</a><PasskeySettings base={base} zh={zh}/></>}
       {member && !securityPage && <>
         <p>{member.email}</p>
         <p><a href="/account/security">{t('Account security','账号安全')}</a></p>
