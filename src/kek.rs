@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 pub(crate) struct Keyring(BTreeMap<i32, Zeroizing<[u8; 32]>>);
 
 pub(crate) fn check_files(versions: &[i32]) -> std::result::Result<(), String> {
-    let ring = Keyring::load()?;
+    let ring = Keyring::load_files(true)?;
     for version in versions {
         if !ring.0.contains_key(version) {
             return Err(format!(
@@ -19,6 +19,10 @@ pub(crate) fn check_files(versions: &[i32]) -> std::result::Result<(), String> {
 
 impl Keyring {
     pub(crate) fn load() -> std::result::Result<Self, String> {
+        Self::load_files(false)
+    }
+
+    fn load_files(preflight: bool) -> std::result::Result<Self, String> {
         let mut ring = Self(BTreeMap::new());
         if let Some(file) = std::env::var_os("SIGNSTEAD_KEK_FILE") {
             ring.insert(1, Path::new(&file))?;
@@ -33,6 +37,17 @@ impl Keyring {
                         format!("Could not read an entry in KEK directory {}", dir.display())
                     })?
                     .path();
+                if preflight
+                    && matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some("1.key.new" | "2.key.new")
+                    )
+                {
+                    return Err(format!(
+                        "Pending KEK file {}. Have a host operator with access inspect it before retrying. No files changed.",
+                        path.display()
+                    ));
+                }
                 if path.extension().is_none_or(|extension| extension != "key") {
                     continue;
                 }
