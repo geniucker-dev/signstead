@@ -4,7 +4,7 @@ Signstead provides project-scoped website sign-in. This increment supports conso
 
 ## Install
 
-Set `SIGNSTEAD_ADMIN_HOST` and `SIGNSTEAD_PROJECT_HOSTS` in `.env` to the exact console host and a comma-separated list of project hosts that you control. Install Docker Compose and generate deployment secrets once from the checkout.
+Set `SIGNSTEAD_ADMIN_HOST` in `.env` to the exact console host. To reserve project hosts that you control, list them in `SIGNSTEAD_PROJECT_HOSTS`. You can leave this list empty and verify custom project hosts by DNS. Install Docker Compose and generate deployment secrets once from the checkout.
 
 ```sh
 umask 077
@@ -49,7 +49,7 @@ login.personal.example.org {
 }
 ```
 
-Run `docker compose exec signstead signstead bootstrap-token` in a terminal. Open the one-time URL and set the console password. Create a project with a reserved host. Open its probe through the public HTTPS route and copy the expected response after verifying the certificate and the exact host in the address bar. Submit it in the console to activate the issuer.
+Run `docker compose exec signstead signstead bootstrap-token` in a terminal. Open the one-time URL and set the console password. If you reserved a host, select it when creating the project. Open its probe through the public HTTPS route and copy the expected response after verifying the certificate and the exact host in the address bar. Submit it in the console to activate the issuer.
 
 For a custom login host, create a draft with the full DNS name or delegate the draft to a project administrator who can propose it. An instance administrator reserves the proposed name for 24 hours. Configure `SIGNSTEAD_DOMAIN_DNS` with the IP address and TCP port of a trusted recursive resolver reachable from Signstead (IPv6 uses brackets). An instance or delegated project administrator can copy the record name, type and value from the project overview while verification is pending. Relay them to the person who manages the external DNS zone. The instance administrator can replace the challenge to invalidate the old value. An older challenge that has no displayed value can also be replaced here. Use a resolver that sees the public view of the zone. Point the exact login host at the instance ingress using the A, AAAA or CNAME record agreed with the instance administrator. After TXT verification, configure the exact HTTPS site and confirm the probe through the public route with normal certificate validation. For a command-line check, use `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://login.example.org/.well-known/signstead-domain-verify'`. Confirm HTTP 200 and copy the probe value. Remove the TXT record after activation. The instance administrator can release a draft reservation to change its candidate. A candidate alone does not reserve the name.
 
@@ -71,7 +71,7 @@ Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) unde
 
 ### Private website example
 
-For a private website, register its exact OIDC callback on the Personal project and assign only your own project member account. The local test RP uses a synthetic observation and checks both login and direct access to its protected page and data. The real website controls its own page, data and existing session authorization.
+For a private website, register its exact OIDC callback in your project and assign only your own project member account. The local test RP uses a synthetic observation and checks both login and direct access to its protected page and data. The real website controls its own page, data and existing session authorization.
 
 ### Rotate a project's signing key
 
@@ -118,7 +118,7 @@ Online access still uses five-minute resource tokens. To offer offline access, e
 
 An approved client sends `grant_type=refresh_token`, the current refresh token and the same `resource` to the token endpoint using HTTP Basic. Replace the stored refresh token after every successful response and serialize refreshes. If the server succeeded but the response was lost, retrying the same old token revokes the connection. Start authorization again and obtain fresh consent. Reuse of a consumed value revokes that connection and its access tokens. The family expires 30 days after the initial exchange. The client may send a subset of operations for the new access token. Disabling offline requests revokes the client’s offline connections while preserving its online connections. [OAuth refresh](https://www.rfc-editor.org/rfc/rfc6749.html#section-6) · [Rotation and replay](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2) · [Resource indicators](https://www.rfc-editor.org/rfc/rfc8707.html#section-2.2)
 
-The local MCP tests use a standalone read-only resource backed by synthetic sample data. For a private website, register its exact OIDC callback in the project and assign access only to approved members.
+The local MCP tests use a standalone resource with synthetic data and a test client.
 
 ### New API rc.52
 
@@ -133,6 +133,8 @@ The browser test requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `s
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
 tests/run-e2e.sh
+tests/run-e2e.sh e2e/members.spec.mjs
+tests/run-e2e.sh e2e/keys.spec.mjs
 ```
 
-The runner creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.
+The first invocation runs the website suite. Run the member lifecycle and signing key suites separately so each can claim a fresh instance. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite business database. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.

@@ -313,11 +313,11 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const original = await account(member);
   expect(original.issuer).toBe(primary);
   expect(original.subject).toMatch(/^[a-f0-9-]{36}$/);
-  expect(await member.evaluate(async () => (await fetch('/note',{method:'POST',body:'saved market observation'})).status)).toBe(200);
+  expect(await member.evaluate(async () => (await fetch('/note',{method:'POST',body:'saved test note'})).status)).toBe(200);
   await member.evaluate(() => fetch('/auth/logout',{method:'POST'}).then(response => response.status));
   await member.goto(login);
   await expect(member).toHaveURL(rp + '/');
-  expect(await account(member)).toEqual({...original,note:'saved market observation'});
+  expect(await account(member)).toEqual({...original,note:'saved test note'});
   await member.evaluate(() => fetch('/auth/logout',{method:'POST'}).then(response => response.status));
   await member.goto(primary + '/');
   await expect(member).toHaveURL(primary + '/account');
@@ -326,7 +326,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await member.goto(login);
   await signIn(member,primary,memberPassword);
   await expect(member).toHaveURL(rp + '/');
-  expect(await account(member)).toEqual({...original,note:'saved market observation'});
+  expect(await account(member)).toEqual({...original,note:'saved test note'});
 
   const issued = await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(primary),{headers:fixtureHeaders})).json();
   const profile = await userinfo(primary,issued.access);
@@ -571,7 +571,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect(bCode).toBeTruthy();
 
   await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
-    expectedAccount:{...original,note:'saved market observation'}});
+    expectedAccount:{...original,note:'saved test note'}});
   await exercisePasskeyReview({owner:page,browser,email,memberPassword});
   await exerciseMcp({owner:page,browser,email,memberPassword,websiteAccess:activeB.access,ageRecords});
   await page.getByRole('button',{name:'Second',exact:true}).click();

@@ -1,6 +1,6 @@
 # Signstead 整体产品与系统架构 · v2
 
-Signstead 为自托管网站提供登录。网站登录用独立的私有测试网站验证，New API 可单独登记为另一个网站。通用 MCP 授权使用独立的本地测试服务和合成数据验证。下文的域名、工具和 scope 均为示例。
+Signstead 为自托管网站提供登录，项目管理员可以按人或组分配应用。网站登录用本地 OIDC 测试应用验收，MCP 授权用独立的测试客户端和工具服务验收，两者都使用合成数据。
 
 ## 1　产品边界与管理权
 
@@ -17,7 +17,7 @@ Signstead 为自托管网站提供登录。网站登录用独立的私有测试�
 
 ### 项目登录域名
 
-**首版的地址选择。** 创建草稿时，可选部署者明确预留给项目的子域，也可填用户控制的完整主机名。前者能省去临时项目的选名步骤，二者均给项目一个专属 HTTPS origin。比如个人项目使用 `login.personal.example.org` 时，管理控制台、私有测试网站和 New API 回调仍使用各自配置的地址。已有域下的子域足够，无须另买域名。无可用主机时可先在管理台配置草稿。首个公网项目在 Signstead 一侧只需管理和项目登录两个可用主机名。
+**首版的地址选择。** 创建草稿时，可选部署者明确预留给项目的子域，也可填用户控制的完整主机名。前者能省去临时项目的选名步骤，二者均给项目一个专属 HTTPS origin。比如个人项目使用 `login.personal.example.org` 时，管理控制台和各接入网站的回调仍使用各自配置的地址。已有域下的子域足够，无须另买域名。无可用主机时可先在管理台配置草稿。首个公网项目在 Signstead 一侧只需管理和项目登录两个可用主机名。
 
 | 考虑的方案 | 取舍 |
 | --- | --- |
@@ -32,7 +32,7 @@ Signstead 为自托管网站提供登录。网站登录用独立的私有测试�
 1. 规范化域名为小写 IDNA A-label，显示规范名供核对。专属主机输入仅接受完整 DNS 名；排除 IP、通配符、公共后缀、路径、端口和控制台/系统保留名。数据库防止同一主机并发认领。项目提报可覆盖，实例管理员受理待验证的认领后才临时保留主机，初始 TTL 24 小时，过期的未用名可重新申请验证。
 2. 自有域申请得到专用于该项目、该主机、限时一次的 DNS TXT 值，例如放在 `_signstead.login.personal.example.org`。核对公开 DNS，变更候选名就作废先前证明。实例操作者亲自管理并明确预配置、分配的主机可凭受信配置和操作者的控制权确认留痕，省去额外 TXT。域来自其他所有者或外部 DNS 委派时，须先验证本次独立 TXT 证明才配置站点。单纯看到 A/CNAME 指到服务器、能签证书或能登录项目，都不足以证明申请获准绑定此域。
 3. 运维者给该主机配置精确 Caddy 站点及 DNS 指向。先仅暴露限定的无凭据开通探测；从用户实际访问链路核对 SNI、证书主机名/有效期及一次性预期响应，防止指到另一实例或只收到 CDN 默认页。核验以短超时、小响应、无重定向和有效公信证书为准；宿主机无法经公网回环时，可由受信外部运维端探测并在管理端确认。若实现服务端探测，解析与建连必须限制到核准的公网地址，采用与 CIMD 同级的出站保护。个人版可手动执行公网探测，无需把 DNS 密钥、Caddy 管理接口或公网 URL 抓取器交给应用。所有权和路由/TLS 两项均就绪后，实例管理员显式确认，事务激活并冻结项目的唯一 issuer；重试幂等，失败时保留原配置和诊断。
-4. Caddy 仅转发明列主机，应用仅信受控入口。边缘核对允许的请求 authority、SNI 与预期映射，清除客户端自报的转发 host/proto，仅接受配置代理链生成的值。应用从已激活绑定读取项目和外部地址，未知、停用或冲突的 Host 就地拒绝，不能落到第一个项目。项目侧链接、邀请与恢复 URL 均取自冻结配置；回到网站或 ChatGPT 的 redirect_uri 另与该客户端登记值精确匹配。
+4. Caddy 仅转发明列主机，应用仅信受控入口。边缘核对允许的请求 authority、SNI 与预期映射，清除客户端自报的转发 host/proto，仅接受配置代理链生成的值。应用从已激活绑定读取项目和外部地址，未知、停用或冲突的 Host 就地拒绝，不能落到第一个项目。项目侧链接、邀请与恢复 URL 均取自冻结配置；回到客户端的 redirect_uri 另与该客户端登记值精确匹配。
 
 **域名生命周期。** 控制台展示每项目状态及待处理的外部接入方。本地保留旧名不能阻止域名的新持有人运营它。
 
@@ -46,12 +46,12 @@ Signstead 为自托管网站提供登录。网站登录用独立的私有测试�
 
 运行态包括浏览器会话、WebAuthn 挑战、邀请与恢复链接、待处理授权事务、code、grant、access/refresh token。停用与吊销在同一事务提交；各签发/兑换事务与停用串行检查项目状态。已交付的 ID token、网站本地会话与业务 API key 由 RP 处置。A 的 cookie 和 Passkey 仅在原主机、原目录与当前有效凭据记录下可用。新项目 B 的用户收到来自可信渠道的新邀请并设置凭据、登记新 Passkey；新项目不复制密码、凭据或既有同意。
 
-接入方在换域前保存回退配置及经核对的主体映射。B 产生新 issuer 和新 sub。网站调整信任与客户端配置，核准精确回调；私有网站需核对新身份与既有网站账号的映射后再切换，禁止按邮箱自动合并。若另有 MCP 资源接入，其运营者更新资源文档的 `authorization_servers`、自省端点及新凭证，沿用未变的 MCP 资源 URI。相应的 MCP 客户端重新发现、注册或绑定，并取得用户同意。退役主机不转发发现、授权、POST、邀请参数或 bearer。若 A 失控，网站、资源端及客户端立即撤旧信任、停止向其发送凭证，轮换可能暴露的长期 secret，处理既有外部会话并核查数据访问记录。
+接入方在换域前保存回退配置及经核对的主体映射。B 产生新 issuer 和新 sub。网站调整信任与客户端配置，核准精确回调。需要承接既有用户的应用应核对新身份与本地账号的映射，不能按邮箱自动合并。若另有 MCP 资源接入，其运营者更新资源文档的 `authorization_servers`、自省端点及新凭证，沿用未变的 MCP 资源 URI。相应的 MCP 客户端重新发现、注册或绑定，并取得用户同意。退役主机不转发发现、授权、POST、邀请参数或 bearer。若 A 失控，网站、资源端及客户端立即撤旧信任、停止向其发送凭证，轮换可能暴露的长期 secret，处理既有外部会话并核查数据访问记录。
 
 ## 2　用户和管理员每天看到什么
 
 - **安装与委派**。从终端认领后设密码、可选绑定 Passkey，建首个个人项目，选定登录地址并完成开通后，在项目总览点「以成员身份加入」，给自己签发一次性成员邀请。管理首页从实例管理员列表和项目切换器进入；受托者只见获委派的项目。管理员邀请同样一次性、过期且可撤；已有管理账号须先重认证再接新绑定。所有管理员失联时主机 CLI 定向恢复，留下审计。
-- **配置准入**。在 Applications 中分别登记私有测试网站和 New API。初始准入为空，每个网站都需要单独授权。加入本项目、其他项目或获准访问 New API 都不会自动获得私有网站访问权。若另有 MCP 服务，在 Resources 登记它的 URI、scope 和自省凭据，独立授权。网站详情给精确回调、RP 登录起点、issuer、发现地址、Client ID 和只展示一次的 secret；资源详情给 protected metadata 模板、scope、客户端绑定和自省凭据。成员详情逐项展示直接或组授权的来源，以及移除后的有效权限。
+- **配置准入**。在 Applications 登记网站。初始准入为空。私人网站可以只分配给自己的项目账号，共享网站可以分配给指定成员或组。每个网站单独授权。若另有 MCP 服务，在 Resources 登记它的 URI、scope 和自省凭据，独立授权。网站详情给精确回调、RP 登录起点、issuer、发现地址、Client ID 和只展示一次的 secret；资源详情给 protected metadata 模板、scope、客户端绑定和自省凭据。成员详情逐项展示直接或组授权的来源，以及移除后的有效权限。
 - **邀请与恢复**。管理员输入一个或多行邮箱，选可选的初始组和有效期（默认 7 天），每个邮箱生成独立单次链接私发。GET 只预览项目和收件邮箱，POST 接受；重发使旧链接失效。服务端核验项目、邀请状态、目标组、有效期，在同一事务创建或确认成员、入组并消耗链接。项目内已有该邮箱须用原账号重认证后接受。可设显示名与 preferred_username；需要用户名的接入给出项目内唯一稳定建议值，由用户确认。复制链接不能证明邮箱收件权，无独立验证时 email_verified=false，按 scope 披露；若目标确需 true，再接实际邮件验证。首版无 SMTP 也能用。忘记密码可由有权管理员线下核实后生成短效单次恢复链接（默认 30 分钟）。普通重置与失窃恢复区分：重置后撤销该账号既有会话/令牌，疑似失窃时另行使遗失 Passkey 失效并重设可用凭据。操作页面显示影响。
 - **登录与 Passkey**。受邀者设密码后可立即登记 Passkey，也可跳过。项目登录同时提供一键 Passkey、邮箱优先和密码，支持密码管理器与粘贴。每项目 RP ID 取当前登录域完整主机名，expected origin 为其精确 HTTPS origin；管理端独立。注册时 user.name 用本项目邮箱、displayName 用显示名；每账号一个不复用的 userHandle，多枚凭据共用它。邮箱优先仅用该项目账号的 allowCredentials，控制账号枚举；免输入时服务端校验 credential、userHandle、当前项目、origin、RP ID、UV 和一次性 challenge。同项目有多个账号时可重选账号或用密码。新增/重命名/删除自己多枚 Passkey、改密码、轮换客户端密钥、提拔实例管理员要求近期认证（建议 10 分钟）。保留可用登录方式。[WebAuthn RP ID 与凭据范围](https://www.w3.org/TR/webauthn-3/#relying-party-identifier)
 - **业务与同意**。网站从 RP 自己的登录入口启动，可复用当前项目的 SSO 会话，获分配的第一方网站可按管理员明示的信任设置跳过资料同意。账号中心列出可启动的网站、安全与会话、Connected apps。MCP 首次连接及扩权要显示项目、用户、客户端身份与来源、资源 URI、具体动作和同意/拒绝按钮。拒绝或无权限时可切换账号或联系项目管理员，不消耗成功 grant。用户和管理员都可撤指定连接。
@@ -77,7 +77,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 ## 4　协议与三方接入合同
 
-**发现与路由**。以个人项目选择专属登录域 `https://login.personal.example.org` 为例，以下 `I` 表示这个已保存的 issuer 字符串（无尾斜杠），`Admin` 表示控制台 `https://admin.example.org`。私有测试网站 的登录起点及 redirect_uri 在网站一侧。若 MCP 资源为 `https://tools.example.net/mcp`，该完整 URI 是资源标识及令牌受众，在它自己的主机发布资源发现。AS 发现、ID token、RFC 9207 授权响应 iss 及有效资源 token 自省结果中的 iss 均与 `I` 逐字一致。公开 metadata/JWKS 可跨域无凭据读取并有限缓存，私人响应 no-store，账户与授权接口不开放宽泛凭据 CORS。[OIDC Discovery §4.3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation) · [RFC 8414 §3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) · [MCP AS 发现](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
+**发现与路由**。以个人项目选择专属登录域 `https://login.personal.example.org` 为例，以下 `I` 表示这个已保存的 issuer 字符串（无尾斜杠），`Admin` 表示控制台 `https://admin.example.org`。每个网站分别配置自己的登录入口和 redirect_uri。若 MCP 资源为 `https://tools.example.net/mcp`，该完整 URI 是资源标识及令牌受众，在它自己的主机发布资源发现。AS 发现、ID token、RFC 9207 授权响应 iss 及有效资源 token 自省结果中的 iss 均与 `I` 逐字一致。公开 metadata/JWKS 可跨域无凭据读取并有限缓存，私人响应 no-store，账户与授权接口不开放宽泛凭据 CORS。[OIDC Discovery §4.3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation) · [RFC 8414 §3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) · [MCP AS 发现](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
 
 | Host / 路由 | 责任 |
 | --- | --- |
@@ -91,11 +91,11 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 **授权服务器通用行为**。仅声明实现的授权码 flow，redirect_uri 精确匹配；无效回调本地显示错误。state 由客户端发起并绑定浏览器事务；服务端原样回送，回跳成功和错误均回送与 issuer 完全相同的 iss（RFC 9207）。授权码单次约 90 秒，绑定 project/client/redirect、S256、resource、获授范围，机密客户端按已登记的 token_endpoint_auth_method 验证。网站签发 RS256 ID token（iss、永不复用的 sub、aud=该网站 client_id、iat、exp、如请求则 nonce）及仅可用于 UserInfo 的不透明 access token。资料按已授 scope 输出。校验 OIDC 客户端和协议用例以实际支持的 profile 为准。 [OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html) · [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html) · [OAuth 安全实践](https://www.rfc-editor.org/rfc/rfc9700.html)
 
-**New API**。建专属机密客户端并显式分配获准账号或组。New API 设置正确公开 Site/Server Address，复制后台的 Redirect URL；上游 OIDC 源码用 /oauth/oidc，并向 token 端点以表单 client_secret_post 换码，随后以 Bearer 请求 UserInfo。另有 /api/oauth/oidc 属于其自身接口。配置 well-known 或该版支持的端点配置，提供 openid/profile/email 与 sub、name、preferred_username、email；未核验邮箱保持 false。已查代码没有发送 code_verifier；以目标实例重新核对，若确需兼容，只对这个机密客户端开放不发 challenge 的例外。请求一旦带 challenge，兑换必须验证；公共客户端、MCP、自建网站一律 S256。固定版本记录首次建号、再登入、同邮箱已存在时的人工绑定/拒绝、本地注册开关、Scope/claims 读取，不能以 email 自动合并；如目标行为不安全，调整 RP 配置或版本后再验收。 [New API 设置](https://docs.newapi.ai/en/docs/guide/feature-guide/system-settings/settings-auth) · [已核对的上游实现](https://github.com/QuantumNous/new-api/blob/128089fa7ddf41b575206a0feb28940d33793833/oauth/oidc.go)
+**New API**。建专属机密客户端并显式分配获准账号或组。New API 设置正确公开 Site/Server Address，复制后台的 Redirect URL；上游 OIDC 源码用 /oauth/oidc，并向 token 端点以表单 client_secret_post 换码，随后以 Bearer 请求 UserInfo。另有 /api/oauth/oidc 属于其自身接口。配置 well-known 或该版支持的端点配置，提供 openid/profile/email 与 sub、name、preferred_username、email；未核验邮箱保持 false。已验证的 rc.52 镜像没有发送 code_verifier，兼容设置只对显式选择该例外的机密客户端生效。请求一旦带 challenge，兑换必须验证；公共客户端、MCP、自建网站一律 S256。固定版本记录首次建号、再登入、同邮箱已存在时的人工绑定/拒绝、本地注册开关、Scope/claims 读取，不能以 email 自动合并；如目标行为不安全，调整 RP 配置或版本后再验收。 [New API 设置](https://docs.newapi.ai/en/docs/guide/feature-guide/system-settings/settings-auth) · [已核对的上游实现](https://github.com/QuantumNous/new-api/blob/128089fa7ddf41b575206a0feb28940d33793833/oauth/oidc.go)
 
-**私有测试网站**。在项目中登记独立机密客户端，配置网站登录入口与精确回调，只将此应用授予获准的成员。Signstead 在登录时检查这项授权。网站在服务端检查每次读取私有页面或数据的请求，即使访客直接打开数据地址，也要有有效的网站会话和对应权限。网站采用成熟 OIDC RP 库处理 state、nonce、PKCE、JWKS 验签、iss/aud/exp 及 UserInfo.sub 核对，将 (iss,sub) 对应到本地用户，用独立服务端会话 cookie。门户启动应用应进入 RP 的登录起点。网站自己的角色、对象权限、退出及已登录会话的时限由网站控制。两网站以后重新登录/刷新会受移组和禁用影响；既有 RP cookie、New API 的业务 API key 须由 RP 自己过期或撤销。若需指定分钟内强制下线，明确目标并接短会话重验或 RP 撤销，不把 IdP 注销当作已实现的联动。
+**标准网站登录**。管理员登记网站的登录入口与精确回调，授予成员或组访问权。Signstead 在登录时检查授权。网站负责保护自己的页面和数据接口。网站采用成熟 OIDC RP 库处理 state、nonce、PKCE、JWKS 验签、iss/aud/exp 及 UserInfo.sub 核对，将 (iss,sub) 对应到本地用户，用独立服务端会话 cookie。门户启动应用应进入 RP 的登录起点。网站自己的角色、对象权限、退出及已登录会话的时限由网站控制。撤去最后一个授权来源或禁用账号后，Signstead 拒绝新登录。网站自行管理已建立的会话和自身签发的 API key。若需指定分钟内强制下线，明确目标并接短会话重验或 RP 撤销，不把 IdP 注销当作已实现的联动。
 
-**通用 MCP 接入**。协议测试使用独立的 HTTP 资源服务器和预登记的测试客户端。Signstead 在所属项目的登录域提供授权。未来若用 ChatGPT 连接另行指定的 MCP 服务，再验证下述客户端行为。受保护请求缺有效凭证返回 401 Bearer，带 resource_metadata；资源服务器在规范位置（如 /.well-known/oauth-protected-resource/mcp）发布 RFC 9728 文档，resource 精确等于配置的规范 MCP URI（含必要的路径），authorization_servers 含项目 issuer，挑战声明本操作的最小 scope；资源文档描述实际支持范围。ChatGPT 读取 AS metadata，以授权码 + PKCE S256，并在授权和换码携带 RFC 8707 resource。AS 只给已登记 URI 签发，将其作为 token 记录的唯一业务 audience；refresh 绑定相同资源，禁止换到另一受众。MCP 流程中若 client 请求 openid，按实际允许/同意的 OIDC 身份范围发 ID token 给 client；它不得用于调用工具。OpenAI 说明其客户端可能自动请求共同发现文档里公布的 OIDC scopes。实测必须覆盖附加 scopes 与 scope 缩减；若工作区另要求经 UserInfo 的已验证邮箱域控制，应单独设计并验收对应邮箱验证和令牌路径，首版的资源 token 不能直接访问 UserInfo。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) · [OpenAI 认证说明](https://developers.openai.com/plugins/build/auth)
+**通用 MCP 接入**。协议测试使用独立的 HTTP 资源服务器和预登记的测试客户端。Signstead 在所属项目的登录域提供授权。未来若用 ChatGPT 连接另行指定的 MCP 服务，再验证下述客户端行为。受保护请求缺有效凭证返回 401 Bearer，带 resource_metadata；资源服务器在规范位置（如 /.well-known/oauth-protected-resource/mcp）发布 RFC 9728 文档，resource 精确等于配置的规范 MCP URI（含必要的路径），authorization_servers 含项目 issuer，挑战声明本操作的最小 scope；资源文档描述实际支持范围。测试客户端读取 AS metadata，以授权码 + PKCE S256，并在授权和换码携带 RFC 8707 resource。AS 只给已登记 URI 签发，将其作为 token 记录的唯一业务 audience；refresh 绑定相同资源，禁止换到另一受众。MCP 流程中若 client 请求 openid，按实际允许/同意的 OIDC 身份范围发 ID token 给 client；它不得用于调用工具。OpenAI 说明其客户端可能自动请求共同发现文档里公布的 OIDC scopes。验证 ChatGPT 兼容性时再检查该客户端请求的附加 scopes 与 scope 缩减。若工作区另要求经 UserInfo 的已验证邮箱域控制，应单独设计并验收对应邮箱验证和令牌路径，首版的资源 token 不能直接访问 UserInfo。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) · [OpenAI 认证说明](https://developers.openai.com/plugins/build/auth)
 
 **可选 MCP 客户端的登记**。选定实际客户端后再验证其登记方式。协议顺序是有预注册信息先用，随后 CIMD，再到兼容 DCR。OpenAI 文档说明可用 predefined、CIMD、DCR；自动识别时优先支持 CIMD，同时提供 DCR 的 builder 可以选择。授权服务器是否按 RFC 9207 公告和回送 iss、连接的创建时间/回调模式会影响稳定或 callback-ID 专属 URI；只复制目标连接管理页的精确回调。注册只产生客户端身份，不产生用户同意、资源绑定或组权限。 [MCP 注册](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration) · [OpenAI 注册及回调](https://developers.openai.com/plugins/build/auth)
 
@@ -103,7 +103,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 2. 若需 CIMD，仅按管理员预先登记的该连接官方 HTTPS 元数据 URL 解析 URL 型 client_id，记录 kind 和缓存。验证下载与连接目的地（拒本地/保留地址，防重绑定）、TLS、无跳转、短超时/大小限制（初值 3 秒/16 KiB）；JSON client_id 必须与 URL 相等，回调须匹配文档及本地批准值，token 认证方法是双方支持且本地允许的交集。仅在实现及启用后声明 client_id_metadata_document_supported。接入时记录目标选择 none + PKCE 或 private_key_jwt；若需要后者，实现断言验签、aud/iss/sub、有效期与 jti 防重放，JWKS 取用同受控规则。
 3. DCR 在 2026-07-28 MCP 中已标记为兼容旧实现。仅当目标入口实证要求才做：默认关闭、按项目允用，严格限制注册参数、精确预核的回调集合、允许的方法和范围，并限流、审计、维护可用的连接凭据。无授权记录本身不足以自动删除仍使用中的已注册客户端。人为解除连接或核实为孤儿后清理。任何切换都用相同准入模型、重新执行真实工具调用测试。
 
-**资源执行与撤销**。资源服务器在受保护操作逐请求用专属机密凭证经 TLS 自省，不缓存成功结果。Signstead 仅对该资源自身的有效 token 返回 active 及 iss/aud/sub/scope/exp/client_id，返回权限受当前策略及原同意约束；已全失权、错误受众、网站 UserInfo token、ID token 都按无效处理。反方向，UserInfo 对 MCP token 返回 401。资源服务器在实际执行前验证以上字段，按工具检查必要 scope，并以 (iss,sub) 检查数据集/对象所有者或业务共享；工具列表过滤可改善体验，执行入口必须独立执行校验。不得把用户 bearer 透传到上游。无效凭证 401，合法凭证缺工具 scope 时 403 + insufficient_scope；对对象拒绝用业务拒绝，不能靠扩大 scope 绕过。自省超时或 5xx 返回 503，不携带 invalid_token 挑战，也不执行工具。OpenAI 工具级授权 UI 按文档声明 securitySchemes，并在适用的工具错误返回 _meta["mcp/www_authenticate"]（含 error/error_description 等），与 HTTP 层和资源元数据一致。撤连接使对应 token 与 refresh 失效；撤销事务提交后，下一次开始的自省即反映变更。已在执行的调用、已读出的数据及 RP 本地会话有各自生命周期。 [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html) · [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html) · [OpenAI 工具认证](https://developers.openai.com/plugins/build/auth)
+**资源执行与撤销**。资源服务器在受保护操作逐请求用专属机密凭证经 TLS 自省，不缓存成功结果。Signstead 仅对该资源自身的有效 token 返回 active 及 iss/aud/sub/scope/exp/client_id，返回权限受当前策略及原同意约束；已全失权、错误受众、网站 UserInfo token、ID token 都按无效处理。反方向，UserInfo 对 MCP token 返回 401。资源服务器在实际执行前验证以上字段，按工具检查必要 scope，并以 (iss,sub) 检查数据集/对象所有者或业务共享；工具列表过滤可改善体验，执行入口必须独立执行校验。不得把用户 bearer 透传到上游。无效凭证 401，合法凭证缺工具 scope 时 403 + insufficient_scope；对对象拒绝用业务拒绝，不能靠扩大 scope 绕过。自省超时或 5xx 返回 503，不携带 invalid_token 挑战，也不执行工具。适配 ChatGPT 的工具可按其 UI 要求声明 securitySchemes，并在适用的工具错误返回 _meta["mcp/www_authenticate"]（含 error/error_description 等），与 HTTP 层和资源元数据一致。撤连接使对应 token 与 refresh 失效；撤销事务提交后，下一次开始的自省即反映变更。已在执行的调用、已读出的数据及 RP 本地会话有各自生命周期。 [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html) · [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html) · [OpenAI 工具认证](https://developers.openai.com/plugins/build/auth)
 
 ## 5　实现、生命周期与运维
 
@@ -113,23 +113,23 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 **签名与备份**。每项目独立 RS256 key，版本化 KEK 封装私钥，KEK 作为只读 secret 挂载且独立离线保管。JWKS 先发布 next 公钥，跨过公告缓存期后启签，旧公钥留至最后一个旧 token 过期加时钟偏差；紧急撤钥协调 RP 刷新缓存并更换信任。客户端/自省 secret 轮换允许短期双摘要。批准 CLI 包括 serve、migrate、bootstrap-token、recovery reset-console、recovery revoke-runtime、key rotate 与 key rewrap；长效密钥和链接不得进入镜像、日志、浏览器 referrer 或跟踪系统。认领/邀请/回调页面无第三方脚本、不缓存，日志剔除查询参数及敏感路径。
 
-**部署与恢复**。在部署目录存放 compose.yaml、配置、只读 secrets、PostgreSQL 数据卷与受限备份目录。Bun 构建两份 UI、Cargo 构建发布二进制、运行容器非 root。固定镜像版本，应用只发布至宿主机 loopback，数据库仅 Compose 内网。从空库安装。
+**部署与恢复**。部署目录由操作者指定，用来保存 compose.yaml、配置、只读 secrets、PostgreSQL 数据卷与受限备份。Bun 构建两份 UI、Cargo 构建发布二进制、运行容器非 root。固定镜像版本，应用只发布至宿主机 loopback，数据库仅 Compose 内网。全新安装从空数据库开始。
 
 **DNS 与 TLS。** 宿主机 Caddy 增加精确命名的站点，一条管理路由加上实际使用的登录主机，同一服务拆 admin 和 auth 两个监听面，通过 Compose 分别发布到宿主机的两个 loopback 端口。控制台站点只转 admin，项目站点只转 auth，每个处理器再核对主机及路由；健康和运维接口只走内部通道。按需 TLS 与动态 Caddy 控制面待项目规模有明确需要再考虑。用户已有域可配 A/AAAA 至入口或在 DNS 服务支持处使用 CNAME。DNS 服务商自行选择。直连 Caddy 时以公开可信的主机证书服务，可使用满足网络条件的 ACME HTTP-01/TLS-ALPN-01，也可按部署条件选择 DNS-01。已有 Cloudflare 代理可继续使用；逐主机核对边缘证书覆盖、正确的回源 Host/SNI 和匹配的源站证书，采用 Full (strict)。源站可用有效公开证书或匹配的 Cloudflare Origin CA 证书；经代理的 ACME 首签与续期需实测其验证通路，例如边缘强制 HTTP 转 HTTPS、源站尚无有效证书时，HTTP-01 可能在回源阶段失败。按条件选用 Origin CA、宿主机持有最小权限凭证的 DNS-01，或在边缘转向规则中为 HTTP-01 挑战保留可达的 80 端口通路。仅受代理信任的 Origin CA 证书不能直接用于普通浏览器直连。无需通配符证书、CF for SaaS、集中托管客户 DNS 或任意主机按需签证。动态/敏感响应禁缓存，发现、JWKS、token、自省端点及其客户端实际路径应通畅、无交互挑战；混合直连与 Cloudflare 时，只对来自已核准的 Cloudflare 代理网段的请求采信其客户端 IP 头，直连客户端自带的转发头不作为审计或限速依据。对有流式接口的服务另测连接。运维者记录解析、证书续期和最近成功检查时间。[Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https) · [Cloudflare Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/)
 
 每日加密 pg_dump，分别备份 Compose、配置、Caddy、DNS 及使用中的 CDN 路由参数、独立保存 KEK/版本，异机保留并定期做隔离还原。升级前维护窗口或设写入屏障，备份并验证，再用同版本镜像串行加锁迁移、切换镜像、检查 ready/发现/验签/自省。仅 schema 兼容时单独回退镜像；否则配套回档，记录备份点与数据损失窗口。恢复时先隔离公网、验证解密和历史签名材料，作废恢复点中的会话、挑战、code、邀请、恢复链接、grant、AT/RT 等易复活状态；由主机操作者对账备份后人员/角色、权限、Passkey、密码变更、禁用及长效密钥撤换，无法核实的凭据或账号先锁定/重设，逐个复核现有域名控制权、最新绑定/退役记录、路由和证书，防止旧备份复活已释放的地址；与 RP 运维者处理外部会话后再开放。备份策略用恢复演练验证。
 
-## 6　实施顺序与真实放行条件
+## 6　实施顺序与验收条件
 
 | 阶段 | 开发切片 | 可验证交付 |
 | --- | --- | --- |
-| M0 确定接入合同 | 核对两个网站的版本、登录入口、回调和测试权限。在隔离环境核对 OIDC 发现、换码和重新登录。 | 记录版本、脱敏请求、观察和未知项。独立 MCP 测试使用合成数据。 |
+| M0 确定接入合同 | 在隔离环境用标准测试网站核对 OIDC 发现、登录回调、换码和重新登录。 | 记录版本、脱敏请求、观察和未知项。独立 MCP 测试使用合成数据。 |
 | M1/M2 身份、域名与管理 | 空库认领 → 一人建立个人项目 → 激活登录域 → 邀请自己的业务账号 → 直接授权、登录。另做管理员委派、组授权与成员门户。 | PostgreSQL 验并发认领、邀请和最后管理员。用临时第二项目、两个主机和同一邮箱验目录、cookie、Passkey、授权码、签名、授权和审计隔离。Playwright 跑完整流程；Chromium 虚拟认证器与至少一台真设备覆盖多枚、错选、重新登记；检查英文、简中、键盘、移动视口。 |
 | 域名专项（M1/M2，M5 复验） | 真正不同的 FQDN，一组用实例受控子域，一组模拟外部所有者；在本地/CI 用测试 DNS 与受信测试 CA 验证，不依赖第二个真实组织。 | 验重复认领、错误/过期 TXT、错误探测响应、错证书/未知 Host、错面路由、域未激活及退役均不发凭据。演练草稿改域、同域暂停修复、不同域新建项目并行重接入、取消迁移和旧域退役。验并发刷新与停用、旧链接/cookie/code/grant/AT/RT 作废、不同项目主体与 RP ID、外部主体重绑、墓碑阻止新认领。 |
-| M3 两个网站 | OIDC、项目文档和密钥、UserInfo、静态客户端；标准测试 RP 与适用 OIDC conformance 用例。 | **New API**：目标版本从其登录页发起，已分配用户首登和再登同一账号；未分配、临时项目同邮箱、已有同邮箱冲突各按预期处理；撤组后阻新登录，记录既有 cookie/API key 效果。**私有测试网站**：验收成员重新登录后回到同一网站账号和原测试数据。未登录时直接打开私有页面或数据接口，以及未获分配的账号尝试登录时，都不能读取私有数据。核对 (iss, sub)、回调校验和网站退出后再次访问的结果。 |
+| M3 网站登录 | OIDC、项目发现文档和密钥、UserInfo、静态客户端。使用标准测试网站和适用的 OIDC 协议用例。 | 获授权成员首次登录和再次登录对应同一账号及测试记录。未分配、跨项目同邮箱、移除最后一个授权来源和禁用账号分别验证拒绝新登录。核对回调、(iss, sub)、已建立的网站会话、退出后直接读取页面和数据。New API 版本兼容性另用隔离镜像验证换码、同邮箱冲突和注册开关。 |
 | M4 通用 MCP | 用独立测试客户端和合成工具服务验证资源发现、同意、scope、对象权限、续期和撤销。有实际工具接入需求时再确认客户端与资源地址。 | 本地验证允许和拒绝只读工具、拒绝越权访问、刷新和并发撤权。权限检查故障时返回 503，工具不执行。 |
-| M5 生产演练 | Compose 从空库安装。演练域名开通、故障、停用与修复，密钥/secret 轮换、备份还原、升级和管理员失联恢复。 | 在实际选用的 DNS/TLS/Caddy 链路上完成两个网站的登录与访问控制回归，若启用 CDN 则从边缘验证。记录版本、日期、项目、精确回调、脱敏 correlation ID、预期与实测差异。Bun 工具链、Playwright E2E、英文 Conventional Commits。 |
+| M5 生产演练 | Compose 从空库安装。演练域名开通、故障、停用与修复，密钥/secret 轮换、备份还原、升级和管理员失联恢复。 | 在隔离部署中使用测试域名、证书和标准客户端验证路由与登录。实际部署时，按所选入口核对 DNS、证书和路由，启用 CDN 的部署再核对边缘回源。记录版本、日期、项目、精确回调、脱敏 correlation ID、预期与实测差异。Bun 工具链、Playwright E2E、英文 Conventional Commits。 |
 
-部署前需要用户确定控制台与个人项目的长期主机、实际可操作的 DNS/TLS 链路、两个网站的目标实例、测试权限和网站会话时限。各网站独立配置客户端与授权。需要隔离业务目录或策略时，可创建另一个项目。公开注册、匿名多人邀请、任意 URL 客户端注册、SAML/SCIM、上游登录、可编程策略、跨站强制登出、离线 JWT 资源令牌和多副本待具体需求再设计。静态应用默认无数量配额。
+实际部署时配置控制台与项目登录主机，以及所用的 DNS/TLS 链路。每个业务应用在接入时单独登记、分配成员并配置自身的会话时限。第二个生产项目在有实际接入需求时创建。公开注册、匿名多人邀请、任意 URL 客户端注册、SAML/SCIM、上游登录、可编程策略、跨站强制登出、离线 JWT 资源令牌和多副本待具体需求再设计。静态应用默认无数量配额。
 
-本稿是产品与实施设计。指定 New API 镜像已在隔离环境联调，网站准入流程已用独立测试网站验证。实际接入网站的数据访问控制、真机 Passkey 和实际 DNS/TLS 链路仍待接入验收。
+本稿是产品与实施设计。指定 New API 镜像已在隔离环境联调，网站准入流程已用独立测试网站验证。真机 Passkey 兼容性和具体部署的公网路由需要各自的实测。

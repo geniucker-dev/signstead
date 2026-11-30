@@ -206,17 +206,17 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.getByRole('link',{name:'Account security',exact:true}).click();
     await expect(member.getByRole('heading',{name:'Existing device',exact:true})).toBeVisible();
 
-    const website=await checked(page,a+'/clients',{name:'Test website',redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login',trusted:true});
+    const website=await checked(page,a+'/clients',{name:'Private test website',redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login',trusted:true});
     await checked(page,a+'/grant',{user_id:identity,client_id:website.id,allow:true});
     const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
       body:JSON.stringify({issuer:primary,client:website.id,secret:website.secret})})).status).toBe(200);
     await member.goto(rp+'/auth/login');
     await expect(member).toHaveURL(rp+'/');
-    expect(await member.evaluate(async()=> (await fetch('/note',{method:'POST',body:'private synthetic observation'})).status)).toBe(200);
+    expect(await member.evaluate(async()=> (await fetch('/note',{method:'POST',body:'private test note'})).status)).toBe(200);
     await member.reload();
     const websiteIdentity=await member.locator('body').innerText();
-    expect(JSON.parse(websiteIdentity)).toMatchObject({issuer:primary,subject:identity,note:'private synthetic observation'});
+    expect(JSON.parse(websiteIdentity)).toMatchObject({issuer:primary,subject:identity,note:'private test note'});
     async function deniedData(read) {
       for(const path of ['/','/note']) {
         const response=await read(path);
@@ -310,7 +310,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     expect((await api(member,'/api/project/account')).id).toBe(identity);
-    await expect(member.getByRole('link',{name:'Test website',exact:true})).toBeVisible();
+    await expect(member.getByRole('link',{name:'Private test website',exact:true})).toBeVisible();
     const state=await api(page,a);
     expect(state.events.map(event=>event.action)).toEqual(expect.arrayContaining(['member.enabled','member.disabled','member.invite_resent','member.invite_revoked']));
   } finally {
