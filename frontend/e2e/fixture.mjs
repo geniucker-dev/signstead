@@ -1,3 +1,4 @@
+import { mcpFixture } from './mcp-fixture.mjs';
 import { createServer as createDnsServer } from 'node:net';
 import { createServer } from 'node:https';
 import { request as upstream } from 'node:http';
@@ -68,6 +69,7 @@ async function website(req, res) {
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Referrer-Policy','no-referrer');
   const url = new URL(req.url, rp);
+  if (await mcpFixture(req,res,url,{send,cookie,setCookie,redirect})) return;
   if (url.pathname === '/fixture/restart' && req.method === 'POST') {
     if (req.headers['x-fixture-admin'] !== process.env.SIGNSTEAD_TEST_FIXTURE_KEY) return send(res,403,{});
     return send(res,await restartBackend()?200:503,{});

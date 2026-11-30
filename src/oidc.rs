@@ -15,7 +15,10 @@ const BROWSER_COOKIE: &str = "__Host-signstead-authorization";
 pub fn router() -> Router<App> {
     Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
-        .route("/.well-known/oauth-authorization-server", get(discovery))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_metadata),
+        )
         .route("/oauth/jwks", get(jwks))
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/continue", get(continue_authorization))
@@ -64,6 +67,24 @@ async fn discovery(
         "request_uri_parameter_supported":false,
         "authorization_response_iss_parameter_supported":true
     })))
+}
+
+async fn oauth_metadata(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+) -> Result<Response> {
+    let tx = project::active(&app, &project).await?;
+    tx.commit().await?;
+    let iss = project.origin()?;
+    Ok(public(
+        json!({"issuer":iss,"authorization_endpoint":format!("{iss}/oauth/authorize"),
+        "token_endpoint":format!("{iss}/oauth/token"),"introspection_endpoint":format!("{iss}/oauth/introspect"),
+        "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic"],
+        "jwks_uri":format!("{iss}/oauth/jwks"),"response_types_supported":["code"],"response_modes_supported":["query"],
+        "grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
+        "introspection_endpoint_auth_methods_supported":["client_secret_basic"],"code_challenge_methods_supported":["S256"],
+        "request_uri_parameter_supported":false,"authorization_response_iss_parameter_supported":true}),
+    ))
 }
 
 async fn jwks(State(app): State<App>, Extension(project): Extension<Project>) -> Result<Response> {
@@ -151,7 +172,7 @@ impl Authorization {
     }
 }
 
-fn authorization_redirect(
+pub(crate) fn authorization_redirect(
     redirect_uri: &str,
     state: Option<&str>,
     project: &Project,
@@ -168,7 +189,7 @@ fn authorization_redirect(
     Ok(Redirect::to(url.as_str()).into_response())
 }
 
-fn pkce(value: &str) -> bool {
+pub(crate) fn pkce(value: &str) -> bool {
     value
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
@@ -221,9 +242,20 @@ async fn authorize(
     .bind(redirect_uri)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(allow_no_pkce) = allow_no_pkce else {
-        return Ok(invalid_route());
-    };
+    if allow_no_pkce.is_none() {
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mcp_clients
+            WHERE project_id=$1 AND id=$2 AND redirect_uri=$3)",
+        )
+        .bind(project.id)
+        .bind(client)
+        .bind(redirect_uri)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !known {
+            return Ok(invalid_route());
+        }
+    }
     let mut names = HashSet::new();
     if params.iter().any(|(key, _)| !names.insert(key.as_ref())) {
         return authorization_redirect(
@@ -238,6 +270,9 @@ async fn authorize(
         .iter()
         .map(|(key, value)| (key.to_string(), json!(value)))
         .collect();
+    let Some(allow_no_pkce) = allow_no_pkce else {
+        return mcp::authorize(&app, &project, tx, client, redirect_uri, fields).await;
+    };
     let Ok(input) = serde_json::from_value::<Authorization>(Value::Object(fields)) else {
         return authorization_redirect(
             redirect_uri,
@@ -536,17 +571,17 @@ async fn issue_code(
 }
 
 #[derive(Deserialize)]
-struct Exchange {
-    grant_type: String,
-    code: String,
-    redirect_uri: String,
-    code_verifier: Option<String>,
+pub(crate) struct Exchange {
+    pub(crate) grant_type: String,
+    pub(crate) code: String,
+    pub(crate) redirect_uri: String,
+    pub(crate) code_verifier: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
-    resource: Option<String>,
+    pub(crate) resource: Option<String>,
 }
 
-fn client_credential(headers: &HeaderMap) -> Option<(Uuid, String)> {
+pub(crate) fn client_credential(headers: &HeaderMap) -> Option<(Uuid, String)> {
     let (scheme, value) = headers
         .get(header::AUTHORIZATION)?
         .to_str()
@@ -570,7 +605,7 @@ fn client_credential(headers: &HeaderMap) -> Option<(Uuid, String)> {
     Some((id.parse().ok()?, secret.into_owned()))
 }
 
-fn invalid_client() -> Response {
+pub(crate) fn invalid_client() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Basic realm=\"Signstead\"")],
@@ -586,9 +621,6 @@ async fn exchange(
     form: std::result::Result<Form<Exchange>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
     let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
-    if input.resource.is_some() {
-        return Err(Error::bad("invalid_request"));
-    }
     let credential = if headers.contains_key(header::AUTHORIZATION) {
         if headers.get_all(header::AUTHORIZATION).iter().count() != 1
             || input.client_id.is_some()
@@ -602,7 +634,7 @@ async fn exchange(
             .client_id
             .as_deref()
             .and_then(|id| id.parse().ok())
-            .zip(input.client_secret)
+            .zip(input.client_secret.clone())
             .map(|(id, secret)| (id, secret, "client_secret_post"))
     };
     let Some((client, secret, method)) = credential else {
@@ -616,8 +648,11 @@ async fn exchange(
         "SELECT secret_digest,allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
     ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
     let Some((expected, allow_no_pkce)) = expected else {
-        return Ok(invalid_client());
+        return mcp::exchange(&project, tx, client, &secret, method, &input).await;
     };
+    if input.resource.is_some() {
+        return Err(Error::bad("invalid_request"));
+    }
     if !security::equal(&expected, &digest(&secret)) {
         return Ok(invalid_client());
     }

@@ -1,3 +1,4 @@
+import { McpAdmin, type McpConfiguration, type McpRegistration } from './mcp';
 import { ConfirmPasskey, PasskeyLogin, PasskeySettings } from './passkeys';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
 import { Administrators, AdministratorLink } from './console_administrators';
@@ -13,9 +14,9 @@ type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
-type Details = { domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
+type Details = { mcp:McpConfiguration; domain_record?:DomainRecord|null; project: Project; members: Member[]; clients: Client[]; grants: Grant[]; groups: Group[]; group_grants: GroupGrant[]; access: AccessSource[]; events: {actor: string | null; action: string; target: string; at: string}[] };
 type Listing = { projects: Project[]; hosts: string[]; email: string; instance_admin: boolean };
-type Credential = { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string };
+type Credential = { url: string; recovery?: boolean; revoke_passkeys?: boolean } | { id: string; secret: string; kind?:'mcp-resource'|'mcp-client' };
 type PendingDelivery = {
   account: string;
   project: Project;
@@ -23,7 +24,7 @@ type PendingDelivery = {
   credential?: Credential;
   groups?: string[];
 };
-type Section = 'overview'|'members'|'groups'|'websites'|'audit';
+type Section = 'overview'|'members'|'groups'|'websites'|'mcp'|'audit';
 const securityPage = location.pathname === '/console/security';
 const claimPage = location.pathname.endsWith('/claim');
 const base = '/api/console';
@@ -229,7 +230,7 @@ function Console() {
     setDelivery(undefined);
   }
 
-  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients' | '/recover', body: unknown, groups?: string[]) {
+  async function prepareDelivery(project: Project, target: string, action: '/invite' | '/clients' | '/recover' | McpRegistration, body: unknown, groups?: string[]) {
     if (deliveryLocked.current || !listing) return;
     deliveryLocked.current = true;
     deliveryProject.current = project.id;
@@ -262,7 +263,7 @@ function Console() {
       await projectError(error, projectView);
       throw error;
     }
-    if (action === '/clients') {
+    if (action === '/clients' || action.startsWith('/mcp/')) {
       try {
         await refreshDetails(path, projectView);
       } catch (error) {
@@ -318,11 +319,11 @@ function Console() {
   const credential = delivery?.credential;
   const nav: [Section, string][] = [
     ['overview', t('Overview','总览')], ['members', t('Members & invites','成员与邀请')],
-    ['groups', t('Groups','用户组')], ['websites', t('Applications','应用')], ['audit', t('Audit','审计')]
+    ['groups', t('Groups','用户组')], ['mcp',t('MCP resources','MCP 资源')], ['websites', t('Applications','应用')], ['audit', t('Audit','审计')]
   ];
 
   return <>
-    <header className="top"><Brand/><div className="top-actions">{listing?.email && <span>{listing.email}</span>}{switcher}
+    <header className="top"><Brand/><div className="top-actions">{!securityPage && listing?.email && <span>{listing.email}</span>}{switcher}
       {listing && <Form zh={zh} secondary disabled={Boolean(delivery) || adminDelivery} submit={t('Sign out','退出')} action={async () => {
         if (deliveryLocked.current) return;
         await api(base + '/logout', {}); location.assign('/console');
@@ -589,18 +590,22 @@ function Console() {
               </Form>
             </section>}
           </>}
+          {section === 'mcp' && <McpAdmin configuration={details.mcp} members={details.members} groups={details.groups}
+            active={project.state==='active'} zh={zh} change={changeProject}
+            register={(name,endpoint,body)=>prepareDelivery(project,name,endpoint,body)}/>}
           {section === 'audit' && <section className="panel"><table><thead><tr>
             <th>{t('Actor','操作者')}</th><th>{t('Action','操作')}</th><th>{t('Target','对象')}</th><th>{t('Time','时间')}</th>
           </tr></thead><tbody>{details.events.map((event, i) => <tr key={i}><td>{event.actor ?? '—'}</td><td>{event.action}</td><td>{event.target}</td><td>{new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}</td></tr>)}</tbody></table></section>}
         </>}
       </main>
     </div>}
-    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : t('Client credentials','客户端凭据')}
+    {listing && delivery?.account === listing.email && project?.state === 'active' && project.id === delivery.project.id && credential && <Delivery title={'url' in credential ? (credential.recovery ? t('Member password recovery','成员密码恢复') : t('Member invitation','成员邀请')) : credential.kind==='mcp-resource'?t('Resource introspection credentials','资源自省凭据'):
+        credential.kind==='mcp-client'?t('MCP client credentials','MCP 客户端凭据'):t('Client credentials','客户端凭据')}
       close={closeDelivery} closeLabel={t('Done','完成')}>
       <dl>
         <dt>{t('Project','项目')}</dt><dd>{delivery.project.name}</dd>
         <dt>{t('Login host','登录域名')}</dt><dd>{delivery.project.host}</dd>
-        <dt>{'url' in credential ? t('Recipient','收件人') : t('Website','网站')}</dt><dd>{delivery.target}</dd>
+        <dt>{'url' in credential ? t('Recipient','收件人') : credential.kind?t('Registration','登记对象'):t('Website','网站')}</dt><dd>{delivery.target}</dd>
         {'url' in credential && credential.recovery && <>
           <dt>{t('Recovery mode','恢复模式')}</dt>
           <dd>{credential.revoke_passkeys
@@ -613,9 +618,10 @@ function Console() {
           ? t('Send this single-use link privately. It expires in 30 minutes.','请私下发送此单次链接，有效期为 30 分钟。')
           : t('Send this single-use link privately. It expires in seven days.','请私下发送此单次链接，有效期为七天。')}</p>
         <CopyCredential zh={zh} label={credential.recovery?t('Recovery link','恢复链接'):t('Invitation link','邀请链接')} value={credential.url}/></>
-        : <><p>{t('Copy the client secret now. It is shown once.','请立即复制客户端密钥，此密钥仅显示一次。')}</p>
-          <dl><dt>{t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
-          <CopyCredential zh={zh} label={t('Client secret','客户端密钥')} value={credential.secret}/></>}
+        : <><p>{t('Copy this secret now. It is shown once.','请立即复制此密钥。它仅显示一次。')}</p>
+          <dl><dt>{credential.kind==='mcp-resource'?t('Resource ID','资源 ID'):t('Client ID','客户端 ID')}</dt><dd><code>{credential.id}</code></dd></dl>
+          <CopyCredential zh={zh} label={credential.kind==='mcp-resource'?t('Resource secret','资源密钥'):
+            credential.kind==='mcp-client'?t('MCP client secret','MCP 客户端密钥'):t('Client secret','客户端密钥')} value={credential.secret}/></>}
     </Delivery>}
   </>;
 }

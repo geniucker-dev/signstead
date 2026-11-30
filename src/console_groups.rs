@@ -117,6 +117,7 @@ async fn delete(
         .await?;
     }
     website_access::revoke_lost(&mut tx, id, None, None).await?;
+    mcp::narrow(&mut tx, id).await?;
     audit(
         &mut tx,
         Some(id),
@@ -170,6 +171,7 @@ async fn membership(
     if changed > 0 {
         if !input.allow {
             website_access::revoke_lost(&mut tx, id, None, Some(user)).await?;
+            mcp::narrow(&mut tx, id).await?;
         }
         audit(
             &mut tx,

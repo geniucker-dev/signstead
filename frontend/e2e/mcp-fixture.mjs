@@ -1,0 +1,214 @@
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { primary, secondary, rp, fixtureFetch } from './network.mjs';
+
+export const resourceURI=rp+'/mcp';
+export const otherResourceURI=rp+'/other-mcp';
+export const clientCallback=rp+'/mcp-client/callback';
+export const metadataPath='/.well-known/oauth-protected-resource';
+const version='2025-11-25';
+
+const read='sample.read';
+const summary='sample.summary';
+const tools=[
+  {name:'read_sample',description:'Read one synthetic sample',inputSchema:{
+    type:'object',properties:{sample_id:{type:'string'}},required:['sample_id'],additionalProperties:false},
+    annotations:{readOnlyHint:true}},
+  {name:'summarize_sample',description:'Summarize one synthetic sample',inputSchema:{
+    type:'object',properties:{sample_id:{type:'string'}},required:['sample_id'],additionalProperties:false},
+    annotations:{readOnlyHint:true}},
+];
+const authorities=new Map();
+const requests=new Map();
+const sessions=new Map();
+const sessionCookie='__Host-fixture-mcp';
+const flowCookie='__Host-fixture-mcp-flow';
+const basic=(id,secret)=>'Basic '+Buffer.from(id+':'+secret).toString('base64');
+let introspectionAvailable=true;
+
+async function readJson(req) {
+  let data='';
+  for await (const chunk of req) {
+    data+=chunk;
+    if (data.length>8192) throw new Error('Fixture body too large');
+  }
+  return JSON.parse(data);
+}
+
+async function attest(config,access) {
+  if (!introspectionAvailable) return null;
+  const result=await fixtureFetch(config.issuer+'/oauth/introspect',{
+    method:'POST',headers:{authorization:basic(config.resourceID,config.resourceSecret)},
+    body:new URLSearchParams({token:access,token_type_hint:'access_token'}),signal:AbortSignal.timeout(1500),
+  });
+  if (!result.ok) return null;
+  return result.json();
+}
+
+export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
+  const path=url.pathname;
+  const respond=(status,data)=>{send(res,status,data);return true;};
+  const command=req.headers['x-fixture-admin']===process.env.SIGNSTEAD_TEST_FIXTURE_KEY;
+  if (path==='/fixture/mcp/config' && req.method==='POST') {
+    if (!command) return respond(403,{});
+    const config=await readJson(req);
+    if (!((config.uri===resourceURI && config.issuer===primary) ||
+      (config.uri===otherResourceURI && config.issuer===secondary))) return respond(400,{});
+    authorities.set(config.uri,config);
+    return respond(204,undefined);
+  }
+  if(path==='/fixture/mcp/online'&&req.method==='POST'){
+    if(!command)return respond(403,{});
+    const input=await readJson(req);
+    introspectionAvailable=input.online===true;
+    return respond(204,undefined);
+  }
+  if(path===metadataPath+'/mcp'||path===metadataPath+'/other-mcp'){
+    const uri=rp+path.slice(metadataPath.length);
+    const config=authorities.get(uri);
+    if(!config)return respond(404,{});
+    return respond(200,{resource:uri,authorization_servers:[config.issuer],scopes_supported:[read,summary],
+      bearer_methods_supported:['header']});
+  }
+  if(path==='/mcp'||path==='/other-mcp'){
+    const config=authorities.get(rp+path);
+    if(!config)return respond(404,{});
+    if(req.method!=='POST'){
+      res.setHeader('Allow','POST');
+      return respond(405,{});
+    }
+    const call=await readJson(req);
+    const operation=call.method==='tools/call'?(call.params?.name==='summarize_sample'?summary:read):null;
+    const challenge=(status,error)=>{
+      const reason=error?', error="'+error+'"':'';
+      res.setHeader('WWW-Authenticate',`Bearer resource_metadata="${rp+metadataPath+path}", scope="${operation??read}"${reason}`);
+      return respond(status,{error:error??'authentication_required'});
+    };
+    const access=/^Bearer (\S+)$/i.exec(req.headers.authorization??'')?.[1];
+    if(!access)return challenge(401);
+    const claim=await attest(config,access).catch(()=>null);
+    if(!claim)return respond(503,{error:'introspection_unavailable'});
+    if(!claim.active||claim.iss!==config.issuer||claim.aud!==config.uri||claim.token_type!=='Bearer'
+      ||!claim.sub||!claim.client_id||!Number.isFinite(claim.exp)||claim.exp<=Date.now()/1000) return challenge(401,'invalid_token');
+    const granted=new Set(claim.scope.split(' '));
+    if(operation&&!granted.has(operation))return challenge(403,'insufficient_scope');
+    const result=value=>respond(200,{jsonrpc:'2.0',id:call.id,result:value});
+    if(call.method==='initialize'){
+      return result({protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:'Synthetic Sample',version:'1.0.0'}});
+    }
+    if(call.method==='notifications/initialized')return respond(202,undefined);
+    if(call.method==='tools/list')return result({tools:tools.filter((_,i)=>granted.has(i===0?read:summary))});
+    if(call.method!=='tools/call'||!tools.some(tool=>tool.name===call.params?.name)){
+      return respond(200,{jsonrpc:'2.0',id:call.id,error:{code:-32601,message:'Unknown method or tool'}});
+    }
+    if(claim.sub!==config.owner||call.params?.arguments?.sample_id!=='synthetic-1'){
+      return result({isError:true,content:[{type:'text',text:'Sample unavailable for this account'}]});
+    }
+    const sample=call.params.name==='read_sample'?{sample_id:'synthetic-1',probability:0.42}:{sample_id:'synthetic-1',summary:'Synthetic sample'};
+    return result({content:[{type:'text',text:JSON.stringify(sample)}],structuredContent:sample});
+  }
+  if(path==='/mcp-client/connect'){
+    const config=authorities.get(resourceURI);
+    if(!config?.clientID)return respond(503,{});
+    const scope=url.searchParams.get('scope')??read;
+    if(![read,summary,read+' '+summary].includes(scope))return respond(400,{});
+    const unauthorized=await fixtureFetch(resourceURI,{method:'POST',body:JSON.stringify({
+      jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_sample'}})});
+    const expected=rp+metadataPath+'/mcp';
+    if(unauthorized.status!==401||!unauthorized.headers.get('www-authenticate')?.includes('resource_metadata="'+expected+'"')){
+      return respond(502,{error:'expected_bearer_challenge'});
+    }
+    const resource=await (await fixtureFetch(expected)).json();
+    if(resource.resource!==resourceURI||resource.authorization_servers?.[0]!==primary)return respond(502,{});
+    const info=await (await fixtureFetch(primary+'/.well-known/oauth-authorization-server')).json();
+    if(info.issuer!==primary||info.authorization_endpoint!==primary+'/oauth/authorize'||info.token_endpoint!==primary+'/oauth/token'
+      ||!info.code_challenge_methods_supported?.includes('S256')||!info.authorization_response_iss_parameter_supported) return respond(502,{});
+    const state=randomBytes(32).toString('base64url');
+    const verifier=randomBytes(32).toString('base64url');
+    const id=randomUUID();
+    requests.set(id,{state,verifier,scope,config,metadata:info,expires:Date.now()+300000});
+    setCookie(res,flowCookie,id,300);
+    const authorize=new URL(info.authorization_endpoint);
+    authorize.search=new URLSearchParams({client_id:config.clientID,redirect_uri:clientCallback,response_type:'code',
+      resource:resourceURI,scope,state,code_challenge_method:'S256',code_challenge:createHash('sha256').update(verifier).digest('base64url')}).toString();
+    redirect(res,authorize.href);
+    return true;
+  }
+  if(path==='/mcp-client/callback'){
+    const id=cookie(req,flowCookie);
+    const flow=requests.get(id);
+    requests.delete(id);
+    if(!flow||flow.expires<Date.now()||url.searchParams.get('state')!==flow.state||url.searchParams.get('iss')!==primary){
+      return respond(400,{error:'invalid_callback'});
+    }
+    const error=url.searchParams.get('error');
+    if(error)return respond(403,{error});
+    const code=url.searchParams.get('code');
+    if(!code)return respond(400,{error:'missing_code'});
+    const {metadata,config,verifier,scope}=flow;
+    const exchangeCode=overrides=>fixtureFetch(metadata.token_endpoint,{
+      method:'POST',headers:{authorization:basic(config.clientID,config.clientSecret)},
+      body:new URLSearchParams({grant_type:'authorization_code',redirect_uri:clientCallback,code,
+        code_verifier:verifier,resource:resourceURI,...overrides}),
+    });
+    const wrongResource=await exchangeCode({resource:otherResourceURI});
+    const wrongProof=await exchangeCode({code_verifier:'x'.repeat(43)});
+    const wrongCallback=await exchangeCode({redirect_uri:clientCallback+'?different=1'});
+    if((await wrongResource.json()).error!=='invalid_target'||(await wrongProof.json()).error!=='invalid_grant'
+      ||(await wrongCallback.json()).error!=='invalid_grant') return respond(502,{error:'exchange_binding_check_failed'});
+    const exchange=await exchangeCode({});
+    const result=await exchange.json();
+    if(!exchange.ok||result.token_type!=='Bearer'||result.scope!==scope||!result.access_token||result.id_token||result.refresh_token){
+      return respond(502,{error:'exchange_failed'});
+    }
+    if((await (await exchangeCode({})).json()).error!=='invalid_grant'){
+      return respond(502,{error:'authorization_code_was_not_consumed'});
+    }
+    const session=randomUUID();
+    sessions.set(session,result.access_token);
+    setCookie(res,sessionCookie,session,300);
+    redirect(res,'/mcp-client');
+    return true;
+  }
+  if(path==='/mcp-client')return respond(200,{connected:sessions.has(cookie(req,sessionCookie))});
+  if(path==='/mcp-client/revoke'&&req.method==='POST'){
+    const access=sessions.get(cookie(req,sessionCookie));
+    const config=authorities.get(resourceURI);
+    if(!access||!config)return respond(401,{});
+    const result=await fixtureFetch(primary+'/oauth/revoke',{
+      method:'POST',headers:{authorization:basic(config.clientID,config.clientSecret)},
+      body:new URLSearchParams({token:access,token_type_hint:'access_token'}),
+    });
+    return respond(result.status,{});
+  }
+  if(path==='/mcp-client/userinfo'){
+    const access=sessions.get(cookie(req,sessionCookie));
+    return respond((await fixtureFetch(primary+'/oauth/userinfo',{headers:{authorization:'Bearer '+access}})).status,{});
+  }
+  if(path==='/mcp-client/call'){
+    const access=sessions.get(cookie(req,sessionCookie));
+    const headers={accept:'application/json, text/event-stream','content-type':'application/json'};
+    if(access)headers.authorization='Bearer '+access;
+    const resource=url.searchParams.get('target')==='other'?otherResourceURI:resourceURI;
+    const name=url.searchParams.get('tool')==='summary'?'summarize_sample':'read_sample';
+    const initialize=await fixtureFetch(resource,{method:'POST',headers,
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:version,capabilities:{},
+        clientInfo:{name:'Local MCP client',version:'1.0.0'}}})});
+    if(!initialize.ok){
+      const challenge=initialize.headers.get('www-authenticate');
+      if(challenge)res.setHeader('WWW-Authenticate',challenge);
+      return respond(initialize.status,await initialize.json());
+    }
+    const negotiated=(await initialize.json()).result.protocolVersion;
+    if(negotiated!==version)return respond(502,{error:'unexpected_protocol_version'});
+    headers['mcp-protocol-version']=negotiated;
+    const notified=await fixtureFetch(resource,{method:'POST',headers,
+      body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})});
+    if(notified.status!==202)return respond(502,{error:'initialize_notification_failed'});
+    const result=await fixtureFetch(resource,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',
+      params:{name,arguments:{sample_id:url.searchParams.get('object')??'synthetic-1'}}})});
+    const authentication=result.headers.get('www-authenticate');
+    if(authentication)res.setHeader('WWW-Authenticate',authentication);
+    return respond(result.status,await result.json());
+  }
+  return false;
+}

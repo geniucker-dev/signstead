@@ -23,6 +23,7 @@ pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candid
 pub fn router() -> Router<App> {
     Router::new()
         .merge(groups::router())
+        .merge(mcp::admin::router())
         .merge(admins::router())
         .merge(domains::router())
         .route(
@@ -162,6 +163,7 @@ async fn login(
 #[derive(Deserialize)]
 struct Reauthentication {
     password: String,
+    account_id: Option<Uuid>,
 }
 
 async fn reauthenticate(
@@ -171,6 +173,9 @@ async fn reauthenticate(
 ) -> Result<StatusCode> {
     let mut tx = app.0.db.begin().await?;
     let (id, email) = actor(&mut tx, &headers, false).await?;
+    if let Some(expected) = input.account_id {
+        passkeys::check_account(id, expected)?;
+    }
     app.limit(None, "console.reauthenticate", &email)?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM console_users WHERE id=$1")
         .bind(id)
@@ -423,13 +428,14 @@ async fn details(
     .fetch_all(&mut *tx)
     .await?;
     let domain_record = domains::dns_record(&app, &mut tx, id).await?;
+    let mcp = mcp::admin::configuration(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record}),
+        json!({"project":project,"members":members,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record,"mcp":mcp}),
     ))
 }
 
-fn label(raw: &str) -> Result<&str> {
+pub(crate) fn label(raw: &str) -> Result<&str> {
     let value = raw.trim();
     if value.is_empty() || value.chars().count() > 100 || value.chars().any(char::is_control) {
         return Err(Error::bad("invalid_name"));

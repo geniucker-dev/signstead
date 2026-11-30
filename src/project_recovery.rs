@@ -125,6 +125,11 @@ async fn invalidate_sessions(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Resu
         .bind(user)
         .execute(&mut **tx)
         .await?;
+    sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND user_id=$2")
+        .bind(project)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

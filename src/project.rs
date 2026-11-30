@@ -44,7 +44,10 @@ pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> R
         return Err(Error::missing());
     }
     if req.method() == axum::http::Method::POST
-        && !matches!(req.uri().path(), "/oauth/token" | "/oauth/userinfo")
+        && !matches!(
+            req.uri().path(),
+            "/oauth/token" | "/oauth/userinfo" | "/oauth/introspect" | "/oauth/revoke"
+        )
     {
         security::guard(req.headers(), project.origin()?)?;
     }

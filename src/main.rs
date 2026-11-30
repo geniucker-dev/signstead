@@ -1,5 +1,6 @@
 mod console;
 mod domain_dns;
+mod mcp;
 mod oidc;
 mod passkeys;
 mod project;
@@ -346,11 +347,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let auth = static_files(
         project::router()
             .merge(oidc::router())
+            .merge(mcp::router())
             .merge(project_recovery::router())
             .merge(passkeys::router("/api/project")),
         "auth",
         &[
             "/login",
+            "/consent",
             "/invite",
             "/account",
             "/account/security",
@@ -399,6 +402,9 @@ async fn prune(db: PgPool) {
                 FOR UPDATE SKIP LOCKED
              ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
                domain_verified=false,domain_external=false,probe='',domain_revision=gen_random_uuid() FROM claims WHERE p.id=claims.id",
+            "DELETE FROM mcp_requests WHERE expires_at<=clock_timestamp()",
+            "DELETE FROM mcp_codes WHERE expires_at<=clock_timestamp()",
+            "DELETE FROM mcp_tokens WHERE expires_at<=clock_timestamp()",
             "DELETE FROM project_recoveries WHERE expires_at <= clock_timestamp()",
             "DELETE FROM passkey_ceremonies WHERE expires_at <= clock_timestamp()",
             "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",

@@ -1,0 +1,219 @@
+import { useEffect, useState } from 'react';
+import { api, Brand, Field, Form, init, message, useLanguage } from './shared';
+import { PasskeyLogin } from './passkeys';
+
+const projectApi='/api/project';
+type Scope={scope:string;description:string};
+type Resource={id:string;name:string;uri:string;enabled:boolean;scopes:Scope[]};
+type Client={id:string;name:string;resource_id:string;enabled:boolean;redirect_uri:string;scopes:string[]};
+type Source={resource_id:string;scope:string;kind:'member'|'group';subject:string};
+type ManagedConnection={id:string;resource_id:string;member:string;client:string;scopes:string[]};
+export type McpConfiguration={resources:Resource[];clients:Client[];sources:Source[];connections:ManagedConnection[]};
+export type McpRegistration='/mcp/resources'|'/mcp/clients';
+
+function parseDefinitions(text:string) {
+  return text.trim().split('\n').map(line=>{
+    const [scope,...description]=line.trim().split(/\s+/);
+    return {scope,description:description.join(' ')};
+  });
+}
+
+export function McpAdmin({configuration,members,groups,active,zh,register,change}:{
+  configuration:McpConfiguration;
+  members:{id:string;email:string}[];
+  groups:{id:string;name:string}[];
+  active:boolean;
+  zh:boolean;
+  register:(name:string,endpoint:McpRegistration,body:unknown)=>Promise<void>;
+  change:(endpoint:string,body:unknown)=>Promise<void>;
+}) {
+  const t=(en:string,cn:string)=>zh?cn:en;
+  return <>
+    <section className="panel">
+      <h2>{t('Resources and clients','资源与客户端')}</h2>
+      {!configuration.resources.length && <p>{t('No MCP resources registered.','尚未登记 MCP 资源。')}</p>}
+      {configuration.resources.map(resource=>{
+        const sources=configuration.sources.filter(source=>source.resource_id===resource.id);
+        const clients=configuration.clients.filter(client=>client.resource_id===resource.id);
+        const connections=configuration.connections.filter(connection=>connection.resource_id===resource.id);
+        const toggle=(kind:'resource'|'client',object:{id:string;enabled:boolean})=>
+          change('/mcp/status',{kind,id:object.id,enabled:!object.enabled});
+        return <section className="panel" aria-label={resource.name} key={resource.id}>
+          <h3>{resource.name}</h3>
+          <p><code>{resource.uri}</code> · {resource.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</p>
+          <ul className="rows">{resource.scopes.map(scope=>
+            <li key={scope.scope}><code>{scope.scope}</code> · {scope.description}</li>)}</ul>
+          {active && <Form zh={zh} secondary submit={resource.enabled?t('Disable resource','停用资源'):t('Enable resource','启用资源')}
+            action={()=>toggle('resource',resource)}>
+            {resource.enabled&&<label className="check"><input required type="checkbox"/>
+              {t('Disconnect existing grants for this resource.','撤销此资源的现有连接。')}</label>}
+          </Form>}
+
+          <h4>{t('Permission sources','权限来源')}</h4>
+          {!sources.length&&<p>{t('No permissions assigned.','尚未分配权限。')}</p>}
+          <ul className="rows">{sources.map(source=>{
+            const name=source.kind==='member'?members.find(user=>user.id===source.subject)?.email:
+              groups.find(group=>group.id===source.subject)?.name;
+            return <li className="assignment" key={source.kind+source.subject+source.scope}>
+              <span>{source.kind==='member'?t('Member','成员'):t('Group','组')} {name} · <code>{source.scope}</code></span>
+              {active&&<Form zh={zh} secondary submit={t('Remove resource permission','撤销资源权限')}
+                action={()=>change('/mcp/access',{...source,resource:resource.id,allow:false})}/>}
+            </li>;
+          })}</ul>
+          {active && (members.length>0 || groups.length>0) && <Form zh={zh} submit={t('Assign resource permission','分配资源权限')}
+            action={fields=>{
+              const [kind,subject]=fields.subject.split(':');
+              return change('/mcp/access',{resource:resource.id,scope:fields.scope,kind,subject,allow:true});
+            }}>
+            <label className="field">{t('Member or group','成员或组')}
+              <select name="subject" required defaultValue="">
+                <option value="" disabled>{t('Choose a member or group','请选择成员或组')}</option>
+                {members.map(user=><option key={user.id} value={'member:'+user.id}>{user.email}</option>)}
+                {groups.map(group=><option key={group.id} value={'group:'+group.id}>{t('Group','组')} {group.name}</option>)}
+              </select>
+            </label>
+            <label className="field">{t('Permission scope','权限范围')}
+              <select name="scope" required defaultValue="">
+                <option value="" disabled>{t('Choose a scope','请选择权限范围')}</option>
+                {resource.scopes.map(scope=><option key={scope.scope}>{scope.scope}</option>)}
+              </select>
+            </label>
+          </Form>}
+
+          <h4>{t('Member connections','成员连接')}</h4>
+          {!connections.length&&<p>{t('No member connections.','暂无成员连接。')}</p>}
+          <ul className="rows">{connections.map(connection=><li className="assignment" key={connection.id}>
+            <span>{connection.member} · {connection.client} · {connection.scopes.join(' · ')}</span>
+            {active&&<Form zh={zh} secondary submit={t('Disconnect member','撤销成员连接')}
+              action={()=>change('/mcp/disconnect',{id:connection.id})}/>}
+          </li>)}</ul>
+
+          <h4>{t('Pre-registered MCP clients','预登记 MCP 客户端')}</h4>
+          <ul className="rows">{clients.map(client=><li key={client.id}>
+            <h5>{client.name}</h5>
+            <dl><dt>{t('Client ID','客户端 ID')}</dt><dd>{client.id}</dd>
+              <dt>{t('Exact callback','精确回调')}</dt><dd>{client.redirect_uri}</dd>
+              <dt>{t('Scope ceiling','权限上限')}</dt><dd>{client.scopes.join(' · ')}</dd>
+              <dt>{t('Status','状态')}</dt><dd>{client.enabled?t('Enabled','已启用'):t('Disabled','已停用')}</dd></dl>
+            {active&&<Form zh={zh} secondary submit={client.enabled?t('Disable MCP client','停用 MCP 客户端'):t('Enable MCP client','启用 MCP 客户端')}
+              action={()=>toggle('client',client)}>
+              {client.enabled&&<label className="check"><input required type="checkbox"/>
+                {t('Disconnect existing grants for this client.','撤销此客户端的现有连接。')}</label>}
+            </Form>}
+          </li>)}</ul>
+          {active&&<Form zh={zh} submit={t('Register MCP client','登记 MCP 客户端')}
+            action={fields=>register(fields['client-name-'+resource.id],'/mcp/clients',{name:fields['client-name-'+resource.id],redirect_uri:fields['mcp-callback-'+resource.id],resource:resource.id,
+              scopes:resource.scopes.filter(scope=>fields['limit-'+scope.scope]==='on').map(scope=>scope.scope)})}>
+            <Field name={'client-name-'+resource.id} label={t('MCP client name','MCP 客户端名称')}/>
+            <Field name={'mcp-callback-'+resource.id} type="url" label={t('MCP callback URL','MCP 回调 URL')}/>
+            <fieldset><legend>{t('Scope ceiling','权限上限')}</legend>
+              {resource.scopes.map(scope=><label className="check" key={scope.scope}>
+                <input type="checkbox" name={'limit-'+scope.scope}/>{scope.scope} · {scope.description}
+              </label>)}
+            </fieldset>
+          </Form>}
+        </section>;
+      })}
+    </section>
+    {active&&<section className="panel">
+      <h2>{t('Register an MCP resource','登记 MCP 资源')}</h2>
+      <Form zh={zh} submit={t('Register resource','登记资源')}
+        action={fields=>register(fields['resource-name'],'/mcp/resources',{name:fields['resource-name'],uri:fields.uri,scopes:parseDefinitions(fields.scopes)})}>
+        <Field name="resource-name" label={t('Resource name','资源名称')}/>
+        <Field name="uri" type="url" label={t('Exact MCP resource URI','准确 MCP 资源 URI')}/>
+        <label className="field">{t('Scopes and descriptions','权限范围及说明')}
+          <textarea name="scopes" required rows={3} maxLength={4096} aria-describedby="scope-format"/>
+        </label>
+        <p id="scope-format">{t('Enter a scope identifier, a space, and its action description on each line.',
+          '每行输入权限标识、一个空格及操作说明。')}</p>
+      </Form>
+    </section>}
+  </>;
+}
+
+type Consent={status:'login'|'consent'|'unavailable';client:string;resource:string;uri:string;callback:string;email?:string;scopes?:Scope[]};
+
+export function McpConsent() {
+  const {t,zh,switcher}=useLanguage();
+  const transaction=new URLSearchParams(location.search).get('transaction');
+  const [request,setRequest]=useState<Consent>();
+  const [error,setError]=useState<unknown>();
+  const path=projectApi+'/mcp/consent';
+  useEffect(()=>{
+    let live=true;
+    void (async()=>{
+      await init(projectApi+'/csrf');
+      const result=await api<Consent>(path+'?transaction='+encodeURIComponent(transaction??''));
+      if (live) setRequest(result);
+    })().catch(err=>{if(live) setError(err);});
+    return ()=>{live=false;};
+  },[path,transaction]);
+  async function decide(allow:boolean) {
+    const response=await api<{location:string}>(path,{transaction,allow});
+    location.assign(response.location);
+  }
+  return <>
+    <header className="top"><Brand/>{switcher}</header>
+    <main className="center"><section className="panel auth-panel">
+      <h1>{t('Connect an MCP client','连接 MCP 客户端')}</h1>
+      {Boolean(error)&&<p role="alert">{message(error,zh)}</p>}
+      {!request&&!error&&<p role="status">{t('Loading…','加载中…')}</p>}
+      {request&&<>
+        <dl>
+          <dt>{t('Requesting client','请求方')}</dt><dd>{request.client}</dd>
+          <dt>{t('Callback','回调地址')}</dt><dd>{request.callback}</dd>
+          {request.email&&<><dt>{t('Signed-in account','登录账号')}</dt><dd>{request.email}</dd></>}
+          <dt>{t('Resource','资源')}</dt><dd>{request.resource} · {request.uri}</dd>
+        </dl>
+        {request.status==='login'&&<>
+          <p>{t('Sign in to review this connection request.','请登录以核对此连接请求。')}</p>
+          <PasskeyLogin base={projectApi} zh={zh} done={()=>location.reload()}/>
+          <Form zh={zh} submit={t('Sign in','登录')} action={async fields=>{
+            await api(projectApi+'/login',fields);location.reload();
+          }}>
+            <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
+            <Field name="password" type="password" label={t('Password','密码')} autocomplete="current-password"/>
+          </Form>
+        </>}
+        {request.scopes&&<>
+          <h2>{t('Requested operations','请求的操作')}</h2>
+          <ul className="rows">{request.scopes.map(item=>
+            <li key={item.scope}>{item.description} · <code>{item.scope}</code></li>)}</ul>
+        </>}
+        {request.status==='unavailable'&&<p role="status">{t('Your account cannot grant all requested operations. Ask your project administrator for access.',
+          '当前账号无法授权全部请求操作，请联系项目管理员。')}</p>}
+        {request.status==='consent'&&<Form zh={zh} submit={t('Allow connection','允许连接')} action={()=>decide(true)}/>}
+        <Form zh={zh} secondary submit={t('Deny connection','拒绝连接')} action={()=>decide(false)}/>
+      </>}
+      <p><a href="/account">{t('Back to your account','返回账号')}</a></p>
+    </section></main>
+  </>;
+}
+
+type Connection={id:string;client:string;resource:string;uri:string;scopes:string[]};
+
+export function McpConnections({zh}:{zh:boolean}) {
+  const t=(en:string,cn:string)=>zh?cn:en;
+  const [connections,setConnections]=useState<Connection[]>();
+  const [error,setError]=useState<unknown>();
+  const path=projectApi+'/mcp/connections';
+  useEffect(()=>{
+    let live=true;
+    void api<Connection[]>(path).then(result=>{if (live) setConnections(result);})
+      .catch(err=>{if(live) setError(err);});
+    return ()=>{live=false;};
+  },[path]);
+  return <section>
+    <h2>{t('MCP connections','MCP 连接')}</h2>
+    {Boolean(error)&&<p role="alert">{message(error,zh)}</p>}
+    {connections?.length===0&&<p>{t('No active connections.','暂无有效连接。')}</p>}
+    <ul className="rows">{connections?.map(connection=><li key={connection.id}>
+      <h3>{connection.client}</h3><p>{connection.resource} · <code>{connection.uri}</code></p>
+      <p>{connection.scopes.join(' · ')}</p>
+      <Form zh={zh} secondary submit={t('Disconnect','撤销连接')} action={async()=>{
+        await api(path,{id:connection.id});
+        setConnections(current=>current?.filter(item=>item.id!==connection.id));
+      }}/>
+    </li>)}</ul>
+  </section>;
+}

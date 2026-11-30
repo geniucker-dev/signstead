@@ -69,6 +69,16 @@ In **Members & invites**, open **Recover account** for the member after verifyin
 
 Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) under MPL-2.0. Release source for the library and related WebAuthn crates is available from [upstream](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d). The transitive [crypto-glue 0.2.3 source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) is the exact unmodified release pinned in Cargo.lock and is licensed under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The selected RustCrypto backend uses the existing Rust image. Passkey enrollment needs a secure browser context with the standard WebAuthn JSON APIs.
 
+### Pre-registered MCP access
+
+In a project’s **MCP resources**, register the exact HTTPS resource URI and the scope identifiers and action descriptions it implements. Record the resource ID and one-time introspection secret. Register a dedicated confidential client under that resource with its exact HTTPS callback and permitted scope ceiling. Give each intended member or group explicit permission for each operation. A client ceiling and a scope definition do not grant access.
+
+Configure the resource to publish RFC 9728 protected resource metadata on its own host. Publish the exact resource URI, Signstead project issuer and supported scopes. Use the project’s OAuth authorization server discovery, authorization code, S256, an exact `resource` in both requests and `client_secret_basic` for exchange. Signstead asks the member to allow or deny the connection. The token carries only the approved resource scopes. Members can disconnect on their account page. Project administrators can revoke individual connections in the resource’s member connection list.
+
+The resource uses its own HTTP Basic credential at the project’s `/oauth/introspect` for every protected request. Validate the issuer, audience, subject, expiry and current scope. Use the subject to check business object access separately. A disabled resource or revoked grant makes the token inactive. A missing or failing introspection endpoint should produce service unavailable and skip tool execution. Clients can revoke their own access tokens at `/oauth/revoke` with their registered credential. The browser account connection remains until disconnected or superseded.
+
+This increment supports online access with five-minute resource tokens and static confidential client registration. The local test runner uses a synthetic read-only MCP resource. Production tool integrations, ChatGPT configuration, offline refresh and dynamic registration are separate milestones.
+
 ### New API rc.52
 
 The tested build uses `client_secret_post` and sends no PKCE challenge. Register a dedicated first-party client and enable the legacy PKCE exception for that client. Set New API’s server address to its public HTTPS origin. Register `https://<new-api-host>/oauth/oidc` as the exact callback and `https://<new-api-host>/login` as the login URL. Configure New API with the project’s discovery URL and the client credentials. It requests `openid profile email` and reads the email address from UserInfo. On this tested build, save the discovery URL and client credentials while OIDC is disabled, then enable OIDC and save again.

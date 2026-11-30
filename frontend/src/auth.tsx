@@ -1,3 +1,4 @@
+import { McpConnections, McpConsent } from './mcp';
 import { PasskeyLogin, PasskeySettings } from './passkeys';
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -129,6 +130,7 @@ function Auth() {
         <h2>{t('Assigned websites','已分配的网站')}</h2>
         {member.apps.length ? <ul className="rows">{member.apps.map(app => <li key={app.id}><a href={app.login_uri}>{app.name}</a></li>)}</ul>
           : <p>{t('There are no websites assigned to your account yet.','你的账号尚未获分配网站。')}</p>}
+        <McpConnections zh={zh}/>
         <Form zh={zh} secondary submit={t('Sign out of this project','退出此项目')} action={async () => {
           await api(base + '/logout', {}); location.assign('/login');
         }}/>
@@ -137,4 +139,4 @@ function Auth() {
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<Auth/>);
+createRoot(document.getElementById('root')!).render(location.pathname==='/consent'?<McpConsent/>:<Auth/>);
