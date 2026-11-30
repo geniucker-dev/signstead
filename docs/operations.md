@@ -75,14 +75,16 @@ Build or update the local `signstead` image (`docker compose build signstead`) s
 bash scripts/prepare-secrets.sh check-kek-directory 1 2
 ```
 
-After `check-kek-directory 1 2` succeeds, stop all Signstead processes for this database, then query `key kek-status` (which runs migrations before querying policy):
+After `check-kek-directory 1 2` succeeds, stop this Compose project's `signstead` service:
 
 ```sh
-(
-  set -e
-  docker compose stop signstead
-  docker compose run --rm --no-deps --pull never -T signstead key kek-status
-)
+docker compose stop signstead
+```
+
+Stop any other old Signstead instances using the same database one by one and confirm all are stopped before continuing, then query `key kek-status` (which runs migrations before querying policy):
+
+```sh
+docker compose run --rm --no-deps --pull never -T signstead key kek-status
 ```
 
 If `key kek-status` reports version 1 and revision 0, run the rewrap and recreate Signstead (if the result was uncertain, check policy first; if the expected destination and next revision are already present, continue to recreation without another rewrap):
@@ -115,15 +117,20 @@ Do not run `prepare-kek-directory`, generate a new key, restore version 1, or re
 
 Meet the host tool and private `secrets` directory prerequisites from [First v1-to-v2 switch in Compose](#first-v1-to-v2-switch-in-compose). Persist the exact existing Compose file list, order, and separator (for example `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`)—and `COMPOSE_PROJECT_NAME` if a project name was previously selected with `-p`—by editing `.env` in place without replacing other settings. Retain the original project name, existing custom secret targets, and the database volume.
 
-From a fresh ordinary shell using that persistent selection, build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available. Run the no-database preflight `check-kek-directory 2` using the active version (a failure leaves the existing service running), then stop all old Signstead processes for this database (`docker compose stop signstead`) before recreating (`docker compose up -d --no-deps --force-recreate signstead`); do not continue if any step fails:
+From a fresh ordinary shell using that persistent selection, confirm that the active project and database volume match what you recorded earlier, then build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available. Run the no-database preflight `check-kek-directory 2` using the active version (a failure leaves the existing service running), then stop this Compose project's `signstead` service; do not continue if either step fails:
 
 ```sh
 (
   set -e
   bash scripts/prepare-secrets.sh check-kek-directory 2
   docker compose stop signstead
-  docker compose up -d --no-deps --force-recreate signstead
 )
+```
+
+Stop any other old Signstead instances using the same database one by one and confirm all are stopped before continuing, then recreate the service:
+
+```sh
+docker compose up -d --no-deps --force-recreate signstead
 ```
 
 Verify internal readiness, that the active key version is unchanged (compare `revision` against the recorded value if the earlier service reported one; otherwise record the first `revision` after migration), the original project, database volume, and issuer, and a fresh sign-in. Offline version 1 stays offline.

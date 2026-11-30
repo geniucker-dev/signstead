@@ -75,14 +75,16 @@ bash scripts/prepare-secrets.sh write-kek-override
 bash scripts/prepare-secrets.sh check-kek-directory 1 2
 ```
 
-`check-kek-directory 1 2` 成功后，停止该数据库的所有 Signstead 进程，再查询 `key kek-status`（该命令会在查询策略前执行迁移）：
+`check-kek-directory 1 2` 成功后，停止本 Compose 项目的 `signstead` 服务：
 
 ```sh
-(
-  set -e
-  docker compose stop signstead
-  docker compose run --rm --no-deps --pull never -T signstead key kek-status
-)
+docker compose stop signstead
+```
+
+逐个停止也使用同一数据库的其他旧 Signstead 实例，确认全部已停后再继续查询 `key kek-status`（该命令会在查询策略前执行迁移）：
+
+```sh
+docker compose run --rm --no-deps --pull never -T signstead key kek-status
 ```
 
 如果 `key kek-status` 报告版本 1、修订号 0，执行重加密并重建 Signstead（如果结果不确定，先核对当前策略；若目标版本与下一修订号已就绪，直接继续重建而无需再次重加密）：
@@ -115,15 +117,20 @@ bash scripts/prepare-secrets.sh check-kek-directory 1 2
 
 确认满足[Compose 首次从 v1 切换至 v2](#compose-首次从-v1-切换至-v2)中的宿主机工具与私有 `secrets` 目录前提。在 `.env` 中就地持久化原有的完整 Compose 文件列表、顺序和分隔符（例如 `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`），如果此前通过 `-p` 指定过项目名称，同时在 `.env` 中持久化对应的 `COMPOSE_PROJECT_NAME`，保留原有项目名称、其他 `.env` 设置、自定义密钥 `target` 和数据库卷。
 
-在使用该持久配置的全新普通终端中，构建或更新本地 `signstead` 镜像（`docker compose build signstead`）以获取 `signstead key check-files`。先运行无数据库的 `check-kek-directory 2` 预检（检查失败会保持现有服务继续运行），再停止该数据库的所有旧 Signstead 进程（`docker compose stop signstead`），然后重建服务（`docker compose up -d --no-deps --force-recreate signstead`）；任一步骤失败都不得继续：
+在使用该持久配置的全新普通终端中，先核对当前项目与数据库卷就是之前记录的那一组，再构建或更新本地 `signstead` 镜像（`docker compose build signstead`）以获取 `signstead key check-files`。先运行无数据库的 `check-kek-directory 2` 预检（检查失败会保持现有服务继续运行），再停止本 Compose 项目的 `signstead` 服务；任一步骤失败都不得继续：
 
 ```sh
 (
   set -e
   bash scripts/prepare-secrets.sh check-kek-directory 2
   docker compose stop signstead
-  docker compose up -d --no-deps --force-recreate signstead
 )
+```
+
+逐个停止也使用同一数据库的其他旧 Signstead 实例，确认全部已停后再继续重建服务：
+
+```sh
+docker compose up -d --no-deps --force-recreate signstead
 ```
 
 检查内部就绪状态、确认活动密钥版本未变（若旧服务曾报告 `revision` 则比对旧值，否则记录迁移后的首个 `revision`），核对原项目、数据库卷与签发方，并完成一次新登录。离线版本 1 保持离线。
