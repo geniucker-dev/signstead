@@ -27,6 +27,23 @@ async fn namespace(tx: &mut Tx<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn invalidate_pending_domain_checks(tx: &mut Tx<'_>) -> Result<u64> {
+    // On a stopped instance, release temporary draft holds but keep the
+    // candidate and its verification method. Paused issuers stay bound.
+    Ok(sqlx::query(
+        "UPDATE projects SET domain_revision=gen_random_uuid(),
+          host=CASE WHEN state='draft' THEN NULL ELSE host END,
+          domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
+          domain_verified=false,probe=''
+         WHERE state IN ('draft','suspended') AND
+          (domain_expires_at IS NOT NULL OR domain_txt_digest IS NOT NULL
+           OR domain_txt_envelope IS NOT NULL OR probe<>'')",
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 fn candidate(app: &App, raw: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else {
         return Ok(None);
@@ -127,6 +144,7 @@ async fn propose(
     }
     sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),name=$2,candidate_host=$3,
+        domain_external=CASE WHEN candidate_host IS NOT DISTINCT FROM $3 THEN domain_external ELSE false END,
         host=CASE WHEN domain_expires_at>statement_timestamp() THEN host END,
         domain_expires_at=CASE WHEN domain_expires_at>statement_timestamp() THEN domain_expires_at END
         WHERE id=$1",
@@ -138,7 +156,7 @@ async fn propose(
     .await?;
     // The single UPDATE above releases only expired holds. Clear their proofs
     // so the new candidate cannot inherit a check from the old host.
-    sqlx::query("UPDATE projects SET domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false,domain_external=false,probe=''
+    sqlx::query("UPDATE projects SET domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false,probe=''
          WHERE id=$1 AND host IS NULL").bind(id).execute(&mut *tx).await?;
     audit(
         &mut tx,

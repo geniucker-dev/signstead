@@ -1,5 +1,6 @@
 #[path = "console_domains.rs"]
 mod domains;
+pub(crate) use domains::invalidate_pending_domain_checks;
 
 #[path = "console_admins.rs"]
 mod admins;

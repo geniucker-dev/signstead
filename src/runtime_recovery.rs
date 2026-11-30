@@ -26,7 +26,7 @@ pub(crate) async fn revoke(db: &PgPool) -> Result<Value> {
     // Operate on a stopped, isolated instance. Fail promptly if a transaction
     // is still using these tables, and serialize the check, changes and audit.
     sqlx::query(&format!(
-        "LOCK TABLE invites, console_invites, {tables} IN ACCESS EXCLUSIVE MODE NOWAIT"
+        "LOCK TABLE projects, invites, console_invites, {tables} IN ACCESS EXCLUSIVE MODE NOWAIT"
     ))
     .execute(&mut *tx)
     .await
@@ -70,7 +70,8 @@ pub(crate) async fn revoke(db: &PgPool) -> Result<Value> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let changed = has_runtime || members > 0 || administrators > 0;
+    let domains = console::invalidate_pending_domain_checks(&mut tx).await?;
+    let changed = has_runtime || members > 0 || administrators > 0 || domains > 0;
     if changed {
         audit(&mut tx, None, None, "recovery.runtime_revoked", "instance").await?;
     }
