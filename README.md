@@ -40,7 +40,7 @@ done
 SH
 ```
 
-Configure the [HTTPS edge](https://caddyserver.com/docs/caddyfile/options#strict_sni_host) for each exact public name and keep both application ports on loopback. Avoid logging sensitive request query strings. For example, substitute your own names in these Caddy sites.
+Configure the [HTTPS edge](https://caddyserver.com/docs/caddyfile/options#strict_sni_host) for each exact public name and keep both application ports on loopback. Avoid logging sensitive request query strings. Replace the placeholder hostnames in these Caddy sites with names you control.
 
 ```caddyfile
 {
@@ -57,19 +57,21 @@ admin.example.org {
         header_up Host admin.example.org
     }
 }
-login.personal.example.org {
+id.example1.com {
     reverse_proxy 127.0.0.1:8081 {
         header_up -Forwarded
         header_up -X-Forwarded-Host
         header_up -X-Forwarded-Proto
-        header_up Host login.personal.example.org
+        header_up Host id.example1.com
     }
 }
 ```
 
+Each project uses the exact login hostname you choose. For example, enter `id.example1.com` for one project and `id.example2.com` for another. The first project’s issuer is `https://id.example1.com`. The label `id` is only an example.
+
 Run `docker compose exec signstead signstead bootstrap-token` in a terminal. Open the one-time URL and set the console password. If you reserved a host, select it when creating the project. Open its probe through the public HTTPS route and copy the expected response after verifying the certificate and the exact host in the address bar. Submit it in the console to activate the issuer.
 
-For a custom login host, create a draft with the full DNS name or delegate the draft to a project administrator who can propose it. An instance administrator reserves the proposed name for 24 hours. Configure `SIGNSTEAD_DOMAIN_DNS` with the IP address and TCP port of a trusted recursive resolver reachable from Signstead (IPv6 uses brackets). An instance or delegated project administrator can copy the record name, type and value from the project overview while verification is pending. Relay them to the person who manages the external DNS zone. The instance administrator can replace the challenge to invalidate the old value. An older challenge that has no displayed value can also be replaced here. Use a resolver that sees the public view of the zone. Point the exact login host at the instance ingress using the A, AAAA or CNAME record agreed with the instance administrator. After TXT verification, configure the exact HTTPS site and confirm the probe through the public route with normal certificate validation. For a command-line check, use `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://login.example.org/.well-known/signstead-domain-verify'`. Confirm HTTP 200 and copy the probe value. Remove the TXT record after activation. The instance administrator can release a draft reservation to change its candidate. A candidate alone does not reserve the name.
+For a custom login host, create a draft with the full DNS name or delegate the draft to a project administrator who can propose it. An instance administrator reserves the proposed name for 24 hours. Configure `SIGNSTEAD_DOMAIN_DNS` with the IP address and TCP port of a trusted recursive resolver reachable from Signstead (IPv6 uses brackets). An instance or delegated project administrator can copy the record name, type and value from the project overview while verification is pending. For `id.example1.com`, the TXT record name is `_signstead.id.example1.com`. Relay the record details to the person who manages the external DNS zone. The instance administrator can replace the challenge to invalidate the old value. An older challenge that has no displayed value can also be replaced here. Use a resolver that sees the public view of the zone. Point the exact login host at the instance ingress using the A, AAAA or CNAME record agreed with the instance administrator. After TXT verification, configure the exact HTTPS site and confirm the probe through the public route with normal certificate validation. For a command-line check, use `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://id.example1.com/.well-known/signstead-domain-verify'`. Confirm HTTP 200 and copy the probe value. Remove the TXT record after activation. The instance administrator can release a draft reservation to change its candidate. A candidate alone does not reserve the name.
 
 Pause a project in its overview to stop sign-in and revoke its Signstead sessions, pending member invitations, codes and access tokens. To resume, start a fresh review and repeat its ownership and HTTPS checks. A previously preconfigured host removed from `SIGNSTEAD_PROJECT_HOSTS` now requires TXT verification. A host previously verified by TXT keeps that requirement. Resume keeps the frozen issuer, members, website grants and signing keys. Existing relying-party sessions are managed by each website. Permanent retirement retains the host reservation.
 

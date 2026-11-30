@@ -40,7 +40,7 @@ done
 SH
 ```
 
-为每个确切的公网主机名配置 [HTTPS 入口](https://caddyserver.com/docs/caddyfile/options#strict_sni_host)，两个应用端口都应保持在回环地址上。避免将含敏感信息的请求查询字符串写入日志。使用下列 Caddy 配置时，请换成自己的主机名。
+为每个确切的公网主机名配置 [HTTPS 入口](https://caddyserver.com/docs/caddyfile/options#strict_sni_host)，两个应用端口都应保持在回环地址上。避免将含敏感信息的请求查询字符串写入日志。使用下列 Caddy 配置时，请将示例主机名替换为你有控制权的主机名。
 
 ```caddyfile
 {
@@ -57,19 +57,21 @@ admin.example.org {
         header_up Host admin.example.org
     }
 }
-login.personal.example.org {
+id.example1.com {
     reverse_proxy 127.0.0.1:8081 {
         header_up -Forwarded
         header_up -X-Forwarded-Host
         header_up -X-Forwarded-Proto
-        header_up Host login.personal.example.org
+        header_up Host id.example1.com
     }
 }
 ```
 
+每个项目都使用你为它填写的确切登录主机名。例如，一个项目填 `id.example1.com`，另一个项目填 `id.example2.com`。第一个项目的签发方（issuer）是 `https://id.example1.com`。`id` 只是示例。
+
 在终端运行 `docker compose exec signstead signstead bootstrap-token`。打开一次性 URL 并设置控制台密码。如果预留了主机名，创建项目时选中它。通过公网 HTTPS 路由打开探测地址，核对证书和地址栏中的确切主机名，然后复制探测响应值。将它提交到控制台以激活签发方（issuer）。
 
-要使用自定义登录主机名，可以填写完整 DNS 名称创建草稿，也可以把草稿委派给项目管理员，由对方提议主机名。实例管理员可将提议的名称预留 24 小时。在 `SIGNSTEAD_DOMAIN_DNS` 中填写 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口，IPv6 地址用方括号括起来。等待验证期间，实例管理员或受委派的项目管理员可以在项目概览中复制记录名称、类型和值，再交给管理外部 DNS 区域的人。实例管理员可以更换验证值，使旧值失效。旧验证记录如果没有可复制的值，也可以在这里更换。解析器应能查询该区域的公网视图。使用与实例管理员商定的 A、AAAA 或 CNAME 记录，将确切的登录主机名指向实例入口。完成 TXT 验证后，为确切的主机名配置 HTTPS 站点，通过公网路由检查探测响应，并正常验证证书。也可以在命令行运行 `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://login.example.org/.well-known/signstead-domain-verify'`。确认返回 HTTP 200 后，复制探测值。激活后可删除 TXT 记录。实例管理员可释放草稿的预留，以便更换候选主机名。仅填写候选名称不会预留它。
+要使用自定义登录主机名，可以填写完整 DNS 名称创建草稿，也可以把草稿委派给项目管理员，由对方提议主机名。实例管理员可将提议的名称预留 24 小时。在 `SIGNSTEAD_DOMAIN_DNS` 中填写 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口，IPv6 地址用方括号括起来。等待验证期间，实例管理员或受委派的项目管理员可以在项目概览中复制记录名称、类型和值。以 `id.example1.com` 为例，TXT 记录名为 `_signstead.id.example1.com`。请把记录信息交给管理外部 DNS 区域的人。实例管理员可以更换验证值，使旧值失效。旧验证记录如果没有可复制的值，也可以在这里更换。解析器应能查询该区域的公网视图。使用与实例管理员商定的 A、AAAA 或 CNAME 记录，将确切的登录主机名指向实例入口。完成 TXT 验证后，为确切的主机名配置 HTTPS 站点，通过公网路由检查探测响应，并正常验证证书。也可以在命令行运行 `curl --silent --show-error --fail --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 256 -w '\n%{http_code}\n' 'https://id.example1.com/.well-known/signstead-domain-verify'`。确认返回 HTTP 200 后，复制探测值。激活后可删除 TXT 记录。实例管理员可释放草稿的预留，以便更换候选主机名。仅填写候选名称不会预留它。
 
 在项目概览中暂停项目，会停止登录并作废该项目的 Signstead 会话、待接受的成员邀请、授权码和访问令牌。恢复时需要发起新一轮审核，重新验证域名控制权和 HTTPS。以前通过预配置使用的主机名，如果已从 `SIGNSTEAD_PROJECT_HOSTS` 中移除，现在需要通过 TXT 验证。以前通过 TXT 验证的主机名仍需采用同样的验证方式。恢复后保留已经确定的签发方、成员、网站访问授权和签名密钥。网站已经建立的会话由各网站管理。永久停用项目后，主机名仍会保留预留状态。
 

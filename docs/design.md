@@ -17,7 +17,7 @@ Signstead 为自托管网站提供登录，项目管理员可以按人或组分�
 
 ### 项目登录域名
 
-**首版的地址选择。** 创建草稿时，可选部署者明确预留给项目的子域，也可填用户控制的完整主机名。前者能省去临时项目的选名步骤，二者均给项目一个专属 HTTPS origin。比如个人项目使用 `login.personal.example.org` 时，管理控制台和各接入网站的回调仍使用各自配置的地址。已有域下的子域足够，无须另买域名。无可用主机时可先在管理台配置草稿。首个公网项目在 Signstead 一侧只需管理和项目登录两个可用主机名。
+**首版的地址选择。** 创建草稿时，可选部署者预留的主机名，也可填写自己有控制权的完整主机名。每个项目使用所选的确切主机名作为它的 HTTPS 登录入口。例如，一个项目填 `id.example1.com`，另一个项目填 `id.example2.com`。`id` 只是示例，实际部署应换成有控制权的主机名。管理控制台和各接入网站的回调仍使用各自配置的地址。无可用主机时可先在管理台配置草稿。首个公网项目在 Signstead 一侧只需管理和项目登录两个可用主机名。
 
 | 考虑的方案 | 取舍 |
 | --- | --- |
@@ -30,8 +30,8 @@ Signstead 为自托管网站提供登录，项目管理员可以按人或组分�
 **认领与开通。** 设置域名时只填写项目登录主机。接入详情分列「项目登录地址」「网站回调地址」「MCP 资源 URI」。项目管理员可提出希望使用的主机名，意向本身不占名、不触发配证。实例管理员受理后检查绑定、决定是否接入本实例并负责激活；有 DNS 权限的人配置记录，主机操作者配置 Caddy。个人部署时同一人可以完成各步。控制台给出所需记录、TLS 及站点检查结果、失败原因、重新检查入口，只有激活后才提供可分发的邀请和客户端配置。
 
 1. 规范化域名为小写 IDNA A-label，显示规范名供核对。专属主机输入仅接受完整 DNS 名；排除 IP、通配符、公共后缀、路径、端口和控制台/系统保留名。数据库防止同一主机并发认领。项目提报可覆盖，实例管理员受理待验证的认领后才临时保留主机，初始 TTL 24 小时，过期的未用名可重新申请验证。
-2. 自有域申请得到专用于该项目、该主机、限时一次的 DNS TXT 值，例如放在 `_signstead.login.personal.example.org`。核对公开 DNS，变更候选名就作废先前证明。实例操作者亲自管理并明确预配置、分配的主机可凭受信配置和操作者的控制权确认留痕，省去额外 TXT。域来自其他所有者或外部 DNS 委派时，须先验证本次独立 TXT 证明才配置站点。单纯看到 A/CNAME 指到服务器、能签证书或能登录项目，都不足以证明申请获准绑定此域。
-3. 运维者给该主机配置精确 Caddy 站点及 DNS 指向。先仅暴露限定的无凭据开通探测；从用户实际访问链路核对 SNI、证书主机名/有效期及一次性预期响应，防止指到另一实例或只收到 CDN 默认页。核验以短超时、小响应、无重定向和有效公信证书为准；宿主机无法经公网回环时，可由受信外部运维端探测并在管理端确认。若实现服务端探测，解析与建连必须限制到核准的公网地址，采用与 CIMD 同级的出站保护。个人版可手动执行公网探测，无需把 DNS 密钥、Caddy 管理接口或公网 URL 抓取器交给应用。所有权和路由/TLS 两项均就绪后，实例管理员显式确认，事务激活并冻结项目的唯一 issuer；重试幂等，失败时保留原配置和诊断。
+2. 自有域申请得到专用于该项目、该主机、限时一次的 DNS TXT 值，例如放在 `_signstead.id.example1.com`。核对公开 DNS，变更候选名就作废先前证明。实例操作者亲自管理并明确预配置、分配的主机可凭受信配置和操作者的控制权确认留痕，省去额外 TXT。域来自其他所有者或外部 DNS 委派时，须先验证本次独立 TXT 证明才配置站点。单纯看到 A/CNAME 指到服务器、能签证书或能登录项目，都不足以证明申请获准绑定此域。
+3. 运维者给该主机配置精确 Caddy 站点及 DNS 指向。先仅暴露限定的无凭据开通探测，例如 `https://id.example1.com/.well-known/signstead-domain-verify`；从用户实际访问链路核对 SNI、证书主机名/有效期及一次性预期响应，防止指到另一实例或只收到 CDN 默认页。核验以短超时、小响应、无重定向和有效公信证书为准；宿主机无法经公网回环时，可由受信外部运维端探测并在管理端确认。若实现服务端探测，解析与建连必须限制到核准的公网地址，采用与 CIMD 同级的出站保护。个人版可手动执行公网探测，无需把 DNS 密钥、Caddy 管理接口或公网 URL 抓取器交给应用。所有权和路由/TLS 两项均就绪后，实例管理员显式确认，事务激活并冻结项目的唯一 issuer；重试幂等，失败时保留原配置和诊断。
 4. Caddy 仅转发明列主机，应用仅信受控入口。边缘核对允许的请求 authority、SNI 与预期映射，清除客户端自报的转发 host/proto，仅接受配置代理链生成的值。应用从已激活绑定读取项目和外部地址，未知、停用或冲突的 Host 就地拒绝，不能落到第一个项目。项目侧链接、邀请与恢复 URL 均取自冻结配置；回到客户端的 redirect_uri 另与该客户端登记值精确匹配。
 
 **域名生命周期。** 控制台展示每项目状态及待处理的外部接入方。本地保留旧名不能阻止域名的新持有人运营它。
@@ -77,7 +77,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 ## 4　协议与三方接入合同
 
-**发现与路由**。以个人项目选择专属登录域 `https://login.personal.example.org` 为例，以下 `I` 表示这个已保存的 issuer 字符串（无尾斜杠），`Admin` 表示控制台 `https://admin.example.org`。每个网站分别配置自己的登录入口和 redirect_uri。若 MCP 资源为 `https://tools.example.net/mcp`，该完整 URI 是资源标识及令牌受众，在它自己的主机发布资源发现。AS 发现、ID token、RFC 9207 授权响应 iss 及有效资源 token 自省结果中的 iss 均与 `I` 逐字一致。公开 metadata/JWKS 可跨域无凭据读取并有限缓存，私人响应 no-store，账户与授权接口不开放宽泛凭据 CORS。[OIDC Discovery §4.3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation) · [RFC 8414 §3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) · [MCP AS 发现](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
+**发现与路由**。以个人项目选择专属登录域 `https://id.example1.com` 为例，以下 `I` 表示这个已保存的 issuer 字符串（无尾斜杠），`Admin` 表示控制台 `https://admin.example.org`。每个网站分别配置自己的登录入口和 redirect_uri。若 MCP 资源为 `https://tools.example.net/mcp`，该完整 URI 是资源标识及令牌受众，在它自己的主机发布资源发现。AS 发现、ID token、RFC 9207 授权响应 iss 及有效资源 token 自省结果中的 iss 均与 `I` 逐字一致。公开 metadata/JWKS 可跨域无凭据读取并有限缓存，私人响应 no-store，账户与授权接口不开放宽泛凭据 CORS。[OIDC Discovery §4.3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation) · [RFC 8414 §3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) · [MCP AS 发现](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
 
 | Host / 路由 | 责任 |
 | --- | --- |
