@@ -1,3 +1,4 @@
+// Signstead adds exclusive selection of an explicit TLS root file.
 use futures_util::future;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use rustls::{
 use crate::error::Error;
 use crate::io::ReadBuf;
 use crate::net::tls::util::StdSocket;
-use crate::net::tls::TlsConfig;
+use crate::net::tls::{root_store::root_store, RootCertPolicy, TlsConfig};
 use crate::net::Socket;
 
 pub struct RustlsSocket<S: Socket> {
@@ -87,7 +88,11 @@ impl<S: Socket> Socket for RustlsSocket<S> {
     }
 }
 
-pub async fn handshake<S>(socket: S, tls_config: TlsConfig<'_>) -> Result<RustlsSocket<S>, Error>
+pub async fn handshake<S>(
+    socket: S,
+    tls_config: TlsConfig<'_>,
+    root_policy: RootCertPolicy,
+) -> Result<RustlsSocket<S>, Error>
 where
     S: Socket,
 {
@@ -137,22 +142,21 @@ where
                 .with_no_client_auth()
         }
     } else {
-        #[cfg(any(feature = "_tls-rustls-aws-lc-rs", feature = "_tls-rustls-ring-webpki"))]
-        let mut cert_store = certs_from_webpki();
-        #[cfg(feature = "_tls-rustls-ring-native-roots")]
-        let mut cert_store = certs_from_native_store();
-
-        if let Some(ca) = tls_config.root_cert_path {
-            let data = ca.data().await?;
-
-            for result in CertificateDer::pem_slice_iter(&data) {
-                let Ok(cert) = result else {
-                    return Err(Error::Tls(format!("Invalid certificate {ca}").into()));
-                };
-
-                cert_store.add(cert).map_err(|err| Error::Tls(err.into()))?;
-            }
-        }
+        let ca = match tls_config.root_cert_path {
+            Some(input) => Some((input, input.data().await?)),
+            None => None,
+        };
+        let cert_store = root_store(
+            ca.as_ref().map(|(input, data)| (*input, data.as_slice())),
+            root_policy,
+            || {
+                #[cfg(any(feature = "_tls-rustls-aws-lc-rs", feature = "_tls-rustls-ring-webpki"))]
+                let store = certs_from_webpki();
+                #[cfg(feature = "_tls-rustls-ring-native-roots")]
+                let store = certs_from_native_store();
+                store
+            },
+        )?;
 
         if tls_config.accept_invalid_hostnames {
             let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))

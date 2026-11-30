@@ -1,3 +1,4 @@
+// Signstead adds a per-connection TLS root policy.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -5,6 +6,9 @@ use std::path::PathBuf;
 use crate::error::Error;
 use crate::net::socket::WithSocket;
 use crate::net::Socket;
+
+#[cfg(feature = "_tls-rustls")]
+mod root_store;
 
 #[cfg(feature = "_tls-rustls")]
 mod tls_rustls;
@@ -66,6 +70,13 @@ pub struct TlsConfig<'a> {
     pub client_key_path: Option<&'a CertificateInput>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RootCertPolicy {
+    #[default]
+    DefaultPlusCustom,
+    CustomOnly,
+}
+
 pub async fn handshake<S, Ws>(
     socket: S,
     config: TlsConfig<'_>,
@@ -75,6 +86,37 @@ where
     S: Socket,
     Ws: WithSocket,
 {
+    handshake_with_policy(
+        socket,
+        config,
+        RootCertPolicy::DefaultPlusCustom,
+        with_socket,
+    )
+    .await
+}
+
+pub async fn handshake_with_policy<S, Ws>(
+    socket: S,
+    config: TlsConfig<'_>,
+    root_policy: RootCertPolicy,
+    with_socket: Ws,
+) -> crate::Result<Ws::Output>
+where
+    S: Socket,
+    Ws: WithSocket,
+{
+    if root_policy == RootCertPolicy::CustomOnly
+        && (!cfg!(all(
+            feature = "_tls-rustls",
+            not(feature = "_tls-native-tls")
+        )) || config.accept_invalid_certs
+            || config.accept_invalid_hostnames)
+    {
+        return Err(Error::tls(
+            "Exclusive TLS roots require rustls with full verification",
+        ));
+    }
+
     #[cfg(feature = "_tls-native-tls")]
     return Ok(with_socket
         .with_socket(tls_native_tls::handshake(socket, config).await?)
@@ -82,7 +124,7 @@ where
 
     #[cfg(all(feature = "_tls-rustls", not(feature = "_tls-native-tls")))]
     return Ok(with_socket
-        .with_socket(tls_rustls::handshake(socket, config).await?)
+        .with_socket(tls_rustls::handshake(socket, config, root_policy).await?)
         .await);
 
     #[cfg(not(any(feature = "_tls-native-tls", feature = "_tls-rustls")))]

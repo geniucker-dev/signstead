@@ -1,5 +1,6 @@
+// Signstead carries the selected root policy through each PostgreSQL handshake.
 use crate::error::Error;
-use crate::net::tls::{self, TlsConfig};
+use crate::net::tls::{self, RootCertPolicy, TlsConfig};
 use crate::net::{Socket, SocketIntoBox, WithSocket};
 
 use crate::message::SslRequest;
@@ -19,6 +20,13 @@ async fn maybe_upgrade<S: Socket>(
     mut socket: S,
     options: &PgConnectOptions,
 ) -> Result<Box<dyn Socket>, Error> {
+    if options.ssl_root_cert_policy == RootCertPolicy::CustomOnly
+        && !matches!(options.ssl_mode, PgSslMode::VerifyFull)
+    {
+        return Err(Error::Configuration(
+            "Exclusive PostgreSQL TLS roots require VerifyFull".into(),
+        ));
+    }
     // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
     match options.ssl_mode {
         // FIXME: Implement ALLOW
@@ -60,7 +68,7 @@ async fn maybe_upgrade<S: Socket>(
         client_key_path: options.ssl_client_key.as_ref(),
     };
 
-    tls::handshake(socket, config, SocketIntoBox).await
+    tls::handshake_with_policy(socket, config, options.ssl_root_cert_policy, SocketIntoBox).await
 }
 
 async fn request_upgrade(

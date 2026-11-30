@@ -1,3 +1,4 @@
+// Signstead adds a connection option for exclusive TLS roots.
 use std::borrow::Cow;
 use std::env::var;
 use std::fmt::{Display, Write};
@@ -5,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 pub use ssl_mode::PgSslMode;
 
-use crate::{connection::LogSettings, net::tls::CertificateInput};
+use crate::{
+    connection::LogSettings,
+    net::tls::{CertificateInput, RootCertPolicy},
+};
 
 mod connect;
 mod parse;
@@ -23,6 +27,7 @@ pub struct PgConnectOptions {
     pub(crate) database: Option<String>,
     pub(crate) ssl_mode: PgSslMode,
     pub(crate) ssl_root_cert: Option<CertificateInput>,
+    pub(crate) ssl_root_cert_policy: RootCertPolicy,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
     pub(crate) statement_cache_capacity: usize,
@@ -76,6 +81,7 @@ impl PgConnectOptions {
             password: var("PGPASSWORD").ok(),
             database,
             ssl_root_cert: var("PGSSLROOTCERT").ok().map(CertificateInput::from),
+            ssl_root_cert_policy: RootCertPolicy::DefaultPlusCustom,
             ssl_client_cert: var("PGSSLCERT").ok().map(CertificateInput::from),
             // As of writing, the implementation of `From<String>` only looks for
             // `-----BEGIN CERTIFICATE-----` and so will not attempt to parse
@@ -233,6 +239,14 @@ impl PgConnectOptions {
     /// ```
     pub fn ssl_root_cert(mut self, cert: impl AsRef<Path>) -> Self {
         self.ssl_root_cert = Some(CertificateInput::File(cert.as_ref().to_path_buf()));
+        self.ssl_root_cert_policy = RootCertPolicy::DefaultPlusCustom;
+        self
+    }
+
+    /// Use only the CA certificates in this file. Requires rustls and `VerifyFull`.
+    pub fn ssl_root_cert_exclusive(mut self, cert: impl AsRef<Path>) -> Self {
+        self.ssl_root_cert = Some(CertificateInput::File(cert.as_ref().to_path_buf()));
+        self.ssl_root_cert_policy = RootCertPolicy::CustomOnly;
         self
     }
 
@@ -333,6 +347,7 @@ impl PgConnectOptions {
     /// ```
     pub fn ssl_root_cert_from_pem(mut self, pem_certificate: Vec<u8>) -> Self {
         self.ssl_root_cert = Some(CertificateInput::Inline(pem_certificate));
+        self.ssl_root_cert_policy = RootCertPolicy::DefaultPlusCustom;
         self
     }
 
