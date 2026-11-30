@@ -123,6 +123,12 @@ struct Acceptance {
 }
 
 type MemberCredential = (Uuid, String, bool, String);
+#[derive(Deserialize)]
+struct Login {
+    #[serde(flatten)]
+    credentials: Credentials,
+    website_transaction: Option<String>,
+}
 const MEMBER_CREDENTIAL: &str =
     "SELECT id,password_hash,disabled_at IS NOT NULL,passkeys_valid_after::text
     FROM project_users WHERE project_id=$1 AND email=$2";
@@ -261,9 +267,9 @@ async fn login(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     headers: HeaderMap,
-    Json(input): Json<Credentials>,
+    Json(input): Json<Login>,
 ) -> Result<Response> {
-    let email = security::email(&input.email)?;
+    let email = security::email(&input.credentials.email)?;
     app.limit(Some(project.id), "project.login", &email)?;
     let row: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
         .bind(project.id)
@@ -273,7 +279,7 @@ async fn login(
     let enabled = row.as_ref().filter(|(_, _, disabled, _)| !disabled);
     if !password(
         &app,
-        input.password,
+        input.credentials.password,
         enabled.map(|(_, hash, _, _)| hash.clone()),
     )
     .await?
@@ -299,7 +305,14 @@ async fn login(
         &id.to_string(),
     )
     .await?;
-    issue(tx, &headers, project.id, id).await
+    issue_login(
+        tx,
+        &headers,
+        project.id,
+        id,
+        input.website_transaction.as_deref(),
+    )
+    .await
 }
 
 pub(crate) async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -> Result<()> {
@@ -313,17 +326,28 @@ pub(crate) async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -
     Ok(())
 }
 pub(crate) async fn issue(
-    mut tx: Tx<'_>,
+    tx: Tx<'_>,
     headers: &HeaderMap,
     project: Uuid,
     id: Uuid,
 ) -> Result<Response> {
+    issue_login(tx, headers, project, id, None).await
+}
+
+pub(crate) async fn issue_login(
+    mut tx: Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+    id: Uuid,
+    website_transaction: Option<&str>,
+) -> Result<Response> {
     clear(&mut tx, headers, project).await?;
     let value = token();
+    let session = digest(&value);
     let inserted = sqlx::query("INSERT INTO project_sessions (project_id,digest,user_id)
         SELECT $1,$2,u.id FROM project_users u WHERE u.project_id=$1 AND u.id=$3 AND u.disabled_at IS NULL")
         .bind(project)
-        .bind(digest(&value))
+        .bind(&session)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -331,12 +355,19 @@ pub(crate) async fn issue(
         return Err(Error::unauthorized());
     }
     tx.commit().await?;
+    let body = match website_transaction.filter(|value| value.len() == 43 && oidc::pkce(value)) {
+        Some(transaction) => {
+            Json(json!({"review":security::authorization_review(transaction, &session)}))
+                .into_response()
+        }
+        None => StatusCode::NO_CONTENT.into_response(),
+    };
     Ok((
         [(
             header::SET_COOKIE,
             security::set_cookie(COOKIE, &value, 2592000),
         )],
-        StatusCode::NO_CONTENT,
+        body,
     )
         .into_response())
 }

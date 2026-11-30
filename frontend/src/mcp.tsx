@@ -1,6 +1,6 @@
 import { SecretRotation, type SecretChange, type SecretState } from './secret_rotation';
-import { useEffect, useState } from 'react';
-import { api, Brand, Field, Form, init, message, useLanguage } from './shared';
+import { useState } from 'react';
+import { api, ApiError, Brand, Field, Form, message, useLanguage } from './shared';
 import { PasskeyLogin } from './passkeys';
 import { usePendingAuthorization } from './pending-authorization';
 
@@ -164,24 +164,24 @@ type Consent={status:'login'|'consent'|'unavailable';client:string;resource:stri
 export function McpConsent() {
   const {t,zh,switcher}=useLanguage();
   const transaction=new URLSearchParams(location.search).get('transaction');
-  const [request,setRequest]=useState<Consent>();
-  const [error,setError]=useState<unknown>();
-  const failed=error instanceof Error && error.message==='invalid_authorization';
   const path=projectApi+'/mcp/consent';
-  const contextPath=path+'?transaction='+encodeURIComponent(transaction??'');
-  useEffect(()=>{
-    let live=true;
-    void (async()=>{
-      await init(projectApi+'/csrf');
-      const result=await api<Consent>(contextPath);
-      if (live) setRequest(result);
-    })().catch(err=>{if(live) setError(err);});
-    return ()=>{live=false;};
-  },[contextPath]);
-  usePendingAuthorization(contextPath, !failed && request?.status==='login', setRequest, setError);
-  async function decide(allow:boolean,offline=false) {
-    const response=await api<{location:string}>(path,{transaction,allow,offline,review:request?.review});
-    location.assign(response.location);
+  const pending=usePendingAuthorization<Consent>(path+'?transaction='+encodeURIComponent(transaction??''));
+  const {request,error,failed,checking,blocked,refresh}=pending;
+  async function act(action:()=>Promise<void>) {
+    if (!pending.canSubmit()) return;
+    try { await action(); }
+    catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (error.message==='invalid_authorization') pending.fail(error);
+      else if (error.message==='authorization_context_changed') refresh();
+      else throw error;
+    }
+  }
+  function decide(allow:boolean,offline=false) {
+    return act(async()=>{
+      const response=await api<{location:string}>(path,{transaction,allow,offline,review:request?.review});
+      location.assign(response.location);
+    });
   }
   return <>
     <header className="top"><Brand/>{switcher}</header>
@@ -191,7 +191,10 @@ export function McpConsent() {
       {Boolean(error)&&<p role="alert">{failed
         ? t('This MCP request has expired or changed. Start again from the client.','此 MCP 请求已过期或发生变化，请从客户端重新发起。')
         : message(error,zh)}</p>}
-      {!request&&!error&&<p role="status">{t('Loading…','加载中…')}</p>}
+      {checking&&<p role="status">{t('Checking sign-in…','正在核验登录状态…')}</p>}
+      {Boolean(error)&&!failed&&<button type="button" onClick={refresh}>
+        {t('Retry sign-in check','重新核验登录状态')}
+      </button>}
       {request&&!failed&&<>
         <dl>
           <dt>{t('Requesting client','请求方')}</dt><dd>{request.client}</dd>
@@ -201,9 +204,10 @@ export function McpConsent() {
         </dl>
         {request.status==='login'&&<>
           <p>{t('Sign in to review this connection request.','请登录以核对此连接请求。')}</p>
-          <PasskeyLogin base={projectApi} zh={zh} done={()=>location.reload()}/>
-          <Form zh={zh} submit={t('Sign in','登录')} action={async fields=>{
-            await api(projectApi+'/login',fields);location.reload();
+          <PasskeyLogin base={projectApi} zh={zh} disabled={blocked} canSubmit={pending.canSubmit} done={refresh}/>
+          <Form zh={zh} disabled={blocked} submit={t('Sign in','登录')} action={async fields=>{
+            if (!pending.canSubmit()) return;
+            await api(projectApi+'/login',fields);refresh();
           }}>
             <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
             <Field name="password" type="password" label={t('Password','密码')} autocomplete="current-password"/>
@@ -216,17 +220,17 @@ export function McpConsent() {
         </>}
         {request.status==='unavailable'&&<p role="status">{t('Your account cannot grant all requested operations. Ask your project administrator for access.',
           '当前账号无法授权全部请求操作，请联系项目管理员。')}</p>}
-        {request.status==='consent'&&<Form zh={zh} submit={t('Allow connection','允许连接')}
+        {request.status==='consent'&&<Form zh={zh} disabled={blocked} submit={t('Allow connection','允许连接')}
           action={fields=>decide(true,fields.offline==='on')}>
           {request.offline&&<label className="check"><input name="offline" type="checkbox"/>
             {t('Allow this client to use the listed permissions after I leave, for up to 30 days.',
               '允许此客户端在我离开后继续使用以上权限，最长 30 天。')}</label>}
         </Form>}
-        {request.review&&<Form zh={zh} secondary submit={t('Switch account','切换账号')} action={async()=>{
+        {request.review&&<Form zh={zh} secondary disabled={blocked} submit={t('Switch account','切换账号')} action={()=>act(async()=>{
           await api(projectApi+'/mcp/switch-account',{transaction,review:request.review});
-          location.reload();
-        }}/>}
-        <Form zh={zh} secondary submit={t('Deny connection','拒绝连接')} action={()=>decide(false)}/>
+          refresh();
+        })}/>}
+        <Form zh={zh} secondary disabled={blocked} submit={t('Deny connection','拒绝连接')} action={()=>decide(false)}/>
       </>}
       <p><a href="/account">{t('Back to your account','返回账号')}</a></p>
     </section></main>

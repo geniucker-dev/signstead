@@ -1,4 +1,5 @@
 import {expect} from '@playwright/test';
+import {backgroundAuthorization,foregroundAuthorization,holdAuthorizationRead} from './pending-authorization.mjs';
 import {fixtureFetch, primary, secondary, rp} from './network.mjs';
 import {resourceURI, rootResourceURI, otherResourceURI, clientCallback, metadataPath} from './mcp-fixture.mjs';
 
@@ -193,23 +194,41 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     await expect(browserClient.getByText('Local sample reader',{exact:true})).toBeVisible();
     await expect(browserClient.getByLabel('Email',{exact:true})).toBeVisible();
     const pendingConsent=browserClient.url();
+    const contextPath='/api/project/mcp/consent';
     const loginTab=await clientContext.newPage();
+    const oldRead=await holdAuthorizationRead(browserClient,contextPath);
+    await backgroundAuthorization(browserClient,loginTab);
+    await foregroundAuthorization(browserClient);
+    expect(await oldRead.captured).toMatchObject({status:'login'});
+    await expect(browserClient.getByRole('button',{name:'Sign in',exact:true})).toBeDisabled();
+    await backgroundAuthorization(browserClient,loginTab);
     await loginTab.goto(primary+'/login');
-    await loginTab.bringToFront();
     await signInForConsent(loginTab,email);
     await expect(loginTab).toHaveURL(primary+'/account');
-    await browserClient.bringToFront();
-    // Headless Chromium keeps all pages focused.
-    await browserClient.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
+    const read=browserClient.waitForResponse(response=>new URL(response.url()).pathname===contextPath);
+    await foregroundAuthorization(browserClient);
+    const {review}=await (await read).json();
     await expect(browserClient.getByText(email,{exact:true})).toBeVisible();
+    await oldRead.release({status:503,json:{error:'server_error'}});
     await expect(browserClient).toHaveURL(pendingConsent);
     await expect(browserClient.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
-    await loginTab.close();
     await expect(browserClient.getByText('Read a synthetic sample',{exact:false})).toBeVisible();
     await expect(browserClient.getByText(resourceName+' · '+resourceURI,{exact:true})).toBeVisible();
+    const transaction=new URL(pendingConsent).searchParams.get('transaction');
+    await backgroundAuthorization(browserClient,loginTab);
+    await loginTab.goto(primary+'/login');
+    await signInForConsent(loginTab,email);
+    await expect(loginTab).toHaveURL(primary+'/account');
+    expect(await postFromPage(browserClient,contextPath,{transaction,review,allow:true},'project')).toEqual({
+      status:409,body:{error:'authorization_context_changed'}});
+    await foregroundAuthorization(browserClient);
+    await allow(browserClient);
+    expect((await call(browserClient)).status).toBe(200);
+    // A separate attempt still requires a decision and can be explicitly denied.
+    await connect(browserClient);
     await browserClient.getByRole('button',{name:'Deny connection',exact:true}).click();
     await expect(browserClient.locator('body')).toContainText('access_denied');
-    expect((await call(browserClient)).status).toBe(401);
+    await loginTab.close();
 
     await connect(browserClient,'sample.summary');
     await expect(browserClient.getByText(/cannot grant all requested operations/)).toBeVisible();
@@ -665,7 +684,7 @@ async function verifyAccountSnapshot({browser,region,email,memberPassword}) {
     await swapped.getByRole('button',{name:'Sign in',exact:true}).click();
     await expect(swapped.getByRole('button',{name:'Allow connection',exact:true})).toBeVisible();
     expect(await postFromPage(swapped,'/api/project/mcp/consent',{transaction,review:prior,allow:true},'project')).toEqual({
-      status:400,body:{error:'invalid_authorization'}});
+      status:409,body:{error:'authorization_context_changed'}});
     await allow(swapped);
     await swapped.goto(primary+'/account');
     const b=await snapshot(swapped);

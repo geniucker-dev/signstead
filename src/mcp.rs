@@ -228,8 +228,6 @@ struct RequestRow {
     enabled: bool,
     allow_offline: bool,
     request: Stored<Requested>,
-    user_id: Option<Uuid>,
-    session_digest: Option<Vec<u8>>,
 }
 async fn pending(
     tx: &mut Tx<'_>,
@@ -243,7 +241,7 @@ async fn pending(
     }
     let proof = security::cookie(headers, &browser_cookie(id)).ok_or_else(invalid)?;
     let row: RequestRow=sqlx::query_as("SELECT q.client_id,c.resource_id,c.name AS client_name,r.name AS resource_name,
-        c.redirect_uri AS callback,r.uri,c.enabled AND r.enabled AS enabled,c.allow_offline,q.request,q.user_id,q.session_digest
+        c.redirect_uri AS callback,r.uri,c.enabled AND r.enabled AS enabled,c.allow_offline,q.request
         FROM mcp_requests q JOIN mcp_clients c ON (c.project_id,c.id)=(q.project_id,q.client_id)
         JOIN mcp_resources r ON (r.project_id,r.id)=(c.project_id,c.resource_id)
         WHERE q.project_id=$1 AND q.digest=$2 AND q.browser_digest=$3 AND q.expires_at>clock_timestamp()
@@ -267,13 +265,6 @@ async fn context(
     let mut response = json!({"status":"login","client":row.client_name,"resource":row.resource_name,
         "uri":row.uri,"callback":row.callback,"project":project.name,"offline":row.allow_offline && row.request.0.offline_requested});
     if let Some((user, session)) = session {
-        if row.user_id.is_some()
-            && (row.user_id != Some(user) || row.session_digest.as_ref() != Some(&session))
-        {
-            return Err(Error::bad("invalid_authorization"));
-        }
-        sqlx::query("UPDATE mcp_requests SET user_id=$3,session_digest=$4 WHERE project_id=$1 AND digest=$2")
-            .bind(project.id).bind(digest(&input.transaction)).bind(user).bind(&session).execute(&mut *tx).await?;
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
                 .bind(project.id)
@@ -281,7 +272,7 @@ async fn context(
                 .fetch_one(&mut *tx)
                 .await?;
         response["email"] = json!(email);
-        response["review"] = json!(review_id(&input.transaction, &session));
+        response["review"] = json!(security::authorization_review(&input.transaction, &session));
         let allowed = eligible(
             &mut tx,
             project.id,
@@ -323,7 +314,6 @@ async fn decide(
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
     check_review(
-        &row,
         session.as_ref(),
         &input.transaction,
         input.review.as_deref(),
@@ -332,9 +322,8 @@ async fn decide(
     if input.offline && !(input.allow && row.allow_offline && request.offline_requested) {
         return Err(Error::bad("invalid_authorization"));
     }
-    let result = if let Some((user, session)) =
-        session.filter(|_| input.allow && row.user_id.is_some())
-    {
+    let actor = session.as_ref().map(|(user, _)| *user);
+    let result = if let Some((user, session)) = session.filter(|_| input.allow) {
         if !row.enabled
             || eligible(&mut tx, project.id, row.client_id, user, &request.scopes).await?
                 != request.scopes
@@ -370,7 +359,7 @@ async fn decide(
         audit(
             &mut tx,
             Some(project.id),
-            row.user_id,
+            actor,
             "mcp.consent_denied",
             &row.client_id.to_string(),
         )
@@ -398,32 +387,23 @@ async fn decide(
     Ok(response)
 }
 
-fn review_id(transaction: &str, session: &[u8]) -> String {
-    security::encode(&digest(&format!(
-        "{transaction}.{}",
-        security::encode(session)
-    )))
-}
-
 fn check_review(
-    row: &RequestRow,
     session: Option<&(Uuid, Vec<u8>)>,
     transaction: &str,
     review: Option<&str>,
 ) -> Result<()> {
-    if row.user_id.is_none() && review.is_none() {
-        return Ok(());
+    let matches = match (session, review) {
+        (None, None) => true,
+        (Some((_, session)), Some(proof)) => security::equal(
+            proof.as_bytes(),
+            security::authorization_review(transaction, session).as_bytes(),
+        ),
+        _ => false,
+    };
+    if !matches {
+        return Err(Error(StatusCode::CONFLICT, "authorization_context_changed"));
     }
-    if let Some((user, session)) = session
-        && row.user_id == Some(*user)
-        && row.session_digest.as_ref() == Some(session)
-        && review.is_some_and(|proof| {
-            security::equal(proof.as_bytes(), review_id(transaction, session).as_bytes())
-        })
-    {
-        return Ok(());
-    }
-    Err(Error::bad("invalid_authorization"))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -440,15 +420,8 @@ async fn switch_account(
 ) -> Result<Response> {
     let mut tx = project::changing_session(&app, &project).await?;
     let session = project::session(&mut tx, &headers, project.id).await?;
-    let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
-    check_review(
-        &row,
-        session.as_ref(),
-        &input.transaction,
-        Some(&input.review),
-    )?;
-    sqlx::query("UPDATE mcp_requests SET user_id=NULL,session_digest=NULL WHERE project_id=$1 AND digest=$2")
-        .bind(project.id).bind(digest(&input.transaction)).execute(&mut *tx).await?;
+    pending(&mut tx, project.id, &headers, &input.transaction).await?;
+    check_review(session.as_ref(), &input.transaction, Some(&input.review))?;
     project::clear(&mut tx, &headers, project.id).await?;
     tx.commit().await?;
     Ok((

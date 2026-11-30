@@ -506,6 +506,7 @@ async fn assert_start(
 struct Assertion {
     account_id: Option<Uuid>,
     current_session_id: Option<Uuid>,
+    website_transaction: Option<String>,
     id: String,
     credential: PublicKeyCredential,
 }
@@ -625,7 +626,16 @@ async fn assert_finish(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     match scope.project() {
-        Some(project) => project::issue(tx, &headers, project, user).await,
+        Some(project) => {
+            project::issue_login(
+                tx,
+                &headers,
+                project,
+                user,
+                input.website_transaction.as_deref(),
+            )
+            .await
+        }
         None => console::issue_session(tx, &headers, user).await,
     }
 }

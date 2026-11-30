@@ -476,7 +476,7 @@ async fn authorization_context(
     .ok_or_else(|| Error::bad("invalid_authorization"))?;
     let session =
         authorized_session(&mut tx, &headers, project.id, &input.transaction, &request).await?;
-    let (status, email) = if let Some((user, _)) = session {
+    let (status, email, review) = if let Some((user, session)) = session {
         sqlx::query("UPDATE authorizations SET member_id=$3 WHERE project_id=$1 AND digest=$2")
             .bind(project.id)
             .bind(digest(&input.transaction))
@@ -489,17 +489,22 @@ async fn authorization_context(
                 .bind(user)
                 .fetch_one(&mut *tx)
                 .await?;
-        let status = if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
-            "ready"
-        } else {
-            "denied"
-        };
-        (status, Some(email))
+        let status =
+            if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
+                "ready"
+            } else {
+                "denied"
+            };
+        let review = (status == "ready")
+            .then(|| security::authorization_review(&input.transaction, &session));
+        (status, Some(email), review)
     } else {
-        ("login", None)
+        ("login", None, None)
     };
     tx.commit().await?;
-    Ok(Json(json!({"status":status,"email":email,"client":client})))
+    Ok(Json(
+        json!({"status":status,"email":email,"client":client,"review":review}),
+    ))
 }
 
 async fn cancel_authorization(
@@ -549,12 +554,15 @@ async fn continue_authorization(
     let invalid = || local_problem(&headers, "invalid_authorization", "expired");
     let params: Vec<_> =
         url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes()).collect();
-    let [(key, transaction)] = params.as_slice() else {
-        return Ok(invalid());
+    let (transaction, review) = match params.as_slice() {
+        [(key, transaction)] if key == "transaction" => (transaction, None),
+        [(key, transaction), (proof, review)] | [(proof, review), (key, transaction)]
+            if key == "transaction" && proof == "review" =>
+        {
+            (transaction, Some(review))
+        }
+        _ => return Ok(invalid()),
     };
-    if key != "transaction" {
-        return Ok(invalid());
-    }
     let mut tx = project::active(&app, &project).await?;
     let request = match authorization_request(&mut tx, project.id, &headers, transaction).await {
         Ok(request) => request,
@@ -576,7 +584,13 @@ async fn continue_authorization(
     else {
         return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
     };
-    if !website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
+    if !review.is_some_and(|review| {
+        security::equal(
+            review.as_bytes(),
+            security::authorization_review(transaction, &session).as_bytes(),
+        )
+    }) || !website_access::assigned(&mut tx, project.id, request.client_id, user).await?
+    {
         return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
     }
     consume_authorization(&mut tx, project.id, transaction).await?;

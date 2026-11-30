@@ -34,6 +34,10 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
+pub(crate) fn authorization_review(transaction: &str, session: &[u8]) -> String {
+    encode(&digest(&format!("{transaction}.{}", encode(session))))
+}
+
 pub async fn hash(password: String) -> Result<String> {
     if password.chars().count() < 12 || password.len() > 1024 {
         return Err(Error::bad("invalid_password"));

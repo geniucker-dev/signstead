@@ -32,13 +32,17 @@ async function credential(action: () => Promise<Credential|null>) {
   throw new ApiError(400,'passkey_cancelled');
 }
 
-async function assertKey(base:string, email?:string, reauthenticate=false, context?:SessionContext, before?:()=>Promise<unknown>) {
+async function assertKey(base:string, {email, reauthenticate=false, context, before, websiteTransaction}:{
+  email?:string; reauthenticate?:boolean; context?:SessionContext;
+  before?:()=>Promise<unknown>; websiteTransaction?:string;
+}={}) {
   const request = await api<Challenge<PublicKeyCredentialRequestOptionsJSON>>(
     base+'/passkeys/assert/start', {email,reauthenticate,...context});
   await before?.();
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(request.publicKey);
   const assertion = await credential(() => navigator.credentials.get({publicKey}));
-  await api(base+'/passkeys/assert/finish',{id:request.id,credential:assertion,...context});
+  return api<{review:string}|undefined>(base+'/passkeys/assert/finish',
+    {id:request.id,credential:assertion,...context,website_transaction:websiteTransaction});
 }
 
 async function addKey(base:string, name:string, context:SessionContext, before:()=>Promise<unknown>) {
@@ -50,21 +54,24 @@ async function addKey(base:string, name:string, context:SessionContext, before:(
   await api(base+'/passkeys/register/finish',{id:request.id,name,credential:registration,...context});
 }
 
-export function PasskeyLogin({base,zh,done}:{base:string;zh:boolean;done:()=>void|Promise<void>}) {
+export function PasskeyLogin({base,zh,done,disabled=false,canSubmit,websiteTransaction}:{
+  base:string; zh:boolean; done:(result?:{review:string})=>void|Promise<void>;
+  disabled?:boolean; canSubmit?:()=>boolean; websiteTransaction?:string;
+}) {
   const t=(en:string,cn:string)=>zh?cn:en;
   const [withEmail,setWithEmail]=useState(false);
   if (!available()) return null;
   return <div>
-    <Form zh={zh} secondary submit={t('Sign in with a passkey','使用通行密钥登录')} action={async()=>{
-      await assertKey(base);
-      await done();
+    <Form zh={zh} secondary disabled={disabled} submit={t('Sign in with a passkey','使用通行密钥登录')} action={async()=>{
+      if (canSubmit && !canSubmit()) return;
+      await done(await assertKey(base,{websiteTransaction}));
     }}/>
-    <button type="button" className="secondary" aria-expanded={withEmail} onClick={()=>setWithEmail(!withEmail)}>
+    <button type="button" className="secondary" disabled={disabled} aria-expanded={withEmail} onClick={()=>setWithEmail(!withEmail)}>
       {t('Use email with a passkey','输入邮箱后使用通行密钥')}
     </button>
-    {withEmail && <Form zh={zh} secondary submit={t('Continue with passkey','继续使用通行密钥')} action={async fields=>{
-      await assertKey(base,fields['passkey-email']);
-      await done();
+    {withEmail && <Form zh={zh} secondary disabled={disabled} submit={t('Continue with passkey','继续使用通行密钥')} action={async fields=>{
+      if (canSubmit && !canSubmit()) return;
+      await done(await assertKey(base,{email:fields['passkey-email'],websiteTransaction}));
     }}>
       <Field name="passkey-email" type="email" label={t('Passkey email','通行密钥邮箱')} autocomplete="username"/>
     </Form>}
@@ -74,7 +81,7 @@ export function PasskeyLogin({base,zh,done}:{base:string;zh:boolean;done:()=>voi
 export function ConfirmPasskey({base,zh,done}:{base:string;zh:boolean;done:()=>void|Promise<void>}) {
   if (!available()) return null;
   return <Form zh={zh} secondary submit={zh?'使用通行密钥确认':'Confirm with a passkey'} action={async()=>{
-    await assertKey(base,undefined,true);
+    await assertKey(base,{reauthenticate:true});
     await done();
   }}/>;
 }
@@ -178,7 +185,7 @@ export function AccountSecurity({base,zh}:{base:string;zh:boolean}) {
           <Field name="security-password" label={t('Current password','当前密码')} type="password" autocomplete="current-password"/>
         </Form>
         {Boolean(snapshot.keys.length) && available() && <Form zh={zh} secondary submit={t('Confirm with a passkey','使用通行密钥确认')}
-          action={()=>confirmIdentity(before=>assertKey(base,undefined,true,context,before))}/>}
+          action={()=>confirmIdentity(async before=>{await assertKey(base,{reauthenticate:true,context,before});})}/>}
       </section>}
       {confirmed && <p role="status">{t('Identity confirmed. Retry the change.','身份已确认，请重试变更。')}</p>}
         <h3>{t('Signed-in sessions','登录会话')}</h3>

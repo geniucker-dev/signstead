@@ -1,40 +1,95 @@
-import { useEffect } from 'react';
-import { api } from './shared';
+import { useEffect, useRef, useState } from 'react';
+import { api, ApiError, init } from './shared';
 
-export function usePendingAuthorization<T>(path: string, pending: boolean,
-  update: (value: T) => void, showError: (error: unknown) => void) {
+export function usePendingAuthorization<T>(path?: string) {
+  const [request, setRequest] = useState<T>();
+  const [project, setProject] = useState('');
+  const [error, setError] = useState<unknown>();
+  const [checking, setChecking] = useState(Boolean(path));
+  const checkedRequest = useRef<T>(undefined);
+  const controls = useRef<{ refresh: () => void; fail: (error: unknown) => void }>(undefined);
+
   useEffect(() => {
-    if (!pending) return;
+    if (!path) return;
     let generation = 0;
-    let checking = false;
+    let checked = false;
+    let expired = false;
+    let away = document.hidden;
+    let initialized: Promise<string> | undefined;
     const invalidate = () => {
       generation++;
-      checking = false;
+      checked = false;
+      checkedRequest.current = undefined;
+      if (!expired) setChecking(true);
     };
-    const refresh = () => {
-      if (document.hidden || checking) return;
-      checking = true;
+    const read = async () => {
+      if (checked || expired) return;
+      checked = true;
       const current = ++generation;
-      void api<T>(path).then(value => {
+      setChecking(true);
+      setError(undefined);
+      try {
+        initialized ??= init('/api/project/csrf').catch(error => {
+          initialized = undefined;
+          throw error;
+        });
+        const project = await initialized;
         if (current !== generation) return;
-        showError(undefined);
-        update(value);
-      }).catch(error => {
-        if (current === generation) showError(error);
-      }).finally(() => {
-        if (current === generation) checking = false;
-      });
+        const request = await api<T>(path);
+        if (current !== generation) return;
+        checkedRequest.current = request;
+        setProject(project);
+        setRequest(request);
+      } catch (error) {
+        if (current === generation) {
+          expired = error instanceof ApiError && error.message === 'invalid_authorization';
+          setError(error);
+        }
+      } finally {
+        if (current === generation) setChecking(false);
+      }
+    };
+    const foreground = () => {
+      if (document.hidden) return;
+      away = false;
+      void read();
+    };
+    const background = () => {
+      away = true;
+      invalidate();
     };
     const visibility = () => {
-      if (document.hidden) invalidate();
-      else refresh();
+      if (document.hidden) background();
+      else foreground();
+    };
+    controls.current = {
+      refresh: () => { invalidate(); if (!away) foreground(); },
+      fail: error => {
+        expired = true;
+        invalidate();
+        setChecking(false);
+        setError(error);
+      },
     };
     document.addEventListener('visibilitychange', visibility);
-    window.addEventListener('focus', refresh);
+    window.addEventListener('blur', background);
+    window.addEventListener('focus', foreground);
+    foreground();
     return () => {
-      invalidate();
+      generation++;
+      controls.current = undefined;
       document.removeEventListener('visibilitychange', visibility);
-      window.removeEventListener('focus', refresh);
+      window.removeEventListener('blur', background);
+      window.removeEventListener('focus', foreground);
     };
-  }, [path, pending, update, showError]);
+  }, [path]);
+
+  return {
+    request, project, error, checking,
+    failed: error instanceof ApiError && error.message === 'invalid_authorization',
+    blocked: Boolean(path) && (checking || Boolean(error) || !request),
+    canSubmit: () => !path || (request !== undefined && checkedRequest.current === request),
+    refresh: () => controls.current?.refresh(),
+    fail: (error: unknown) => controls.current?.fail(error),
+  };
 }

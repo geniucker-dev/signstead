@@ -1,4 +1,5 @@
 import { exerciseMcp } from './mcp-flow.mjs';
+import { backgroundAuthorization, foregroundAuthorization, holdAuthorizationRead } from './pending-authorization.mjs';
 import { exercisePasskeyReview } from './passkey-review.mjs';
 import { exercisePasskeys } from './passkeys.mjs';
 import { exerciseDomains } from './domains.mjs';
@@ -190,9 +191,9 @@ async function register(page, issuer, loginUri, {
   }
   return {client, secret, authMethod};
 }
-async function signIn(page, expectedIssuer, password) {
+async function signIn(page, expectedIssuer, password, address=email) {
   await expect(page).toHaveURL(new RegExp('^' + expectedIssuer + '/login'));
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Email').fill(address);
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
 }
@@ -437,46 +438,136 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     expect(result.headers.has('location')).toBe(false);
   }
   const tabs = await browser.newContext();
-  const attempts = await Promise.all(['tab-one','tab-two'].map(async state => {
+  const contextRead = '/api/project/authorization';
+  async function openPending(state, prompt, delay=false) {
     const tab = await tabs.newPage();
+    const held = delay ? await holdAuthorizationRead(tab,contextRead) : undefined;
+    await tab.bringToFront();
     const verifier = randomBytes(32).toString('base64url');
     await tab.goto(primary + '/oauth/authorize?' + new URLSearchParams({
       client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',state,
-      code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'
+      code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',
+      ...(prompt ? {prompt} : {})
     }));
-    await expect(tab.getByLabel('Email')).toBeVisible();
-    return {tab,state,verifier};
-  }));
-  await attempts[0].tab.bringToFront();
+    if (held) expect(await held.captured).toMatchObject({status:'login'});
+    else await expect(tab.getByLabel('Email')).toBeVisible();
+    return {tab,state,verifier,held};
+  }
+  const attempts = [await openPending('tab-one'),await openPending('tab-two',undefined,true)];
+  const {tab:secondTab,held:initial} = attempts[1];
+  const pendingWebsite = secondTab.url();
+  await backgroundAuthorization(secondTab,attempts[0].tab);
   await signIn(attempts[0].tab,primary,memberPassword);
   await expect(attempts[0].tab).toHaveURL(url => url.origin + url.pathname === callback);
-  const pendingWebsite = attempts[1].tab.url();
-  await attempts[1].tab.bringToFront();
-  // Headless Chromium keeps all pages focused and does not emit this event.
-  await attempts[1].tab.evaluate(() => window.dispatchEvent(new FocusEvent('focus')));
-  await expect(attempts[1].tab.getByText(email,{exact:true})).toBeVisible();
-  await expect(attempts[1].tab).toHaveURL(pendingWebsite);
-  await expect(attempts[1].tab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
-  await attempts[1].tab.getByRole('button',{name:'Continue to website'}).click();
-  await expect(attempts[1].tab).toHaveURL(url => url.origin + url.pathname === callback);
+  await foregroundAuthorization(secondTab);
+  await expect(secondTab.getByText(email,{exact:true})).toBeVisible();
+  await initial.release();
+  await expect(secondTab).toHaveURL(pendingWebsite);
+  await expect(secondTab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
+  await secondTab.getByRole('button',{name:'Continue to website'}).click();
+  await expect(secondTab).toHaveURL(url => url.origin + url.pathname === callback);
   for (const {tab,state,verifier} of attempts) {
     const result = new URL(tab.url()).searchParams;
     expect(result.get('state')).toBe(state);
     expect((await tokenExchange(primary,first,result.get('code'),verifier)).status).toBe(200);
   }
-  const forced = await tabs.newPage();
-  await forced.goto(primary + '/oauth/authorize?' + new URLSearchParams({
-    client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',state:'fresh-tab',
-    prompt:'login',code_challenge:createHash('sha256').update(randomBytes(32)).digest('base64url'),code_challenge_method:'S256'
-  }));
-  await expect(forced.getByLabel('Email')).toBeVisible();
-  await attempts[0].tab.bringToFront();
-  const checked = forced.waitForResponse(response => response.url().includes('/api/project/authorization?'));
-  await forced.bringToFront();
-  await forced.evaluate(() => window.dispatchEvent(new FocusEvent('focus')));
-  expect(await (await checked).json()).toMatchObject({status:'login'});
-  await expect(forced.getByRole('button',{name:'Continue to website'})).toHaveCount(0);
+
+  const forced = await openPending('fresh-tab','login');
+  const forcedTab = forced.tab;
+  const oldForm = forcedTab.getByRole('button',{name:'Sign in',exact:true});
+  let writes = 0;
+  forcedTab.on('request', request => {if (request.method()==='POST') writes++;});
+  await forcedTab.getByLabel('Email',{exact:true}).fill(email);
+  await forcedTab.getByLabel('Password',{exact:true}).fill(memberPassword);
+  const focusRead = await holdAuthorizationRead(forcedTab,contextRead);
+  await backgroundAuthorization(forcedTab,secondTab);
+  await foregroundAuthorization(forcedTab);
+  expect(await focusRead.captured).toMatchObject({status:'login'});
+  await expect(oldForm).toBeDisabled();
+  await expect(forcedTab.getByRole('button',{name:'Sign in with a passkey'})).toBeDisabled();
+  await oldForm.evaluate(button=>button.form.requestSubmit());
+  await focusRead.release({status:503,json:{error:'server_error'}});
+  await expect(forcedTab.getByRole('button',{name:'Retry sign-in check'})).toBeVisible();
+  await expect(oldForm).toBeDisabled();
+  expect(writes).toBe(0);
+  await expect(forcedTab.getByLabel('Password',{exact:true})).toHaveValue(memberPassword);
+  await forcedTab.getByRole('button',{name:'Retry sign-in check'}).click();
+  await expect(oldForm).toBeEnabled();
+  await expect(forcedTab.getByRole('button',{name:'Continue to website'})).toHaveCount(0);
+  await oldForm.click();
+  await expect(forcedTab).toHaveURL(url=>url.origin+url.pathname===callback);
+  expect((await tokenExchange(primary,first,new URL(forcedTab.url()).searchParams.get('code'),forced.verifier)).status).toBe(200);
+
+  const expired = (await openPending('expires-in-background','login')).tab;
+  ageRecords("UPDATE authorizations SET expires_at=clock_timestamp()-interval '1 second' WHERE request->>'state'='expires-in-background'");
+  await backgroundAuthorization(expired,secondTab);
+  await foregroundAuthorization(expired);
+  await expect(expired.getByRole('heading',{name:'Website sign-in unavailable'})).toBeVisible();
+  await expect(expired.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
+
+  const secondEmail='reviewed-website-member@example.test';
+  await page.getByRole('button',{name:'Members & invites'}).click();
+  await page.getByLabel('Member email').fill(secondEmail);
+  await page.getByRole('button',{name:'Create invitation'}).click();
+  const secondLink=await page.getByLabel('Invitation link').inputValue();
+  await page.getByRole('button',{name:'Done'}).click();
+  const secondMember=await browser.newContext();
+  const join=await secondMember.newPage();
+  await join.goto(secondLink);
+  await join.getByLabel('New password').fill(memberPassword);
+  await join.getByRole('button',{name:'Accept invitation'}).click();
+  await expect(join).toHaveURL(primary+'/account');
+  const secondSubject=await join.evaluate(async()=>(await (await fetch('/api/project/account')).json()).id);
+  await secondMember.close();
+  await switchProject(page,'Second');
+  await switchProject(page,'Personal');
+  await page.getByRole('button',{name:'Applications'}).click();
+  const assignedApp=page.locator('li').filter({has:page.getByText('Test website',{exact:true})});
+  await assignedApp.getByLabel('Member',{exact:true}).selectOption({label:secondEmail});
+  await assignedApp.getByRole('button',{name:'Assign website'}).click();
+  await expect(assignedApp.getByRole('button',{name:'Remove access'})).toHaveCount(2);
+
+  const stale = await openPending('reviewed-account','login');
+  const reviewed = stale.tab;
+  const loginTab = await tabs.newPage();
+  const loginAs = async address => {
+    await loginTab.goto(primary+'/login');
+    await signIn(loginTab,primary,memberPassword,address);
+    await expect(loginTab).toHaveURL(primary+'/account');
+  };
+  const capture = () => reviewed.waitForResponse(response=>new URL(response.url()).pathname===contextRead);
+  await backgroundAuthorization(reviewed,loginTab);
+  await loginAs(email);
+  let current=capture();
+  await foregroundAuthorization(reviewed);
+  let proof=(await (await current).json()).review;
+  await expect(reviewed.getByText(email,{exact:true})).toBeVisible();
+  const transaction=new URL(reviewed.url()).searchParams.get('transaction');
+  const continueWith = review => primary+'/oauth/continue?'+new URLSearchParams({transaction,...(review?{review}:{})});
+  for (const address of [email,secondEmail]) {
+    await backgroundAuthorization(reviewed,loginTab);
+    await loginAs(address);
+    // Replay the exact continuation URL a stale button would use.
+    await reviewed.goto(continueWith(proof));
+    await expect(reviewed).toHaveURL(url=>url.pathname==='/login' && url.searchParams.get('transaction')===transaction);
+    await expect(reviewed.getByText(address,{exact:true})).toBeVisible();
+    expect(ageRecords("SELECT count(*) FROM authorization_codes WHERE request->>'state'='reviewed-account'")).toBe('0');
+    proof=await reviewed.evaluate(async transaction=>{
+      const response=await fetch('/api/project/authorization?transaction='+transaction);
+      return (await response.json()).review;
+    },transaction);
+  }
+  await reviewed.goto(continueWith());
+  await expect(reviewed.getByText(secondEmail,{exact:true})).toBeVisible();
+  await reviewed.getByRole('button',{name:'Continue to website'}).click();
+  await expect(reviewed).toHaveURL(url=>url.origin+url.pathname===callback);
+  const exchanged=await tokenExchange(primary,first,new URL(reviewed.url()).searchParams.get('code'),stale.verifier);
+  expect(exchanged.status).toBe(200);
+  expect((await (await userinfo(primary,(await exchanged.json()).access_token)).json()).sub).toBe(secondSubject);
   await tabs.close();
+  await assignedApp.locator('li.assignment').filter({hasText:secondEmail})
+    .getByRole('button',{name:'Remove access'}).click();
+  await expect(assignedApp.getByRole('button',{name:'Remove access'})).toHaveCount(1);
   const alternate = await register(page,primary,login,{name:'Second client in Personal',configure:false});
   const alternateApp = page.locator('li').filter({has:page.getByText('Second client in Personal',{exact:true})});
   await alternateApp.getByRole('button',{name:'Assign website'}).click();

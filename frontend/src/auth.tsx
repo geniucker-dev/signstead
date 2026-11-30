@@ -12,9 +12,11 @@ const securityPage = location.pathname === '/account/security';
 const account = location.pathname === '/account' || securityPage;
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
-const authorizationPath = base + '/authorization?transaction=' + encodeURIComponent(transaction ?? '');
 const problem = params.get('problem');
-type Authorization = {status:'login'|'ready'|'denied'; email?:string; client:string};
+const authorizationPath = location.pathname === '/login' && transaction && !problem
+  ? base + '/authorization?transaction=' + encodeURIComponent(transaction)
+  : undefined;
+type Authorization = {email?:string; client:string} & ({status:'login'|'denied'} | {status:'ready';review:string});
 type Profile = {display_name:string;username:string;revision:string};
 type Account = { id: string; email: string; profile: Profile; apps: { id: string; name: string; login_uri: string }[]; connections: McpConnection[] };
 
@@ -22,13 +24,16 @@ function Auth() {
   const { t, zh, switcher } = useLanguage();
   const token = useLinkToken();
   const [project, setProject] = useState('');
-  const [ready, setReady] = useState(false);
-  const [error, setError] = useState<unknown>();
+  const [pageReady, setReady] = useState(false);
+  const [pageError, setError] = useState<unknown>();
   const [revokedPasskeys,setRevokedPasskeys] = useState(false);
   const [existingInviteMember,setExistingInviteMember]=useState(false);
   const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
-  const [authorization, setAuthorization] = useState<Authorization>();
+  const pending = usePendingAuthorization<Authorization>(authorizationPath);
+  const authorization = pending.request;
+  const ready = authorizationPath ? Boolean(authorization) : pageReady;
+  const error = authorizationPath ? pending.error : pageError;
   const [member, setMember] = useState<Account>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -96,6 +101,7 @@ function Auth() {
     }
   }
   useEffect(() => {
+    if (authorizationPath) return;
     let current = true;
     setReady(false);
     setError(undefined);
@@ -117,33 +123,32 @@ function Auth() {
       }
       if (account) await readMember();
       if (!current) return;
-      if (transaction) {
-        const request = await api<Authorization>(authorizationPath);
-        if (!current) return;
-        setAuthorization(request);
-      }
       setReady(true);
     }).catch(error => { if (current) setError(error); });
     return () => { current = false; memberVersion.current++; };
   }, [token]);
-  const complete = () => location.assign(transaction
-    ? '/oauth/continue?transaction=' + encodeURIComponent(transaction)
-    : '/account');
-  const failed = Boolean(problem) || (error instanceof ApiError && error.message === 'invalid_authorization');
+  const complete = (result?: {review:string}) => {
+    if (!authorizationPath || !transaction) location.assign('/account');
+    else if (result?.review) location.assign('/oauth/continue?' + new URLSearchParams({transaction,review:result.review}));
+    else pending.refresh();
+  };
+  const failed = Boolean(problem) || pending.failed;
   const denied = authorization?.status === 'denied';
-  usePendingAuthorization(authorizationPath, ready && !failed && authorization?.status === 'login',
-    setAuthorization, setError);
   return <>
     <header className="top"><Brand/>{switcher}</header>
     <main className="center"><section className="panel auth-panel">
-      {project && <p className="context">{project}</p>}
+      {(pending.project || project) && <p className="context">{pending.project || project}</p>}
       <h1>{failed ? t('Website sign-in unavailable','无法登录网站') : denied ? t('Website access required','需要网站访问权限') : invite ? t('Join this project','加入此项目') : recovery ? t('Reset your password','重设密码') : securityPage ? t('Account security','账号安全') : account ? t('Your account','你的账号') : t('Sign in','登录')}</h1>
       {Boolean(error) && <p className="error" role="alert">{message(error, zh)}</p>}
       {problem && <p role="alert">{problem === 'invalid-request'
         ? t('This website sign-in request is invalid. Return to the website and start again.', '此网站登录请求无效，请返回网站重新发起登录。')
         : t('This website sign-in request expired or was already used. Start again from the website.', '此网站登录请求已过期或已使用，请从网站重新发起登录。')}</p>}
       {failed && <a href="/account">{t('Go to your account','前往账号页')}</a>}
-      {!ready && !error && !failed && <p role="status">{t('Loading…','加载中…')}</p>}
+      {((!ready && !error && !failed) || pending.checking) && <p role="status">{authorizationPath
+        ? t('Checking sign-in…','正在核验登录状态…') : t('Loading…','加载中…')}</p>}
+      {Boolean(pending.error) && !pending.failed && <button type="button" onClick={pending.refresh}>
+        {t('Retry sign-in check','重新核验登录状态')}
+      </button>}
       {ready && invite && <>
         <p>{t('Invitation for','邀请对象')} <strong>{email}</strong></p>
         {inviteGroups.length > 0 && <p>{t('Initial groups','初始用户组')}{' · '}{inviteGroups.join(' · ')}</p>}
@@ -171,9 +176,13 @@ function Auth() {
         </Form>
       </>}
       {ready && !account && !invite && !recovery && !failed && (!authorization || authorization.status === 'login') && <>
-      <PasskeyLogin base={base} zh={zh} done={complete}/>
-      <Form zh={zh} submit={t('Sign in','登录')} action={async fields => {
-        await api(base + '/login', fields); complete();
+      <PasskeyLogin base={base} zh={zh} disabled={pending.blocked} canSubmit={pending.canSubmit} done={complete}
+        websiteTransaction={authorizationPath ? transaction ?? undefined : undefined}/>
+      <Form zh={zh} disabled={pending.blocked} submit={t('Sign in','登录')} action={async fields => {
+        if (!pending.canSubmit()) return;
+        const result = await api<{review:string}|undefined>(base + '/login',
+          authorizationPath ? {...fields,website_transaction:transaction} : fields);
+        complete(result);
       }}>
         <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
         <Field name="password" type="password" label={t('Password','密码')} autocomplete="current-password"/>
@@ -184,17 +193,20 @@ function Auth() {
           <p>{t('Signed-in account', '登录账号')} <strong>{authorization.email}</strong></p>
           <p>{t('Continue to', '继续前往')} <strong>{authorization.client}</strong></p>
         </>}
-        {authorization.status === 'ready' && <button type="button" onClick={complete}>{t('Continue to website','继续前往网站')}</button>}
-        {authorization.status !== 'login' && <Form zh={zh} secondary submit={t('Switch account','切换账号')} action={async () => {
+        {authorization.status === 'ready' && <button type="button" disabled={pending.blocked}
+          onClick={() => { if (pending.canSubmit()) complete(authorization); }}>{t('Continue to website','继续前往网站')}</button>}
+        {authorization.status !== 'login' && <Form zh={zh} secondary disabled={pending.blocked} submit={t('Switch account','切换账号')} action={async () => {
+          if (!pending.canSubmit()) return;
           await api(base + '/logout', {});
-          setAuthorization({...authorization,status:'login',email:undefined});
+          pending.refresh();
         }}/>}
-        <Form zh={zh} secondary submit={t('Return to website','返回网站')} action={async () => {
+        <Form zh={zh} secondary disabled={pending.blocked} submit={t('Return to website','返回网站')} action={async () => {
+          if (!pending.canSubmit()) return;
           try {
             const result = await api<{location:string}>(base + '/authorization/cancel',{transaction});
             location.assign(result.location);
           } catch (error) {
-            if (error instanceof ApiError && error.message === 'invalid_authorization') setError(error);
+            if (error instanceof ApiError && error.message === 'invalid_authorization') pending.fail(error);
             else throw error;
           }
         }}/>
