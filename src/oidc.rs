@@ -483,17 +483,18 @@ async fn authorization_context(
             .bind(user)
             .execute(&mut *tx)
             .await?;
-        if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
-            ("ready", None)
+        let email: String =
+            sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
+                .bind(project.id)
+                .bind(user)
+                .fetch_one(&mut *tx)
+                .await?;
+        let status = if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
+            "ready"
         } else {
-            let email: String =
-                sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
-                    .bind(project.id)
-                    .bind(user)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            ("denied", Some(email))
-        }
+            "denied"
+        };
+        (status, Some(email))
     } else {
         ("login", None)
     };

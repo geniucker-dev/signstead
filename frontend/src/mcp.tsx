@@ -2,6 +2,7 @@ import { SecretRotation, type SecretChange, type SecretState } from './secret_ro
 import { useEffect, useState } from 'react';
 import { api, Brand, Field, Form, init, message, useLanguage } from './shared';
 import { PasskeyLogin } from './passkeys';
+import { usePendingAuthorization } from './pending-authorization';
 
 const projectApi='/api/project';
 type Scope={scope:string;description:string};
@@ -160,16 +161,19 @@ export function McpConsent() {
   const transaction=new URLSearchParams(location.search).get('transaction');
   const [request,setRequest]=useState<Consent>();
   const [error,setError]=useState<unknown>();
+  const failed=error instanceof Error && error.message==='invalid_authorization';
   const path=projectApi+'/mcp/consent';
+  const contextPath=path+'?transaction='+encodeURIComponent(transaction??'');
   useEffect(()=>{
     let live=true;
     void (async()=>{
       await init(projectApi+'/csrf');
-      const result=await api<Consent>(path+'?transaction='+encodeURIComponent(transaction??''));
+      const result=await api<Consent>(contextPath);
       if (live) setRequest(result);
     })().catch(err=>{if(live) setError(err);});
     return ()=>{live=false;};
-  },[path,transaction]);
+  },[contextPath]);
+  usePendingAuthorization(contextPath, !failed && request?.status==='login', setRequest, setError);
   async function decide(allow:boolean,offline=false) {
     const response=await api<{location:string}>(path,{transaction,allow,offline,review:request?.review});
     location.assign(response.location);
@@ -179,11 +183,11 @@ export function McpConsent() {
     <main className="center"><section className="panel auth-panel">
       <h1>{t('Connect an MCP client','连接 MCP 客户端')}</h1>
       {request&&<p className="context">{request.project}</p>}
-      {Boolean(error)&&<p role="alert">{error instanceof Error && error.message==='invalid_authorization'
+      {Boolean(error)&&<p role="alert">{failed
         ? t('This MCP request has expired or changed. Start again from the client.','此 MCP 请求已过期或发生变化，请从客户端重新发起。')
         : message(error,zh)}</p>}
       {!request&&!error&&<p role="status">{t('Loading…','加载中…')}</p>}
-      {request&&<>
+      {request&&!failed&&<>
         <dl>
           <dt>{t('Requesting client','请求方')}</dt><dd>{request.client}</dd>
           <dt>{t('Callback','回调地址')}</dt><dd>{request.callback}</dd>

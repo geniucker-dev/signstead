@@ -1,5 +1,6 @@
 import { McpConnections, McpConsent, type McpConnection } from './mcp';
 import { PasskeyLogin, AccountSecurity } from './passkeys';
+import { usePendingAuthorization } from './pending-authorization';
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
@@ -11,6 +12,7 @@ const securityPage = location.pathname === '/account/security';
 const account = location.pathname === '/account' || securityPage;
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
+const authorizationPath = base + '/authorization?transaction=' + encodeURIComponent(transaction ?? '');
 const problem = params.get('problem');
 type Authorization = {status:'login'|'ready'|'denied'; email?:string; client:string};
 type Profile = {display_name:string;username:string;revision:string};
@@ -116,7 +118,7 @@ function Auth() {
       if (account) await readMember();
       if (!current) return;
       if (transaction) {
-        const request = await api<Authorization>(base + '/authorization?transaction=' + encodeURIComponent(transaction));
+        const request = await api<Authorization>(authorizationPath);
         if (!current) return;
         setAuthorization(request);
       }
@@ -129,6 +131,8 @@ function Auth() {
     : '/account');
   const failed = Boolean(problem) || (error instanceof ApiError && error.message === 'invalid_authorization');
   const denied = authorization?.status === 'denied';
+  usePendingAuthorization(authorizationPath, ready && !failed && authorization?.status === 'login',
+    setAuthorization, setError);
   return <>
     <header className="top"><Brand/>{switcher}</header>
     <main className="center"><section className="panel auth-panel">
@@ -176,7 +180,10 @@ function Auth() {
       </Form></>}
       {ready && !failed && authorization && <>
         {denied && <p>{t('The account', '账号')} <strong>{authorization.email}</strong> {t('does not have access to', '没有权限访问')} <strong>{authorization.client}</strong>{t('. Ask your project administrator for access.', '。请联系项目管理员开通权限。')}</p>}
-        {authorization.status === 'ready' && <p>{t('Continue to', '继续前往')} <strong>{authorization.client}</strong></p>}
+        {authorization.status === 'ready' && <>
+          <p>{t('Signed-in account', '登录账号')} <strong>{authorization.email}</strong></p>
+          <p>{t('Continue to', '继续前往')} <strong>{authorization.client}</strong></p>
+        </>}
         {authorization.status === 'ready' && <button type="button" onClick={complete}>{t('Continue to website','继续前往网站')}</button>}
         {authorization.status !== 'login' && <Form zh={zh} secondary submit={t('Switch account','切换账号')} action={async () => {
           await api(base + '/logout', {});

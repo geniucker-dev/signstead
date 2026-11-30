@@ -447,9 +447,16 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     await expect(tab.getByLabel('Email')).toBeVisible();
     return {tab,state,verifier};
   }));
+  await attempts[0].tab.bringToFront();
   await signIn(attempts[0].tab,primary,memberPassword);
   await expect(attempts[0].tab).toHaveURL(url => url.origin + url.pathname === callback);
-  await attempts[1].tab.reload();
+  const pendingWebsite = attempts[1].tab.url();
+  await attempts[1].tab.bringToFront();
+  // Headless Chromium keeps all pages focused and does not emit this event.
+  await attempts[1].tab.evaluate(() => window.dispatchEvent(new FocusEvent('focus')));
+  await expect(attempts[1].tab.getByText(email,{exact:true})).toBeVisible();
+  await expect(attempts[1].tab).toHaveURL(pendingWebsite);
+  await expect(attempts[1].tab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
   await attempts[1].tab.getByRole('button',{name:'Continue to website'}).click();
   await expect(attempts[1].tab).toHaveURL(url => url.origin + url.pathname === callback);
   for (const {tab,state,verifier} of attempts) {
@@ -457,6 +464,18 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     expect(result.get('state')).toBe(state);
     expect((await tokenExchange(primary,first,result.get('code'),verifier)).status).toBe(200);
   }
+  const forced = await tabs.newPage();
+  await forced.goto(primary + '/oauth/authorize?' + new URLSearchParams({
+    client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',state:'fresh-tab',
+    prompt:'login',code_challenge:createHash('sha256').update(randomBytes(32)).digest('base64url'),code_challenge_method:'S256'
+  }));
+  await expect(forced.getByLabel('Email')).toBeVisible();
+  await attempts[0].tab.bringToFront();
+  const checked = forced.waitForResponse(response => response.url().includes('/api/project/authorization?'));
+  await forced.bringToFront();
+  await forced.evaluate(() => window.dispatchEvent(new FocusEvent('focus')));
+  expect(await (await checked).json()).toMatchObject({status:'login'});
+  await expect(forced.getByRole('button',{name:'Continue to website'})).toHaveCount(0);
   await tabs.close();
   const alternate = await register(page,primary,login,{name:'Second client in Personal',configure:false});
   const alternateApp = page.locator('li').filter({has:page.getByText('Second client in Personal',{exact:true})});

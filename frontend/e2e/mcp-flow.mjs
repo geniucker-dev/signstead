@@ -178,14 +178,26 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
   const grouped=region.getByRole('listitem').filter({hasText:'Group Sample readers'});
   await expect(grouped).toBeVisible();
 
-  const browserClient=await browser.newPage();
+  const clientContext=await browser.newContext();
+  const browserClient=await clientContext.newPage();
   browserClient.setDefaultTimeout(10_000);
   try {
     await connect(browserClient);
     await expect(browserClient.getByText('Local sample reader',{exact:true})).toBeVisible();
-    await browserClient.getByLabel('Email',{exact:true}).fill(email);
-    await browserClient.getByLabel('Password',{exact:true}).fill('member recovered password for passkey test again');
-    await browserClient.getByRole('button',{name:'Sign in',exact:true}).click();
+    await expect(browserClient.getByLabel('Email',{exact:true})).toBeVisible();
+    const pendingConsent=browserClient.url();
+    const loginTab=await clientContext.newPage();
+    await loginTab.goto(primary+'/login');
+    await loginTab.bringToFront();
+    await signInForConsent(loginTab,email);
+    await expect(loginTab).toHaveURL(primary+'/account');
+    await browserClient.bringToFront();
+    // Headless Chromium keeps all pages focused.
+    await browserClient.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
+    await expect(browserClient.getByText(email,{exact:true})).toBeVisible();
+    await expect(browserClient).toHaveURL(pendingConsent);
+    await expect(browserClient.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
+    await loginTab.close();
     await expect(browserClient.getByText('Read a synthetic sample',{exact:false})).toBeVisible();
     await expect(browserClient.getByText(resourceName+' · '+resourceURI,{exact:true})).toBeVisible();
     await browserClient.getByRole('button',{name:'Deny connection',exact:true}).click();
@@ -274,7 +286,7 @@ export async function exerciseMcp({owner,browser,email,memberPassword,websiteAcc
     await exerciseRootResource({owner,browser,email,subject});
     await owner.getByRole('button',{name:'Projects',exact:true}).click();
   } finally {
-    await browserClient.context().close();
+    await clientContext.close();
   }
 }
 
