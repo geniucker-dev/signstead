@@ -22,6 +22,22 @@ docker compose up -d --build
 
 Keep the secrets directory private. Compose mounts the database URL and the raw signing KEK read-only for the non-root application process. Preserve the original KEK alongside the deployment's recovery materials.
 
+Signstead applies pending database migrations before opening its listeners. After an install or upgrade, check liveness and readiness inside the Signstead container. The operations listener uses container loopback on port 8082. The host publishes only the console and project ports.
+
+```sh
+docker compose exec -T signstead bash -se <<'SH'
+for path in healthz readyz; do
+  exec 3<>/dev/tcp/127.0.0.1/8082
+  printf 'GET /%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' "$path" >&3
+  IFS= read -r status <&3
+  status=${status%$'\r'}
+  printf '%s %s\n' "$path" "$status"
+  test "$status" = 'HTTP/1.1 204 No Content'
+  exec 3>&-
+done
+SH
+```
+
 Configure the [HTTPS edge](https://caddyserver.com/docs/caddyfile/options#strict_sni_host) for each exact public name and keep both application ports on loopback. Avoid logging sensitive request query strings. For example, substitute your own names in these Caddy sites.
 
 ```caddyfile
@@ -101,6 +117,47 @@ signstead key kek-status
 Rewrap updates encrypted signing keys, pending DNS challenges, Passkey padding and the active policy in one transaction. On a failed or uncertain attempt, retry with the same source, destination and revision. After success, the same command verifies the destination without rewriting it while that transition is current. If the revision has moved again, the old command fails. Read the new revision and review the current version before deciding on a new operation. For example, after the switch above succeeds, a deliberate rollback with both original files uses `signstead key rewrap 2 1 1`. A later deliberate move from 1 to 2 uses revision 2. Never substitute different bytes under a registered version number.
 
 Restart with the destination key available, check readiness, sign in to a relying party and confirm any pending TXT handoff. Remove the source from the online mount after verification. Back up the database and retain the matching active KEK version offline. On the first start or rewrap after 0016, an initialized 0014 installation keeps its existing derived Passkey padding. A fresh installation or a direct upgrade from 0013 or earlier generates independent padding once. Existing Passkey credentials remain valid across this one-time change. Subsequent rewraps preserve the padding.
+
+#### Switch a Compose installation to a version directory
+
+Run these commands from the deployment directory. Keep the outer `secrets` directory private. The bind-mounted subdirectory must be traversable by UID 65532, and each key must be readable by that user. For a new version 2, populate the subdirectory once.
+
+```sh
+mkdir -m 0755 secrets/kek
+install -m 0444 secrets/signing_kek secrets/kek/1.key
+(umask 077; openssl rand -out secrets/kek/2.key 32)
+chmod 0444 secrets/kek/2.key
+```
+
+Save the following as `compose.kek-dir.yaml`. Use a Docker Compose version that supports `!reset` and `!override`. The override removes the legacy file setting and mount and binds the version directory read-only.
+
+```yaml
+services:
+  signstead:
+    environment:
+      SIGNSTEAD_KEK_FILE: !reset null
+      SIGNSTEAD_KEK_DIR: /run/signstead-kek
+    secrets: !override [database_url]
+    volumes:
+      - type: bind
+        source: ./secrets/kek
+        target: /run/signstead-kek
+        read_only: true
+```
+
+Validate the merged configuration, stop Signstead for the maintenance window, and leave PostgreSQL running. If `kek-status` reports version 1 and revision 0, rewrap and recreate the Signstead service with the new mount.
+
+```bash
+set -e
+compose=(docker compose -f compose.yaml -f compose.kek-dir.yaml)
+"${compose[@]}" config --quiet
+"${compose[@]}" stop signstead
+"${compose[@]}" run --rm --no-deps signstead key kek-status
+"${compose[@]}" run --rm --no-deps signstead key rewrap 1 2 0
+"${compose[@]}" up -d --no-deps --force-recreate signstead
+```
+
+Run the internal health checks from the install section using `"${compose[@]}" exec -T` in place of `docker compose exec -T`. Verify a fresh website sign-in. With the original version already backed up offline, stop Signstead, remove `secrets/kek/1.key`, recreate the service again with the override, and repeat the checks with only version 2 available. Include the override in subsequent Compose starts. A plain container restart keeps the old environment and mounts.
 
 ### Restore an instance from backup
 
