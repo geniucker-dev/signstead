@@ -106,20 +106,24 @@ pub fn host(raw: &str) -> Result<String> {
     let Host::Domain(host) = Host::parse(raw.trim()).map_err(|_| invalid())? else {
         return Err(invalid());
     };
-    if host.len() > 253
-        || !host.contains('.')
-        || host.split('.').any(|l| {
-            l.is_empty()
-                || l.len() > 63
-                || l.starts_with('-')
-                || l.ends_with('-')
-                || !l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-        || psl::domain_str(&host).is_none()
-    {
+    if !dns_labels(&host) || psl::domain_str(&host).is_none() {
         return Err(invalid());
     }
     Ok(host)
+}
+
+pub(crate) fn dns_labels(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 pub fn website_url(raw: &str) -> Result<Url> {

@@ -21,8 +21,6 @@ For a custom login host, create a draft with the full DNS name or delegate the d
 5. Confirm HTTP 200, copy the probe value, and have the instance administrator submit it in the console to activate the issuer.
 6. Remove the TXT record after activation.
 
-Signstead currently matches the incoming `Host` header verbatim. Standard sites do not need extra proxy configuration, but if a client or proxy sends an uppercase hostname or `:443` and receives `404`, pin the lowercase hostname without a port for that site's HTTP upstream.
-
 If you are following the initial setup, continue to [Invite yourself and sign in to your first website](quickstart.md#5-invite-yourself-and-sign-in-to-your-first-website).
 
 ## Pause or resume a project

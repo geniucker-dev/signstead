@@ -22,7 +22,8 @@ pub fn router() -> Router<App> {
 }
 
 pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> Result<Response> {
-    let host = authority(req.headers()).ok_or_else(Error::missing)?;
+    let host = authority(&req).ok_or_else(Error::missing)?;
+    let host = host.as_ref();
     if host == app.0.admin {
         return Err(Error::missing());
     }

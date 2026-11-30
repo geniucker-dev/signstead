@@ -61,7 +61,7 @@ pub fn router() -> Router<App> {
 }
 
 pub async fn boundary(State(app): State<App>, req: Request, next: Next) -> Result<Response> {
-    if authority(req.headers()) != Some(&app.0.admin) {
+    if authority(&req).as_deref() != Some(&app.0.admin) {
         return Err(Error::missing());
     }
     if req.method() == axum::http::Method::POST {

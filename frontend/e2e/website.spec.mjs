@@ -6,6 +6,7 @@ import { exerciseDelegation } from './delegation.mjs';
 import { exerciseGroupAccess } from './groups.mjs';
 import { expect, test } from '@playwright/test';
 import { randomBytes, createHash } from 'node:crypto';
+import { request } from 'node:http';
 import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
 
 const email = 'owner@example.test';
@@ -23,6 +24,25 @@ function ageRecords(sql) {
   return result.stdout.toString().trim();
 }
 
+// Send the authority as an HTTP header to the real listener, as a local reverse proxy would.
+function upstream(port, path, host) {
+  return new Promise((resolve, reject) => {
+    const call = request({hostname:'127.0.0.1',port,path,headers:{Host:host}}, response => {
+      response.setEncoding('utf8');
+      let body = '';
+      response.on('data', chunk => { body += chunk; });
+      response.on('error', reject);
+      response.on('end', () => resolve({status:response.statusCode,body}));
+    });
+    call.on('error', reject);
+    call.end();
+  });
+}
+const rawConsole = (path, host) => upstream(process.env.SIGNSTEAD_TEST_ADMIN_PORT, path, host);
+const rawProject = (path, host) => upstream(process.env.SIGNSTEAD_TEST_AUTH_PORT, path, host);
+const mixedHost = origin => new URL(origin).hostname.replace(/[a-z]/g, (letter, i) =>
+  i % 2 ? letter : letter.toUpperCase());
+
 async function activate(page, name, issuer) {
   await page.getByLabel('Project name').fill(name);
   await page.getByLabel('Reserved login host').selectOption(new URL(issuer).hostname);
@@ -34,13 +54,17 @@ async function activate(page, name, issuer) {
   expect(probe.headers.get('cache-control')).toBe('no-store');
   const expected = await probe.text();
   expect(expected).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const probePath = '/.well-known/signstead-domain-verify';
+  expect(await rawProject(probePath, mixedHost(issuer)+':443')).toEqual({status:200,body:expected});
+  expect((await rawProject('/.well-known/openid-configuration', mixedHost(issuer)+':443')).status).toBe(404);
   await page.getByLabel('Probe response').fill('wrong');
   await page.getByRole('button',{name:'Confirm and activate'}).click();
   await expect(page.getByRole('alert')).toContainText('expected value');
   await page.getByLabel('Probe response').fill(expected);
   await page.getByRole('button',{name:'Confirm and activate'}).click();
   await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible({timeout:30000});
-  expect((await fixtureFetch(issuer + '/.well-known/signstead-domain-verify')).status).toBe(404);
+  expect((await rawProject(probePath, mixedHost(issuer)+':443')).status).toBe(404);
+  expect((await fixtureFetch(issuer + probePath)).status).toBe(404);
   for (const wellKnown of ['openid-configuration','oauth-authorization-server']) {
     const discovery = await fixtureFetch(issuer + '/.well-known/' + wellKnown);
     expect(await discovery.json()).toMatchObject({
@@ -546,6 +570,26 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect(separate.subject).not.toBe(original.subject);
   expect(separate.id).not.toBe(original.id);
   expect(separate.note).toBe('');
+
+  for (const host of [mixedHost(admin),new URL(admin).hostname+':443',mixedHost(admin)+':443']) {
+    expect((await rawConsole('/console', host)).status).toBe(200);
+  }
+  const discoveryPath = '/.well-known/openid-configuration';
+  for (const issuer of [primary,secondary]) {
+    const originalDiscovery = await (await fixtureFetch(issuer+discoveryPath)).json();
+    expect(originalDiscovery.issuer).toBe(issuer);
+    for (const host of [mixedHost(issuer),new URL(issuer).hostname+':443',mixedHost(issuer)+':443']) {
+      const result = await rawProject(discoveryPath, host);
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.body)).toEqual(originalDiscovery);
+    }
+    expect((await rawConsole('/console', mixedHost(issuer)+':443')).status).toBe(404);
+  }
+  for (const host of [mixedHost(admin)+':443',mixedHost(primary)+':8443',mixedHost(primary)+'.','unknown.signstead.test:443']) {
+    expect((await rawProject(discoveryPath, host)).status).toBe(404);
+  }
+  expect((await rawConsole('/console', mixedHost(admin)+':8443')).status).toBe(404);
+  expect((await rawProject(secondary+discoveryPath, mixedHost(primary)+':443')).status).toBe(404);
 
   expect((await fixtureFetch(admin+'/.well-known/openid-configuration')).status).toBe(404);
   expect((await fixtureFetch(primary+'/console')).status).toBe(404);

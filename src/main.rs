@@ -27,8 +27,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::IsTerminal,
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -150,10 +152,28 @@ impl Project {
     }
 }
 use audit_log::record as audit;
-fn authority(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all(header::HOST).iter();
-    let first = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(first)
+fn authority(req: &Request) -> Option<Cow<'_, str>> {
+    fn dns_host(value: &str) -> Option<&str> {
+        let host = value.strip_suffix(":443").unwrap_or(value);
+        (security::dns_labels(host) && host.parse::<Ipv4Addr>().is_err()).then_some(host)
+    }
+
+    let mut values = req.headers().get_all(header::HOST).iter();
+    let host = dns_host(values.next()?.to_str().ok()?)?;
+    if values.next().is_some() {
+        return None;
+    }
+    if let Some(target) = req.uri().authority()
+        && !host.eq_ignore_ascii_case(dns_host(target.as_str())?)
+    {
+        return None;
+    }
+    // Registered hostnames are stored as lowercase ASCII. The issuer still comes from storage.
+    Some(if host.bytes().any(|c| c.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    })
 }
 
 async fn protect(req: Request, next: Next) -> Response {
@@ -438,6 +458,69 @@ async fn prune(db: PgPool) {
             if sqlx::query(statement).execute(&db).await.is_err() {
                 eprintln!("Could not prune expired state");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[test]
+    fn requires_one_dns_host_matching_any_request_target_authority() {
+        for (target, hosts, expected) in [
+            ("/", &["login.example.org"][..], Some("login.example.org")),
+            ("/", &["LogIn.Example.org:443"], Some("login.example.org")),
+            (
+                "https://LOGIN.example.org:443/console",
+                &["login.example.org"],
+                Some("login.example.org"),
+            ),
+            (
+                "https://other.example.org/console",
+                &["login.example.org"],
+                None,
+            ),
+            (
+                "https://login.example.org:8443/console",
+                &["login.example.org"],
+                None,
+            ),
+            ("/", &[], None),
+            ("/", &["login.example.org", "login.example.org"], None),
+        ] {
+            let mut request = Request::builder().uri(target).body(Body::empty()).unwrap();
+            for host in hosts {
+                request
+                    .headers_mut()
+                    .append(header::HOST, host.parse().unwrap());
+            }
+            assert_eq!(
+                authority(&request).as_deref(),
+                expected,
+                "{target} {hosts:?}"
+            );
+        }
+        for host in [
+            "",
+            "login.example.org:8443",
+            "login.example.org:0443",
+            "login.example.org:",
+            "login.example.org.",
+            "login.example.org ",
+            "login.example.org,other.example.org",
+            "user@login.example.org",
+            "login%2eexample.org",
+            "login_example.org",
+            "127.0.0.1",
+            "[::1]:443",
+        ] {
+            let request = Request::builder()
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            assert!(authority(&request).is_none(), "{host}");
         }
     }
 }
