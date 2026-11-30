@@ -568,7 +568,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
     expectedAccount:{...original,note:'saved market observation'}});
   await exercisePasskeyReview({owner:page,browser,email,memberPassword});
-  await exerciseMcp({owner:page,browser,email,websiteAccess:activeB.access});
+  await exerciseMcp({owner:page,browser,email,memberPassword,websiteAccess:activeB.access});
   await page.getByRole('button',{name:'Second',exact:true}).click();
   await page.getByRole('button',{name:'Overview'}).click();
   await page.getByLabel('Confirm this change').check();

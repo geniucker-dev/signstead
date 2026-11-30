@@ -190,30 +190,20 @@ export function McpConsent() {
   </>;
 }
 
-type Connection={id:string;client:string;resource:string;uri:string;scopes:string[]};
+export type McpConnection={id:string;client:string;resource:string;uri:string;scopes:string[]};
 
-export function McpConnections({zh}:{zh:boolean}) {
+export function McpConnections({zh,connections,disabled,disconnect}:{
+  zh:boolean; connections:McpConnection[]; disabled:boolean; disconnect:(id:string)=>Promise<void>;
+}) {
   const t=(en:string,cn:string)=>zh?cn:en;
-  const [connections,setConnections]=useState<Connection[]>();
-  const [error,setError]=useState<unknown>();
-  const path=projectApi+'/mcp/connections';
-  useEffect(()=>{
-    let live=true;
-    void api<Connection[]>(path).then(result=>{if (live) setConnections(result);})
-      .catch(err=>{if(live) setError(err);});
-    return ()=>{live=false;};
-  },[path]);
   return <section>
     <h2>{t('MCP connections','MCP 连接')}</h2>
-    {Boolean(error)&&<p role="alert">{message(error,zh)}</p>}
-    {connections?.length===0&&<p>{t('No active connections.','暂无有效连接。')}</p>}
-    <ul className="rows">{connections?.map(connection=><li key={connection.id}>
+    {connections.length===0&&<p>{t('No active connections.','暂无有效连接。')}</p>}
+    <ul className="rows">{connections.map(connection=><li key={connection.id}>
       <h3>{connection.client}</h3><p>{connection.resource} · <code>{connection.uri}</code></p>
       <p>{connection.scopes.join(' · ')}</p>
-      <Form zh={zh} secondary submit={t('Disconnect','撤销连接')} action={async()=>{
-        await api(path,{id:connection.id});
-        setConnections(current=>current?.filter(item=>item.id!==connection.id));
-      }}/>
+      <Form zh={zh} secondary disabled={disabled} submit={t('Disconnect','撤销连接')}
+        action={()=>disconnect(connection.id)}/>
     </li>)}</ul>
   </section>;
 }

@@ -1,6 +1,6 @@
-import { McpConnections, McpConsent } from './mcp';
+import { McpConnections, McpConsent, type McpConnection } from './mcp';
 import { PasskeyLogin, PasskeySettings } from './passkeys';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, Brand, Field, Form, init, useLinkToken, message, useLanguage } from './shared';
 
@@ -13,7 +13,7 @@ const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
 type Authorization = {status:'login'|'ready'|'denied'; email?:string; client:string};
-type Account = { email: string; apps: { id: string; name: string; login_uri: string }[] };
+type Account = { id: string; email: string; apps: { id: string; name: string; login_uri: string }[]; connections: McpConnection[] };
 
 function Auth() {
   const { t, zh, switcher } = useLanguage();
@@ -26,6 +26,56 @@ function Auth() {
   const [email, setEmail] = useState('');
   const [authorization, setAuthorization] = useState<Authorization>();
   const [member, setMember] = useState<Account>();
+  const [accountChanged, setAccountChanged] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const memberVersion = useRef(0);
+  const disconnectLock = useRef(false);
+
+  async function readMember(expected?: string) {
+    const version = ++memberVersion.current;
+    try {
+      const snapshot = await api<Account>(base + '/account');
+      if (version !== memberVersion.current) return;
+      if (expected && snapshot.id !== expected) setAccountChanged(true);
+      setMember(snapshot);
+    } catch (error) {
+      if (version !== memberVersion.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        setMember(undefined);
+        location.replace('/login');
+        return;
+      }
+      setError(error);
+    }
+  }
+
+  async function disconnectMember(accountId: string, id: string) {
+    if (disconnectLock.current) return;
+    disconnectLock.current = true;
+    setDisconnecting(true);
+    setAccountChanged(false);
+    setError(undefined);
+    const version = ++memberVersion.current;
+    try {
+      await api(base + '/mcp/connections', {id, account_id: accountId});
+      if (version === memberVersion.current) await readMember(accountId);
+    } catch (error) {
+      if (version !== memberVersion.current) return;
+      if (error instanceof ApiError && error.message === 'mcp_account_changed') {
+        setAccountChanged(true);
+        setMember(undefined);
+        await readMember(accountId);
+      } else if (error instanceof ApiError && error.status === 401) {
+        setMember(undefined);
+        location.replace('/login');
+      } else {
+        throw error;
+      }
+    } finally {
+      disconnectLock.current = false;
+      setDisconnecting(false);
+    }
+  }
   useEffect(() => {
     let current = true;
     setReady(false);
@@ -45,10 +95,8 @@ function Auth() {
         setEmail(result.email);
         setRevokedPasskeys(result.revoke_passkeys);
       }
-      if (account) {
-        try { setMember(await api<Account>(base + '/account')); }
-        catch (e) { if (e instanceof ApiError && e.status === 401) { location.replace('/login'); return; } throw e; }
-      }
+      if (account) await readMember();
+      if (!current) return;
       if (transaction) {
         const request = await api<Authorization>(base + '/authorization?transaction=' + encodeURIComponent(transaction));
         if (!current) return;
@@ -56,7 +104,7 @@ function Auth() {
       }
       setReady(true);
     }).catch(error => { if (current) setError(error); });
-    return () => { current = false; };
+    return () => { current = false; memberVersion.current++; };
   }, [token]);
   const complete = () => location.assign(transaction
     ? '/oauth/continue?transaction=' + encodeURIComponent(transaction)
@@ -130,7 +178,11 @@ function Auth() {
         <h2>{t('Assigned websites','已分配的网站')}</h2>
         {member.apps.length ? <ul className="rows">{member.apps.map(app => <li key={app.id}><a href={app.login_uri}>{app.name}</a></li>)}</ul>
           : <p>{t('There are no websites assigned to your account yet.','你的账号尚未获分配网站。')}</p>}
-        <McpConnections zh={zh}/>
+        {accountChanged && <p role="status">{t(
+          'The signed-in account changed. Review its connections before making changes.',
+          '登录账号已切换。请核对当前账号的连接后再操作。')}</p>}
+        <McpConnections key={member.id} zh={zh} connections={member.connections} disabled={disconnecting}
+          disconnect={id=>disconnectMember(member.id,id)}/>
         <Form zh={zh} secondary submit={t('Sign out of this project','退出此项目')} action={async () => {
           await api(base + '/logout', {}); location.assign('/login');
         }}/>

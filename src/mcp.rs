@@ -9,10 +9,7 @@ pub(crate) mod admin;
 pub fn router() -> Router<App> {
     Router::new()
         .route("/api/project/mcp/consent", get(context).post(decide))
-        .route(
-            "/api/project/mcp/connections",
-            get(connections).post(disconnect),
-        )
+        .route("/api/project/mcp/connections", post(disconnect))
         .route("/oauth/introspect", post(introspect))
         .route("/oauth/revoke", post(revoke))
 }
@@ -560,27 +557,22 @@ async fn revoke(
     Ok(StatusCode::OK.into_response())
 }
 
-async fn connections(
-    State(app): State<App>,
-    Extension(project): Extension<Project>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<Value>>> {
-    let mut tx = project::active(&app, &project).await?;
-    let (user, _) = project::session(&mut tx, &headers, project.id)
-        .await?
-        .ok_or_else(Error::unauthorized)?;
-    let rows=sqlx::query_scalar("SELECT jsonb_build_object('id',g.id,'client',c.name,'resource',r.name,'uri',r.uri,'scopes',g.scopes)
+pub(crate) async fn member_connections(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    user: Uuid,
+) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',g.id,'client',c.name,'resource',r.name,'uri',r.uri,'scopes',g.scopes)
         FROM mcp_grants g JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
         JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
         WHERE g.project_id=$1 AND g.user_id=$2 ORDER BY c.name,r.name,g.id")
-        .bind(project.id).bind(user).fetch_all(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(rows))
+        .bind(project).bind(user).fetch_all(&mut **tx).await?)
 }
 
 #[derive(Deserialize)]
 struct Disconnect {
     id: Uuid,
+    account_id: Uuid,
 }
 
 async fn disconnect(
@@ -593,6 +585,9 @@ async fn disconnect(
     let (user, _) = project::session(&mut tx, &headers, project.id)
         .await?
         .ok_or_else(Error::unauthorized)?;
+    if user != input.account_id {
+        return Err(Error::conflict("mcp_account_changed"));
+    }
     let row = sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND user_id=$2 AND id=$3")
         .bind(project.id)
         .bind(user)

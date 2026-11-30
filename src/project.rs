@@ -321,6 +321,9 @@ async fn account(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let connections = mcp::member_connections(&mut tx, project.id, id).await?;
     tx.commit().await?;
-    Ok(Json(json!({"email":email,"apps":apps})))
+    Ok(Json(
+        json!({"id":id,"email":email,"apps":apps,"connections":connections}),
+    ))
 }

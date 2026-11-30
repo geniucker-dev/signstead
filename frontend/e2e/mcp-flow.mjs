@@ -51,9 +51,9 @@ async function call(page,suffix='') {
   },suffix);
 }
 
-async function applyPermission(region,subject) {
+async function applyPermission(region,subject,operation=scope) {
   await region.getByRole('combobox',{name:'Member or group',exact:true}).selectOption({label:subject});
-  await region.getByRole('combobox',{name:'Permission scope',exact:true}).selectOption(scope);
+  await region.getByRole('combobox',{name:'Permission scope',exact:true}).selectOption(operation);
   await region.getByRole('button',{name:'Assign resource permission',exact:true}).click();
 }
 
@@ -68,7 +68,7 @@ async function allow(page) {
   await expect(page.locator('body')).toContainText('"connected":true');
 }
 
-export async function exerciseMcp({owner,browser,email,websiteAccess}) {
+export async function exerciseMcp({owner,browser,email,memberPassword,websiteAccess}) {
   const resourceName='Synthetic Sample';
   owner.setDefaultTimeout(10_000);
   await openProject(owner,'Second');
@@ -147,6 +147,8 @@ export async function exerciseMcp({owner,browser,email,websiteAccess}) {
     expect(await call(browserClient,'?object=unowned')).toMatchObject({status:200,body:{result:{isError:true}}});
     expect((await call(browserClient,'?target=other')).status).toBe(401);
     expect(await browserClient.evaluate(async ()=>(await fetch('/mcp-client/userinfo')).status)).toBe(401);
+    await verifyIntrospectionFailure(browserClient);
+    await verifyAccountSnapshot({browser,region,email,memberPassword});
 
     await direct.getByRole('button',{name:'Remove resource permission',exact:true}).click();
     await expect(direct).toHaveCount(0);
@@ -213,5 +215,106 @@ export async function exerciseMcp({owner,browser,email,websiteAccess}) {
     await owner.getByRole('button',{name:'Projects',exact:true}).click();
   } finally {
     await browserClient.context().close();
+  }
+}
+
+async function verifyIntrospectionFailure(page) {
+  const probe=async variant=>{
+    const response=await (variant===undefined
+      ? fixtureFetch(rp+'/fixture/mcp/introspection',{headers:fixtureHeaders})
+      : fixture('/fixture/mcp/introspection',{case:variant}));
+    expect(response.status).toBe(200);
+    return (await response.json()).executions;
+  };
+  const before=await probe();
+  try {
+    for(const variant of ['active_string','scope_array','issuer_missing','issuer_array','subject_number','client_boolean',
+      'expiry_string','expiry_fraction','bad_audience','token_type_object','array','null','malformed_json']){
+      expect(await probe(variant)).toBe(before);
+      expect(await call(page)).toEqual({status:503,body:{error:'introspection_unavailable'},challenge:null});
+    }
+    await probe('inactive');
+    expect(await call(page)).toMatchObject({status:401,body:{error:'invalid_token'}});
+    await probe('insufficient');
+    expect(await call(page)).toMatchObject({status:403,body:{error:'insufficient_scope'}});
+    expect(await probe()).toBe(before);
+  } finally {
+    await probe('normal');
+  }
+  expect((await call(page)).status).toBe(200);
+  expect(await probe()).toBe(before+1);
+}
+
+async function verifyAccountSnapshot({browser,region,email,memberPassword}) {
+  const otherEmail='group-only@example.test';
+  await applyPermission(region,otherEmail,'sample.summary');
+  await expect(region.getByRole('listitem').filter({hasText:'Member '+otherEmail}).filter({hasText:'sample.summary'})).toBeVisible();
+
+  const context=await browser.newContext();
+  const release=Promise.withResolvers();
+  try {
+    const old=await context.newPage();
+    const swapped=await context.newPage();
+    for(const page of [old,swapped])page.setDefaultTimeout(10_000);
+    async function signIn(page,login,password) {
+      await page.goto(primary+'/login');
+      await page.getByLabel('Email',{exact:true}).fill(login);
+      await page.getByLabel('Password',{exact:true}).fill(password);
+      await page.getByRole('button',{name:'Sign in',exact:true}).click();
+      await expect(page.getByText(login,{exact:true})).toBeVisible();
+    }
+    const snapshot=page=>page.evaluate(async()=> (await fetch('/api/project/account')).json());
+    const aPassword='member recovered password for passkey test again';
+    await signIn(old,email,aPassword);
+    const a=await snapshot(old);
+    expect(a.connections.map(connection=>connection.scopes)).toEqual([['sample.read']]);
+    const started=Promise.withResolvers();
+    const pathname='**/api/project/account';
+    const delay=async route=>{
+      started.resolve();
+      await release.promise;
+      await route.fulfill({json:a});
+    };
+    await old.route(pathname,delay,{times:1});
+    await old.reload({waitUntil:'domcontentloaded'});
+    await started.promise;
+
+    await signIn(swapped,otherEmail,memberPassword);
+    await connect(swapped,'sample.summary');
+    await allow(swapped);
+    await swapped.goto(primary+'/account');
+    const b=await snapshot(swapped);
+    expect(b.connections.map(connection=>connection.scopes)).toEqual([['sample.summary']]);
+    expect(b.id).not.toBe(a.id);
+    release.resolve();
+
+    await expect(old.getByText(email,{exact:true})).toBeVisible();
+    await expect(old.getByText('sample.read',{exact:true})).toBeVisible();
+    await expect(old.getByText('sample.summary',{exact:true})).toHaveCount(0);
+
+    const mutate=(account_id,id)=>swapped.evaluate(async input=>{
+      const {csrf}=await (await fetch('/api/project/csrf')).json();
+      const response=await fetch('/api/project/mcp/connections',{method:'POST',
+        headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(input)});
+      return {status:response.status,body:await response.json()};
+    },{account_id,id});
+    expect(await mutate(a.id,b.connections[0].id)).toEqual({status:409,body:{error:'mcp_account_changed'}});
+    expect((await mutate(b.id,a.connections[0].id)).status).toBe(404);
+
+    await old.getByRole('button',{name:'Disconnect',exact:true}).click();
+    await expect(old.getByRole('status')).toHaveText('The signed-in account changed. Review its connections before making changes.');
+    await expect(old.getByText(otherEmail,{exact:true})).toBeVisible();
+    await expect(old.getByText('sample.summary',{exact:true})).toBeVisible();
+    await expect(old.getByText('sample.read',{exact:true})).toHaveCount(0);
+    expect((await snapshot(old)).connections).toEqual(b.connections);
+    await old.getByRole('button',{name:'Disconnect',exact:true}).click();
+    await expect(old.getByText('No active connections.',{exact:true})).toBeVisible();
+    expect((await snapshot(swapped)).connections).toEqual([]);
+
+    await signIn(swapped,email,aPassword);
+    expect((await snapshot(swapped)).connections).toEqual(a.connections);
+  } finally {
+    release.resolve();
+    await context.close();
   }
 }

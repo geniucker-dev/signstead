@@ -24,6 +24,50 @@ const sessionCookie='__Host-fixture-mcp';
 const flowCookie='__Host-fixture-mcp-flow';
 const basic=(id,secret)=>'Basic '+Buffer.from(id+':'+secret).toString('base64');
 let introspectionAvailable=true;
+let introspectionCase='normal';
+let toolExecutions=0;
+const cases={
+  normal:claim=>claim,
+  active_string:claim=>({...claim,active:'true'}),
+  scope_array:claim=>({...claim,scope:[read]}),
+  issuer_missing:claim=>({...claim,iss:undefined}),
+  issuer_array:claim=>({...claim,iss:[claim.iss]}),
+  subject_number:claim=>({...claim,sub:1}),
+  client_boolean:claim=>({...claim,client_id:true}),
+  expiry_string:claim=>({...claim,exp:String(claim.exp)}),
+  expiry_fraction:claim=>({...claim,exp:claim.exp+0.5}),
+  bad_audience:claim=>({...claim,aud:'not a URI'}),
+  token_type_object:claim=>({...claim,token_type:{name:'Bearer'}}),
+  inactive:()=>({active:false}),
+  insufficient:claim=>({...claim,scope:summary}),
+  array:()=>[true],
+  null:()=>null,
+  malformed_json:()=>JSON.parse('{'),
+};
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const scopeSyntax=/^[A-Za-z0-9.:_-]{1,64}( [A-Za-z0-9.:_-]{1,64})*$/;
+
+function urlIsHttps(value,originOnly=false) {
+  if(typeof value!=='string')return false;
+  try {
+    const url=new URL(value);
+    return url.protocol==='https:'&&!url.username&&!url.password&&!url.hash&&(originOnly?url.origin:url.href)===value;
+  } catch {
+    return false;
+  }
+}
+
+function parseClaim(body) {
+  if(!body||typeof body!=='object'||Array.isArray(body))return null;
+  if(body.active===false)return {active:false};
+  if(body.active!==true||!urlIsHttps(body.iss,true)||!urlIsHttps(body.aud)
+    ||typeof body.sub!=='string'||!uuid.test(body.sub)
+    ||typeof body.client_id!=='string'||!uuid.test(body.client_id)
+    ||typeof body.token_type!=='string'||body.token_type.toLowerCase()!=='bearer'
+    ||!Number.isSafeInteger(body.exp)||body.exp<=0
+    ||typeof body.scope!=='string'||!scopeSyntax.test(body.scope))return null;
+  return body;
+}
 
 async function readJson(req) {
   let data='';
@@ -41,7 +85,8 @@ async function attest(config,access) {
     body:new URLSearchParams({token:access,token_type_hint:'access_token'}),signal:AbortSignal.timeout(1500),
   });
   if (!result.ok) return null;
-  return result.json();
+  const body=await result.json();
+  return parseClaim(cases[introspectionCase](body));
 }
 
 export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
@@ -55,6 +100,17 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
       (config.uri===otherResourceURI && config.issuer===secondary))) return respond(400,{});
     authorities.set(config.uri,config);
     return respond(204,undefined);
+  }
+  if(path==='/fixture/mcp/introspection'){
+    if(!command)return respond(403,{});
+    if(req.method==='POST'){
+      const input=await readJson(req);
+      if(!Object.hasOwn(cases,input.case))return respond(400,{});
+      introspectionCase=input.case;
+    } else if(req.method!=='GET'){
+      return respond(405,{});
+    }
+    return respond(200,{executions:toolExecutions});
   }
   if(path==='/fixture/mcp/online'&&req.method==='POST'){
     if(!command)return respond(403,{});
@@ -87,8 +143,8 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     if(!access)return challenge(401);
     const claim=await attest(config,access).catch(()=>null);
     if(!claim)return respond(503,{error:'introspection_unavailable'});
-    if(!claim.active||claim.iss!==config.issuer||claim.aud!==config.uri||claim.token_type!=='Bearer'
-      ||!claim.sub||!claim.client_id||!Number.isFinite(claim.exp)||claim.exp<=Date.now()/1000) return challenge(401,'invalid_token');
+    if(!claim.active||claim.iss!==config.issuer||claim.aud!==config.uri
+      ||claim.exp<=Date.now()/1000) return challenge(401,'invalid_token');
     const granted=new Set(claim.scope.split(' '));
     if(operation&&!granted.has(operation))return challenge(403,'insufficient_scope');
     const result=value=>respond(200,{jsonrpc:'2.0',id:call.id,result:value});
@@ -103,6 +159,7 @@ export async function mcpFixture(req,res,url,{send,cookie,setCookie,redirect}) {
     if(claim.sub!==config.owner||call.params?.arguments?.sample_id!=='synthetic-1'){
       return result({isError:true,content:[{type:'text',text:'Sample unavailable for this account'}]});
     }
+    toolExecutions++;
     const sample=call.params.name==='read_sample'?{sample_id:'synthetic-1',probability:0.42}:{sample_id:'synthetic-1',summary:'Synthetic sample'};
     return result({content:[{type:'text',text:JSON.stringify(sample)}],structuredContent:sample});
   }
