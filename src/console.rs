@@ -19,7 +19,7 @@ use security::{digest, token};
 
 pub(crate) const COOKIE: &str = "__Host-signstead-console";
 pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candidate_host,
-    domain_external,domain_verified,COALESCE(domain_expires_at>clock_timestamp(),false) AS domain_live,
+    domain_external,domain_operator_bound,domain_verified,COALESCE(domain_expires_at>clock_timestamp(),false) AS domain_live,
     domain_revision,domain_expires_at::text AS domain_deadline FROM projects";
 
 pub fn router() -> Router<App> {

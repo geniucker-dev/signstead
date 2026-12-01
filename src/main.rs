@@ -138,6 +138,7 @@ struct Project {
     host: Option<String>,
     candidate_host: Option<String>,
     domain_external: bool,
+    domain_operator_bound: bool,
     domain_verified: bool,
     domain_live: bool,
     domain_revision: Uuid,
