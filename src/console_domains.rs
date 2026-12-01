@@ -74,7 +74,7 @@ fn binding_host(app: &App, raw: &str) -> Result<String> {
 async fn free_expired(tx: &mut Tx<'_>, host: &str) -> Result<()> {
     sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
-        domain_verified=false,domain_external=false,probe=''
+        domain_verified=false,probe=''
         WHERE host=$1 AND state='draft' AND domain_expires_at<=clock_timestamp()",
     )
     .bind(host)
@@ -100,6 +100,9 @@ async fn create_bound(
     let name = label(&input.name)?;
     let host = binding_host(&app, &input.host)?;
     let id = input.request_id;
+    if id.is_nil() {
+        return Err(Error::bad("invalid_request"));
+    }
     namespace(&mut tx).await?;
     let version = kek::write_version(&mut tx, &app.0.keys).await?;
     let inserted = sqlx::query(
@@ -117,7 +120,8 @@ async fn create_bound(
         activate_domain(&app, &mut tx, actor, id, version, &host, Binding::Operator).await?;
     } else {
         let project = locked_project(&mut tx, id).await?;
-        if !project.domain_operator_bound
+        if project.state != "active"
+            || !project.domain_operator_bound
             || project.name != name
             || project.host.as_deref() != Some(&host)
         {
@@ -403,9 +407,13 @@ async fn release(
         return Err(Error::bad("domain_frozen"));
     }
     check_version(&project, &input)?;
-    let host = project
-        .host
-        .as_deref()
+    let current = project.host.as_deref().or_else(|| {
+        project
+            .domain_external
+            .then_some(project.candidate_host.as_deref())
+            .flatten()
+    });
+    let host = current
         .filter(|host| Some(*host) == input.host.as_deref())
         .ok_or_else(|| Error::conflict("domain_check_changed"))?;
     sqlx::query(
@@ -630,7 +638,8 @@ async fn pause(
     revoke_runtime(&mut tx, id).await?;
     sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),state='suspended',probe='',domain_expires_at=NULL,
-        domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false WHERE id=$1",
+        domain_txt_digest=NULL,domain_txt_envelope=NULL,domain_verified=false,
+        domain_external=domain_external AND NOT domain_operator_bound WHERE id=$1",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -659,6 +668,9 @@ async fn recheck(
     let project = locked_project(&mut tx, id).await?;
     if project.state != "suspended" {
         return Err(Error::bad("domain_not_paused"));
+    }
+    if project.domain_operator_bound {
+        return Err(Error::conflict("domain_check_changed"));
     }
     let host = project.host.as_deref().ok_or_else(Error::internal)?;
     check_begin(&project, &input)?;
@@ -717,7 +729,7 @@ async fn resume_domain(
     let operator = matches!(binding, Binding::Operator);
     let updated = sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),state='active',domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,probe='',
-        domain_operator_bound=domain_operator_bound OR $2,domain_verified=domain_verified AND NOT $2,
+        domain_operator_bound=$2,domain_verified=domain_verified AND NOT $2,
         domain_external=domain_external AND NOT $2
         WHERE id=$1 AND ($2 OR domain_expires_at>clock_timestamp())",
     )
@@ -803,7 +815,10 @@ async fn retire(
     revoke_management_invites(&mut tx, id).await?;
     revoke_runtime(&mut tx, id).await?;
     sqlx::query(
-        "UPDATE projects SET domain_revision=gen_random_uuid(),state='retired',probe='',domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL
+        "UPDATE projects SET domain_revision=gen_random_uuid(),state='retired',probe='',domain_expires_at=NULL,
+        domain_txt_digest=NULL,domain_txt_envelope=NULL,
+        domain_external=domain_external AND NOT domain_operator_bound,
+        domain_verified=domain_verified AND NOT domain_operator_bound
         WHERE id=$1",
     )
     .bind(id)

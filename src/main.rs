@@ -494,7 +494,7 @@ async fn prune(db: PgPool) {
                 SELECT id FROM projects WHERE state='draft' AND domain_expires_at<=clock_timestamp()
                 FOR UPDATE SKIP LOCKED
              ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
-               domain_verified=false,domain_external=false,probe='',domain_revision=gen_random_uuid() FROM claims WHERE p.id=claims.id",
+               domain_verified=false,probe='',domain_revision=gen_random_uuid() FROM claims WHERE p.id=claims.id",
             "DELETE FROM mcp_requests WHERE expires_at<=clock_timestamp()",
             "DELETE FROM mcp_codes WHERE expires_at<=clock_timestamp()",
             "DELETE FROM mcp_tokens WHERE expires_at<=clock_timestamp()",
