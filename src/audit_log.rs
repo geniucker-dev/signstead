@@ -19,6 +19,15 @@ fn safe_target(action: &str, target: &str, project: Option<Uuid>) -> Option<Stri
             Uuid::parse_str(subject).ok()?
         ));
     }
+    if offline_policy_event(action)
+        && let Some((client, resource)) = target.split_once('/')
+    {
+        return Some(format!(
+            "{}/{}",
+            Uuid::parse_str(client).ok()?,
+            Uuid::parse_str(resource).ok()?
+        ));
+    }
     if action == "recovery.runtime_revoked" && target == "instance" {
         return Some(target.into());
     }
@@ -46,6 +55,10 @@ fn safe_target(action: &str, target: &str, project: Option<Uuid>) -> Option<Stri
         .map(|id| id.to_string())
         .collect();
     (!ids.is_empty()).then(|| ids.join("/"))
+}
+
+fn offline_policy_event(action: &str) -> bool {
+    matches!(action, "mcp.offline_allowed" | "mcp.offline_disabled")
 }
 
 #[derive(Clone, Copy)]
@@ -331,11 +344,17 @@ pub(crate) async fn respond_in(
         let redacted: Vec<_> = rows
             .into_iter()
             .map(|row| {
-                json!({
+                let mut event = json!({
                     "id":row.id,"project_id":row.project_id,"action":row.action,"at":row.at,
                     "result":row.result,"correlation_id":row.correlation_id,
                     "actor":row.actor,"actor_kind":row.actor_kind
-                })
+                });
+                if offline_policy_event(&row.action)
+                    && let Some(target) = row.target.filter(|target| target.contains('/'))
+                {
+                    event["target"] = json!(target);
+                }
+                event
             })
             .collect();
         return Ok((

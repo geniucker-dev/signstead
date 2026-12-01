@@ -4,6 +4,7 @@ import { AuditPanel } from './audit';
 import { AdministratorLink, Administrators } from './console_administrators';
 import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
+import type { ClientType } from './applications';
 import { I18nProvider, useI18n } from './i18n/context';
 import { AccountSecurity, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
@@ -23,8 +24,9 @@ type Details = {
   admins: ProjectAdmin[];
   pending_admin_invites: AdminInvite[];
   summary: {
-    application_count: number; member_count: number; active_admin_count: number; group_count: number;
-    applications: { id: string; name: string; enabled: boolean; capabilities: ('oidc' | 'resource')[] }[];
+    application_count: number; resource_count: number; member_count: number; active_admin_count: number; group_count: number;
+    resources: { id: string; name: string; uri: string; enabled: boolean }[];
+    applications: { id: string; name: string; enabled: boolean; client_type: ClientType; capabilities: ('oidc' | 'api')[] }[];
   };
 };
 type Delivery = { attempt: DeliveryAttempt; session: DeliverySession; project: string; name: string; link: AdminLink };
@@ -240,6 +242,17 @@ function Console() {
       return result as T;
     } finally {
       refresh();
+    }
+  }
+
+  async function changeProjectLifecycle(action: string, body: unknown) {
+    setError(undefined);
+    try {
+      await changeProject(action, body);
+    } catch (err) {
+      // Refreshing the project can replace the form before it renders a status conflict.
+      if (!(err instanceof ApiError) || err.message !== 'project_state_changed') throw err;
+      setError(err);
     }
   }
 
@@ -514,7 +527,7 @@ function Console() {
               {project.state === 'draft' && initialFields}
               <DomainPanel key={project.id} project={project}
                 change={changeProject} bindDraft={bindDraft} reserveDraft={reserveDraft}
-                applications={details.summary.applications.map(application => application.name)}
+                integrations={[...details.summary.applications, ...details.summary.resources]}
                 preconfiguredHosts={listing.hosts}
                 record={details.domain_record} recordStatus="ready" refresh={refresh} />
               <section className="card">
@@ -523,7 +536,7 @@ function Console() {
                   {active && <button className="btn btn-secondary btn-sm" type="button" disabled={deliveryBusy || pendingBootstrap}
                     onClick={() => setHandoff('invite')}>{t('inviteProjectAdmin')}</button>}
                 </div>
-                <ul className="item-list">
+                {(details.admins.length > 0 || details.pending_admin_invites.length > 0) && <ul className="item-list">
                   {details.admins.map(admin => <li className="item-row" key={admin.id}>
                     <div className="item-row-main"><div className="item-row-title">{admin.email}
                       <StatusBadge tone={admin.disabled ? 'danger' : 'success'}>{t(admin.disabled ? 'disabled2' : 'active2')}</StatusBadge></div></div>
@@ -537,23 +550,38 @@ function Console() {
                     <Form variant="danger-outline" size="sm" className="form-inline-action" submit={t('revokeInvitation')}
                       action={() => changeProject('/admin-invites/' + invite.id + '/revoke', {})} />
                   </li>)}
-                </ul>
+                </ul>}
               </section>
               <section className="card">
                 <div className="card-header"><h2>{t('accessApplicationSummary')}</h2></div>
                 <div className="card-body">
-                  <div className="stat-grid">
+                  <div className="stat-grid project-stat-grid">
                     {[
-                      [t('applications'), details.summary.application_count], [t('members'), details.summary.member_count],
+                      [t('applications'), details.summary.application_count], [t('apiResources'), details.summary.resource_count], [t('members'), details.summary.member_count],
                       [t('projectAdminDirectory'), details.summary.active_admin_count], [t('groups'), details.summary.group_count],
                     ].map(([label, count]) => <div className="stat-card" key={label}><span className="stat-label">{label}</span><strong className="stat-value">{count}</strong></div>)}
                   </div>
-                  <ul className="item-list">{details.summary.applications.map(application => <li className="item-row" key={application.id}>
-                    <div className="item-row-title">{application.name}
-                      {application.capabilities.map(kind => <span className="tag" key={kind}>{t(kind === 'oidc' ? 'webOIDC' : 'apiMCP')}</span>)}
-                    </div>
-                    <StatusBadge tone={application.enabled ? 'success' : 'neutral'}>{t(application.enabled ? 'enabled' : 'disabled2')}</StatusBadge>
-                  </li>)}</ul>
+                  {details.summary.applications.length > 0 && <>
+                    <h3>{t('applications')}</h3>
+                    <ul className="item-list">{details.summary.applications.map(application => <li className="item-row" key={application.id}>
+                      <div className="item-row-title">{application.name}
+                        {application.capabilities.map(kind => <span className="tag" key={kind}>
+                          {t(kind === 'api' ? 'apiClientBadge' : application.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
+                        </span>)}
+                      </div>
+                      <StatusBadge tone={application.enabled ? 'success' : 'neutral'}>{t(application.enabled ? 'enabled' : 'disabled2')}</StatusBadge>
+                    </li>)}</ul>
+                  </>}
+                  {details.summary.resources.length > 0 && <>
+                    <h3>{t('apiResources')}</h3>
+                    <ul className="item-list">{details.summary.resources.map(resource => <li className="item-row" key={resource.id}>
+                      <div className="item-row-main">
+                        <div className="item-row-title">{resource.name}</div>
+                        <div className="item-row-meta mono">{resource.uri}</div>
+                      </div>
+                      <StatusBadge tone={resource.enabled ? 'success' : 'neutral'}>{t(resource.enabled ? 'enabled' : 'disabled2')}</StatusBadge>
+                    </li>)}</ul>
+                  </>}
                 </div>
               </section>
               {project.state !== 'retired' && (
@@ -579,7 +607,7 @@ function Console() {
                           variant="danger-outline"
                           size="sm"
                           submit={t('pauseLoginDomain')}
-                          action={() => changeProject('/domain/pause', {})}
+                          action={() => changeProjectLifecycle('/domain/pause', {})}
                         >
                           <label className="check-row">
                             <input type="checkbox" required />
@@ -613,8 +641,8 @@ function Console() {
                         }
                         action={() =>
                           project.state === 'draft'
-                            ? changeProject('/draft/cancel', {})
-                            : changeProject('/retire', { expected_state: project.state })
+                            ? changeProjectLifecycle('/draft/cancel', {})
+                            : changeProjectLifecycle('/retire', { expected_state: project.state })
                         }
                       >
                         <label className="check-row">

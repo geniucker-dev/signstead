@@ -26,7 +26,7 @@ async function publish(name,value) {
 }
 
 async function clientFields(page, name) {
-  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await page.locator('.page-header, .empty-state').getByRole('button',{name:'Add application',exact:true}).click();
   await page.getByLabel('Application name').fill(name);
   await page.getByLabel('Redirect URI 1',{exact:true}).fill(rp+'/auth/callback');
   await page.getByLabel('Launch URL (optional)').fill(rp+'/auth/login?project=external');
@@ -362,7 +362,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   }
   await expect(projectAdmin.getByLabel('Client secret')).toHaveCount(0);
   await neverDelivered();
-  await expect(page.getByText('Applications to notify',{exact:true})).toBeVisible();
+  await expect(page.getByText('Applications and API resources to notify',{exact:true})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(external+'/login')).status).toBe(404);
   expect((await fixtureFetch(external+probe)).status).toBe(404);

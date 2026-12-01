@@ -208,7 +208,7 @@ async fn grant(
     let client = input.client_id;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_groups g
-        JOIN clients c USING (project_id) WHERE g.project_id=$1 AND g.id=$2 AND c.id=$3)",
+        JOIN oauth_clients c USING (project_id) WHERE g.project_id=$1 AND g.id=$2 AND c.id=$3 AND c.oidc_enabled)",
     )
     .bind(id)
     .bind(group)

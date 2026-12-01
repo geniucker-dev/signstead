@@ -67,21 +67,27 @@ pub(crate) async fn change(
     if !matches!(input.operation, Operation::RevokePrevious) {
         actor.require_delivery(&headers)?;
     }
-    let (table, kind) = match input.kind {
-        Kind::Website => ("clients", "website"),
-        Kind::McpClient => ("mcp_clients", "mcp-client"),
-        Kind::McpResource => ("mcp_resources", "mcp-resource"),
+    let (table, kind, capability) = match input.kind {
+        Kind::Website => ("oauth_clients", "website", "AND oidc_enabled"),
+        Kind::McpClient => ("oauth_clients", "mcp-client", "AND NOT oidc_enabled"),
+        Kind::McpResource => ("api_resources", "mcp-resource", ""),
     };
-    let (revision, has_previous, overlapping): (Uuid, bool, bool) = sqlx::query_as(&format!(
-        "SELECT COALESCE(secret_revision,id),previous_secret_digest IS NOT NULL,
-         COALESCE(previous_secret_expires_at > clock_timestamp(),false)
-         FROM {table} WHERE project_id=$1 AND id=$2 AND secret_digest IS NOT NULL"
-    ))
-    .bind(project)
-    .bind(input.id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(Error::missing)?;
+    let method_column = if matches!(input.kind, Kind::McpResource) {
+        "NULL::text"
+    } else {
+        "token_auth_method"
+    };
+    let (revision, has_previous, overlapping, method): (Uuid, bool, bool, Option<String>) =
+        sqlx::query_as(&format!(
+            "SELECT COALESCE(secret_revision,id),previous_secret_digest IS NOT NULL,
+         COALESCE(previous_secret_expires_at > clock_timestamp(),false),{method_column}
+         FROM {table} WHERE project_id=$1 AND id=$2 AND secret_digest IS NOT NULL {capability}"
+        ))
+        .bind(project)
+        .bind(input.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(Error::missing)?;
     if revision != input.revision {
         return Err(Error::conflict("secret_rotation_changed"));
     }
@@ -143,7 +149,8 @@ pub(crate) async fn change(
     .await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"id":input.id,"secret":secret,"kind":kind,"previous_secret_expires_at":deadline}),
+        json!({"id":input.id,"secret":secret,"kind":kind,"previous_secret_expires_at":deadline,
+            "token_endpoint_auth_method":method}),
     )
     .into_response())
 }

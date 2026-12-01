@@ -164,11 +164,11 @@ async function register(page, issuer, loginUri, {
 } = {}) {
   await page.bringToFront();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
-  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await page.locator('.page-header, .empty-state').getByRole('button',{name:'Add application',exact:true}).click();
   await page.getByLabel('Application name').fill(name);
   await page.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
   await page.getByLabel('Launch URL (optional)').fill(loginUri);
-  await page.getByText('Advanced OIDC settings',{exact:true}).click();
+  await page.getByText('Advanced settings',{exact:true}).click();
   await page.getByRole('radio',{name:authMethod,exact:true}).click();
   if (authMethod === 'client_secret_post') {
     const exception = page.getByRole('checkbox',{name:/Allow legacy clients to omit PKCE/});
@@ -679,12 +679,12 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await tokenExchange(primary,legacy,protectedCode,'x'.repeat(43))).status).toBe(400);
   expect((await tokenExchange(primary,legacy,protectedCode,protectedRequest.verifier)).status).toBe(200);
 
-  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await page.locator('.page-header, .empty-state').getByRole('button',{name:'Add application',exact:true}).click();
   await expect(page.getByLabel('Application name')).toHaveValue('');
   await expect(page.getByLabel('Redirect URI 1',{exact:true})).toHaveValue('');
   await expect(page.getByLabel('Launch URL (optional)')).toHaveValue('');
   await expect(page.getByRole('radio',{name:'Skip consent (First-party)',exact:true})).toBeChecked();
-  await page.getByText('Advanced OIDC settings',{exact:true}).click();
+  await page.getByText('Advanced settings',{exact:true}).click();
   await expect(page.getByRole('radio',{name:'client_secret_basic',exact:true})).toBeChecked();
   await expect(page.getByRole('checkbox',{name:/Allow legacy clients to omit PKCE/})).toHaveCount(0);
   await page.getByRole('dialog',{name:'Add application'}).getByRole('button',{name:'Cancel',exact:true}).click();

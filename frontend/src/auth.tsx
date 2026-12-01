@@ -49,7 +49,7 @@ type Account = {
   role: 'member' | 'admin';
   current_session_id: string;
   profile: Profile;
-  apps: { id: string; name: string; launch_url: string }[];
+  apps: { id: string; name: string; launch_url: string; kind: 'website' | 'resource' }[];
   connections: McpConnection[];
 };
 
@@ -312,7 +312,7 @@ function Auth() {
                   {member.apps.length > 0 ? (
                     <div className="app-grid">
                       {member.apps.map(app => (
-                        <a className="app-tile" key={app.id} href={app.launch_url}>
+                        <a className="app-tile" key={app.kind + app.id} href={app.launch_url}>
                           <span className="app-tile-icon" aria-hidden="true">
                             {appMonogram(app.name)}
                           </span>

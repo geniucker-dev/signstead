@@ -17,7 +17,7 @@ import {
 } from './shared';
 import { hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { usePendingAuthorization } from './pending-authorization';
-import type { ApplicationScope } from './applications';
+import type { ApplicationScope, ClientType } from './applications';
 
 const projectApi = '/api/project';
 type Consent = {
@@ -274,6 +274,7 @@ export function McpConsent() {
 
 export type McpConnection = {
   kind: 'website' | 'resource';
+  client_type?: ClientType;
   id: string;
   client: string;
   resource?: string;
@@ -331,7 +332,7 @@ export function McpConnections({
                 )}
               </div>
               <div className="item-row-meta">
-                {connection.kind === 'website' ? <span>{t('webOIDC')}</span> : (
+                {connection.kind === 'website' ? <span>{t(connection.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}</span> : (
                   <><span>{connection.resource}</span><code>{connection.uri}</code></>
                 )}
                 <span>·</span>

@@ -10,7 +10,7 @@ const websiteCallback=rp+'/auth/callback';
 const websiteLogin=rp+'/auth/login';
 const names={website:'Local OIDC site', post:'Local POST site', client:'Local MCP client', resource:'Local MCP resource'};
 const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
-const tables=['clients','mcp_clients','mcp_resources'];
+const tables=['oauth_clients','api_resources'];
 
 function sql(statement) {
   const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,
@@ -83,15 +83,11 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     }
     await ok(page,base+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject,allow:true});
 
-    // Reconstruct the v14 schema with populated credential rows, then apply the
-    // new SQLx migration at startup. Check the original digests and credentials.
+    // Credentials in the unified tables remain usable after a restart.
     const snapshot=()=>tables.map(table=>sql(`SELECT id,encode(secret_digest,'hex') FROM ${table} ORDER BY id`));
     const before=snapshot();
-    sql(tables.map(table=>`ALTER TABLE ${table} DROP COLUMN secret_revision,
-      DROP COLUMN previous_secret_digest, DROP COLUMN previous_secret_expires_at`).join(';')+
-      '; DELETE FROM _sqlx_migrations WHERE version=15');
     expect((await fixture('/fixture/restart?keep-hosts=1')).status).toBe(200);
-    expect(sql('SELECT success FROM _sqlx_migrations WHERE version=15')).toBe('t');
+    expect(sql('SELECT success FROM _sqlx_migrations WHERE version=26')).toBe('t');
     expect(snapshot()).toEqual(before);
     const details=()=>ok(page,base+'/workspace');
     const initial=await details();
@@ -163,8 +159,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect(await unsupported(primary,post,'client_secret_post')).toEqual(validClient);
 
     await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
-    const resourcePanel=page.getByRole('region',{name:names.resource,exact:true});
-    const clientRow=resourcePanel.locator('.surface-inset').filter({has:page.getByRole('heading',{name:names.client,exact:true})});
+    const clientRow=page.getByRole('region',{name:names.client,exact:true}).locator(':scope > .card-body');
     const rotateFromConsole=async (panel,secretLabel,id)=>{
       await panel.locator(':scope > details > summary').filter({hasText:'Rotate secret'}).click();
       await panel.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
@@ -176,6 +171,8 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
       return {id,secret};
     };
     const freshClient=await rotateFromConsole(clientRow,'MCP client secret',client.id);
+    await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
+    const resourcePanel=page.getByRole('region',{name:names.resource,exact:true});
     const freshResource=await rotateFromConsole(resourcePanel.locator(':scope > .card-body'),'Resource secret',resource.id);
     const introspect=(cred)=>oauth(primary,'introspect',cred,{token:'invalid'});
     const revoke=(cred)=>oauth(primary,'revoke',cred,{token:'invalid'});
@@ -206,6 +203,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect((await api(page,base+'/secrets',{...replace,operation:'revoke_previous'})).status).toBe(409);
 
     const clientRevoke=request('mcp-client',active.mcp.clients[0],'revoke_previous');
+    await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
     await clientRow.getByRole('checkbox',{name:'Stop accepting the previous secret immediately.'}).check();
     await clientRow.getByRole('button',{name:'Revoke previous secret',exact:true}).click();
     await expect(clientRow.locator('summary').filter({hasText:'Rotate secret'})).toBeVisible();
@@ -215,7 +213,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect(await revoke(freshClient)).toEqual([200,null]);
     expect(await refresh()).toBe(200);
 
-    for(const [table,row] of [['clients',main],['clients',post],['mcp_resources',resource]]){
+    for(const [table,row] of [['oauth_clients',main],['oauth_clients',post],['api_resources',resource]]){
       sql(`UPDATE ${table} SET previous_secret_expires_at=clock_timestamp()-interval '1 second' WHERE id='${row.id}'`);
     }
     expect(await unsupported(primary,main)).toEqual(invalidClient);
@@ -238,7 +236,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     const confirmedResource=await verifyRotationConfirmation({page,browser,base,main,client,resource,introspect});
     const latest=await details();
 
-    sql(`UPDATE mcp_resources SET previous_secret_expires_at=clock_timestamp()-interval '1 second' WHERE id='${resource.id}'`);
+    sql(`UPDATE api_resources SET previous_secret_expires_at=clock_timestamp()-interval '1 second' WHERE id='${resource.id}'`);
     const rotatedAgain=await ok(page,base+'/secrets',request('mcp-resource',latest.mcp.resources[0]));
     expect(await introspect(rotatedAgain)).toEqual([200,{active:false}]);
     expect(await introspect(confirmedResource)).toEqual([200,{active:false}]);
@@ -262,12 +260,8 @@ async function verifyRotationConfirmation({page,browser,base,main,client,resourc
   const confirmReplace=/Invalidate the new secret just issued/;
   const conflict=peer.locator('main > [role="alert"]').filter({hasText:'The rotation state changed.'});
   const targetRow=(current,kind)=>{
-    if(kind==='website') return current.locator('section.card').filter({
-      has:current.getByRole('heading',{name:names.website,exact:true}),
-    }).locator(':scope > .card-body');
-    const region=current.getByRole('region',{name:names.resource,exact:true});
-    if(kind==='mcp-resource') return region.locator(':scope > .card-body');
-    return region.locator('.surface-inset').filter({has:current.getByRole('heading',{name:names.client,exact:true})});
+    const name=kind==='website'?names.website:kind==='mcp-resource'?names.resource:names.client;
+    return current.getByRole('region',{name,exact:true}).locator(':scope > .card-body');
   };
   function controls(current,kind) {
     const root=targetRow(current,kind);
@@ -296,7 +290,7 @@ async function verifyRotationConfirmation({page,browser,base,main,client,resourc
       ['mcp-client',client,'MCP client secret',credential=>unsupported(primary,credential),validClient],
       ['mcp-resource',resource,'Resource secret',introspect,[200,{active:false}]],
     ]){
-      const section=/^Applications/;
+      const section=kind==='mcp-resource'?'API Resources':'Applications';
       for(const current of [page,peer]) await current.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:section}).click();
       const a=controls(page,kind);
       const b=controls(peer,kind);

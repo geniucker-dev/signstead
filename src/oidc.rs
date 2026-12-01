@@ -79,10 +79,10 @@ async fn oauth_metadata(
 ) -> Result<Response> {
     let mut tx = project::active(&app, &project).await?;
     let offline: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM mcp_clients c JOIN mcp_resources r
-            ON (r.project_id,r.id)=(c.project_id,c.resource_id)
-            JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-            WHERE c.project_id=$1 AND c.enabled AND c.allow_offline AND a.enabled)",
+        "SELECT EXISTS (SELECT 1 FROM client_resource_access a
+            JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
+            JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
+            WHERE a.project_id=$1 AND a.allow_offline AND c.enabled AND r.enabled)",
     )
     .bind(project.id)
     .fetch_one(&mut *tx)
@@ -266,7 +266,8 @@ pub(crate) fn pkce(value: &str) -> bool {
 }
 
 #[derive(sqlx::FromRow)]
-struct Website {
+struct AuthorizationClient {
+    oidc_enabled: bool,
     name: String,
     enabled: bool,
     allow_no_pkce: bool,
@@ -274,16 +275,15 @@ struct Website {
     client_type: String,
 }
 
-async fn website(
+async fn registered_client(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,
     uri: &str,
-) -> Result<Option<Website>> {
-    let configured: Option<Website> = sqlx::query_as(
-        "SELECT a.name,a.enabled,c.allow_no_pkce,c.consent_mode,c.client_type
-         FROM clients c JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
-         WHERE c.project_id=$1 AND c.id=$2",
+) -> Result<Option<AuthorizationClient>> {
+    let configured: Option<AuthorizationClient> = sqlx::query_as(
+        "SELECT name,enabled,allow_no_pkce,consent_mode,client_type,oidc_enabled
+         FROM oauth_clients WHERE project_id=$1 AND id=$2",
     )
     .bind(project)
     .bind(client)
@@ -292,7 +292,6 @@ async fn website(
     if let Some(website) = configured {
         if redirect_uris::matches(
             tx,
-            redirect_uris::Kind::Website,
             project,
             client,
             website.client_type == "native_public",
@@ -306,11 +305,22 @@ async fn website(
     Ok(None)
 }
 
+async fn website(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    uri: &str,
+) -> Result<Option<AuthorizationClient>> {
+    Ok(registered_client(tx, project, client, uri)
+        .await?
+        .filter(|client| client.oidc_enabled))
+}
+
 async fn needs_consent(
     tx: &mut Tx<'_>,
     project: Uuid,
     request: &Authorization,
-    website: &Website,
+    website: &AuthorizationClient,
     user: Uuid,
 ) -> Result<bool> {
     if request.prompts("consent") {
@@ -356,31 +366,9 @@ async fn authorize(
         return Ok(invalid_route());
     };
     let mut tx = project::active(&app, &project).await?;
-    let website = website(&mut tx, project.id, client, redirect_uri).await?;
-    if website.is_none() {
-        let native: Option<bool> = sqlx::query_scalar(
-            "SELECT client_type='native_public' FROM mcp_clients WHERE project_id=$1 AND id=$2",
-        )
-        .bind(project.id)
-        .bind(client)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(native) = native else {
-            return Ok(invalid_route());
-        };
-        if !redirect_uris::matches(
-            &mut tx,
-            redirect_uris::Kind::ResourceClient,
-            project.id,
-            client,
-            native,
-            redirect_uri,
-        )
-        .await?
-        {
-            return Ok(invalid_route());
-        }
-    }
+    let Some(website) = registered_client(&mut tx, project.id, client, redirect_uri).await? else {
+        return Ok(invalid_route());
+    };
     let mut names = HashSet::new();
     if params.iter().any(|(key, _)| !names.insert(key.as_ref())) {
         return authorization_redirect(
@@ -395,9 +383,18 @@ async fn authorize(
         .iter()
         .map(|(key, value)| (key.to_string(), json!(value)))
         .collect();
-    let Some(website) = website else {
-        return mcp::authorize(&app, &project, tx, client, redirect_uri, fields).await;
-    };
+    if fields.contains_key("resource") || !website.oidc_enabled {
+        return mcp::authorize(
+            &app,
+            &project,
+            tx,
+            client,
+            website.enabled,
+            redirect_uri,
+            fields,
+        )
+        .await;
+    }
     let Ok(input) = serde_json::from_value::<Authorization>(Value::Object(fields)) else {
         return authorization_redirect(
             redirect_uri,
@@ -989,6 +986,35 @@ pub(crate) fn endpoint_credential(
     )))
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct AuthenticatedClient {
+    #[sqlx(flatten)]
+    secrets: secret_rotation::SecretDigests,
+    allow_no_pkce: bool,
+    pub(crate) enabled: bool,
+    oidc_enabled: bool,
+}
+
+pub(crate) async fn authenticate_client(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    secret: Option<&str>,
+    method: &str,
+) -> Result<Option<AuthenticatedClient>> {
+    let configured: Option<AuthenticatedClient> = sqlx::query_as(
+        "SELECT secret_digest, CASE WHEN previous_secret_expires_at>clock_timestamp()
+            THEN previous_secret_digest END AS previous_secret_digest, allow_no_pkce,enabled,oidc_enabled
+         FROM oauth_clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
+    )
+    .bind(project)
+    .bind(client)
+    .bind(method)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(configured.filter(|configured| configured.secrets.authenticates(secret)))
+}
+
 async fn exchange(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -1009,34 +1035,27 @@ async fn exchange(
     } else {
         project::active(&app, &project).await?
     };
-    #[derive(sqlx::FromRow)]
-    struct WebsiteCredential {
-        #[sqlx(flatten)]
-        secrets: secret_rotation::SecretDigests,
-        allow_no_pkce: bool,
-        enabled: bool,
-    }
-    let expected: Option<WebsiteCredential> = sqlx::query_as(
-        "SELECT secret_digest,
-        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
-        allow_no_pkce,a.enabled FROM clients c
-        JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
-        WHERE c.project_id=$1 AND c.id=$2 AND c.token_auth_method=$3",
-    ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
-    let Some(WebsiteCredential {
-        secrets,
-        allow_no_pkce,
-        enabled,
-    }) = expected
+    let Some(configured) =
+        authenticate_client(&mut tx, project.id, client, secret.as_deref(), method).await?
     else {
-        return mcp::exchange(&project, tx, client, secret.as_deref(), method, &input).await;
-    };
-    if input.resource.is_some() {
-        return Err(Error::bad("invalid_request"));
-    }
-    if !secrets.authenticates(secret.as_deref()) {
         return Ok(invalid_client());
+    };
+    if input.resource.is_some() || input.grant_type == "refresh_token" || !configured.oidc_enabled {
+        return mcp::exchange(
+            &project,
+            tx,
+            client,
+            configured.enabled,
+            method == "none",
+            &input,
+        )
+        .await;
     }
+    let AuthenticatedClient {
+        enabled,
+        allow_no_pkce,
+        ..
+    } = configured;
     if input.grant_type != "authorization_code" {
         return Err(Error::bad("unsupported_grant_type"));
     }
@@ -1079,15 +1098,7 @@ async fn exchange(
     if !enabled
         || redirect != request.redirect_uri
         || !valid_verifier
-        || !redirect_uris::matches(
-            &mut tx,
-            redirect_uris::Kind::Website,
-            project.id,
-            client,
-            method == "none",
-            redirect,
-        )
-        .await?
+        || !redirect_uris::matches(&mut tx, project.id, client, method == "none", redirect).await?
         || !website_access::assigned(&mut tx, project.id, client, user).await?
     {
         return Err(invalid());
@@ -1180,10 +1191,8 @@ async fn userinfo(
         "SELECT t.user_id,t.scope,u.email,u.display_name,u.username FROM access_tokens t
         JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
         JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
-        JOIN clients c ON (c.project_id,c.id)=(t.project_id,t.client_id)
-        JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
-
-        WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp() AND a.enabled
+        JOIN oauth_clients c ON (c.project_id,c.id)=(t.project_id,t.client_id)
+        WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp() AND c.enabled AND c.oidc_enabled
         AND EXISTS (SELECT 1 FROM website_access_sources w
             WHERE (w.project_id,w.client_id,w.user_id)=(t.project_id,t.client_id,t.user_id))
         AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'",

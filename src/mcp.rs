@@ -55,15 +55,17 @@ async fn eligible(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,
+    resource: Uuid,
     user: Uuid,
     requested: &[String],
 ) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT scope FROM mcp_eligible_scopes WHERE project_id=$1 AND client_id=$2
-        AND user_id=$3 AND scope=ANY($4) ORDER BY scope COLLATE \"C\"",
+        AND resource_id=$3 AND user_id=$4 AND scope=ANY($5) ORDER BY scope COLLATE \"C\"",
     )
     .bind(project)
     .bind(client)
+    .bind(resource)
     .bind(user)
     .bind(requested)
     .fetch_all(&mut **tx)
@@ -76,7 +78,7 @@ pub(crate) async fn narrow(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
     sqlx::query(
         "UPDATE mcp_grants g SET scopes=ARRAY(SELECT e.scope FROM mcp_eligible_scopes e
         WHERE (e.project_id,e.client_id,e.user_id)=(g.project_id,g.client_id,g.user_id)
-        AND e.scope=ANY(g.scopes) ORDER BY e.scope COLLATE \"C\") WHERE g.project_id=$1",
+        AND e.resource_id=g.resource_id AND e.scope=ANY(g.scopes) ORDER BY e.scope COLLATE \"C\") WHERE g.project_id=$1",
     )
     .bind(project)
     .execute(&mut **tx)
@@ -96,14 +98,13 @@ pub(crate) async fn invalidate_narrowed_requests(
     client: Option<Uuid>,
 ) -> Result<()> {
     sqlx::query(
-        "DELETE FROM mcp_requests q USING mcp_clients c
-        WHERE (q.project_id,q.client_id)=(c.project_id,c.id)
-          AND c.project_id=$1 AND c.resource_id=$2 AND ($3::uuid IS NULL OR c.id=$3)
+        "DELETE FROM mcp_requests q
+        WHERE q.project_id=$1 AND q.resource_id=$2 AND ($3::uuid IS NULL OR q.client_id=$3)
           AND EXISTS (
               SELECT FROM jsonb_array_elements_text(q.request->'scopes') AS requested(scope)
               WHERE NOT EXISTS (
-                  SELECT FROM mcp_client_scopes s
-                  WHERE (s.project_id,s.client_id,s.scope)=(q.project_id,q.client_id,requested.scope)
+                  SELECT FROM client_resource_scopes s
+                  WHERE (s.project_id,s.client_id,s.resource_id,s.scope)=(q.project_id,q.client_id,q.resource_id,requested.scope)
               )
           )",
     )
@@ -119,36 +120,50 @@ fn browser_cookie(id: &str) -> String {
     format!("__Host-signstead-mcp-{id}")
 }
 
+async fn target(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    uri: Option<&str>,
+) -> Result<Option<(Uuid, String, bool, bool)>> {
+    let Some(uri) = uri else { return Ok(None) };
+    Ok(sqlx::query_as(
+        "SELECT r.id,r.uri,r.enabled,a.allow_offline FROM api_resources r
+         JOIN client_resource_access a ON (a.project_id,a.resource_id)=(r.project_id,r.id)
+         WHERE r.project_id=$1 AND a.client_id=$2 AND r.uri COLLATE \"C\"=$3",
+    )
+    .bind(project)
+    .bind(client)
+    .bind(uri)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 pub(crate) async fn authorize(
     app: &App,
     project: &Project,
     mut tx: Tx<'_>,
     client: Uuid,
+    enabled: bool,
     redirect: &str,
     fields: serde_json::Map<String, Value>,
 ) -> Result<Response> {
     let field = |key| fields.get(key).and_then(Value::as_str);
     let state = field("state");
     let reply = |error| oidc::authorization_redirect(redirect, state, project, "error", error);
-    let row: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
-        "SELECT r.id,r.uri,c.enabled AND a.enabled,c.allow_offline FROM mcp_clients c
-        JOIN mcp_resources r ON (r.project_id,r.id)=(c.project_id,c.resource_id)
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        WHERE c.project_id=$1 AND c.id=$2",
-    )
-    .bind(project.id)
-    .bind(client)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (resource_id, uri, enabled, allow_offline) = row.ok_or_else(Error::internal)?;
     if !enabled {
         return reply("unauthorized_client");
     }
     if field("response_type") != Some("code") {
         return reply("unsupported_response_type");
     }
-    if field("resource") != Some(uri.as_str()) {
+    let Some((resource_id, uri, resource_enabled, allow_offline)) =
+        target(&mut tx, project.id, client, field("resource")).await?
+    else {
         return reply("invalid_target");
+    };
+    if !resource_enabled {
+        return reply("unauthorized_client");
     }
     let (Some(state), Some(challenge)) = (
         state.filter(|s| !s.is_empty() && s.len() <= 1024),
@@ -194,7 +209,7 @@ pub(crate) async fn authorize(
         return reply("invalid_scope");
     };
     let permitted: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mcp_client_scopes WHERE project_id=$1
+        "SELECT count(*) FROM client_resource_scopes WHERE project_id=$1
         AND client_id=$2 AND resource_id=$3 AND scope=ANY($4)",
     )
     .bind(project.id)
@@ -225,8 +240,8 @@ pub(crate) async fn authorize(
         scopes,
         offline_requested,
     };
-    sqlx::query("INSERT INTO mcp_requests (project_id,digest,browser_digest,client_id,request) VALUES ($1,$2,$3,$4,$5)")
-        .bind(project.id).bind(digest(&id)).bind(digest(&browser)).bind(client).bind(Stored(request))
+    sqlx::query("INSERT INTO mcp_requests (project_id,digest,browser_digest,client_id,resource_id,request) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(project.id).bind(digest(&id)).bind(digest(&browser)).bind(client).bind(resource_id).bind(Stored(request))
         .execute(&mut *tx).await?;
     tx.commit().await?;
     let mut response = Redirect::to(&format!(
@@ -271,17 +286,16 @@ async fn pending(
         return Err(invalid());
     }
     let proof = security::cookie(headers, &browser_cookie(id)).ok_or_else(invalid)?;
-    let row: RequestRow=sqlx::query_as("SELECT q.client_id,c.resource_id,c.name AS client_name,a.name AS resource_name,
-        c.client_type='native_public' AS native,r.uri,c.enabled AND a.enabled AS enabled,c.allow_offline,q.request
-        FROM mcp_requests q JOIN mcp_clients c ON (c.project_id,c.id)=(q.project_id,q.client_id)
-        JOIN mcp_resources r ON (r.project_id,r.id)=(c.project_id,c.resource_id)
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
+    let row: RequestRow=sqlx::query_as("SELECT q.client_id,q.resource_id,c.name AS client_name,r.name AS resource_name,
+        c.client_type='native_public' AS native,r.uri,c.enabled AND r.enabled AS enabled,a.allow_offline,q.request
+        FROM mcp_requests q JOIN oauth_clients c ON (c.project_id,c.id)=(q.project_id,q.client_id)
+        JOIN api_resources r ON (r.project_id,r.id)=(q.project_id,q.resource_id)
+        JOIN client_resource_access a ON (a.project_id,a.client_id,a.resource_id)=(q.project_id,q.client_id,q.resource_id)
         WHERE q.project_id=$1 AND q.digest=$2 AND q.browser_digest=$3 AND q.expires_at>clock_timestamp()
         FOR UPDATE OF q").bind(project).bind(digest(id)).bind(digest(&proof)).fetch_optional(&mut **tx).await?.ok_or_else(invalid)?;
     if row.uri != row.request.0.resource
         || !redirect_uris::matches(
             tx,
-            redirect_uris::Kind::ResourceClient,
             project,
             row.client_id,
             row.native,
@@ -319,6 +333,7 @@ async fn context(
             &mut tx,
             project.id,
             row.client_id,
+            row.resource_id,
             user,
             &row.request.0.scopes,
         )
@@ -367,7 +382,15 @@ async fn decide(
     let actor = session.as_ref().map(|(user, _)| *user);
     let result = if let Some((user, session)) = session.filter(|_| input.allow) {
         if !row.enabled
-            || eligible(&mut tx, project.id, row.client_id, user, &request.scopes).await?
+            || eligible(
+                &mut tx,
+                project.id,
+                row.client_id,
+                row.resource_id,
+                user,
+                &request.scopes,
+            )
+            .await?
                 != request.scopes
         {
             request.reply(&project, "error", "access_denied")?
@@ -482,50 +505,22 @@ pub(crate) async fn exchange(
     project: &Project,
     mut tx: Tx<'_>,
     client: Uuid,
-    secret: Option<&str>,
-    method: &str,
+    enabled: bool,
+    native: bool,
     input: &oidc::Exchange,
 ) -> Result<Response> {
-    #[derive(sqlx::FromRow)]
-    struct ClientCredential {
-        #[sqlx(flatten)]
-        secrets: secret_rotation::SecretDigests,
-        resource_id: Uuid,
-        uri: String,
-        enabled: bool,
-        allow_offline: bool,
-    }
-    let Some(ClientCredential { secrets, resource_id, uri, enabled, allow_offline }) =
-        sqlx::query_as(
-            "SELECT c.secret_digest,
-        CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_digest END AS previous_secret_digest,
-        r.id AS resource_id,r.uri,c.enabled AND a.enabled AS enabled,c.allow_offline FROM mcp_clients c
-        JOIN mcp_resources r ON (c.project_id,c.resource_id)=(r.project_id,r.id)
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        WHERE c.project_id=$1 AND c.id=$2 AND c.token_auth_method=$3",
-        )
-        .bind(project.id)
-        .bind(client)
-        .bind(method)
-        .fetch_optional(&mut *tx)
-        .await?
-    else {
-        return Ok(oidc::invalid_client());
-    };
-    if !secrets.authenticates(secret) {
-        return Ok(oidc::invalid_client());
-    }
     if !matches!(
         input.grant_type.as_str(),
         "authorization_code" | "refresh_token"
     ) {
         return Err(Error::bad("unsupported_grant_type"));
     }
-    if input.resource.as_deref() != Some(uri.as_str()) {
-        return Err(Error::bad("invalid_target"));
-    }
+    let (resource_id, uri, resource_enabled, allow_offline) =
+        target(&mut tx, project.id, client, input.resource.as_deref())
+            .await?
+            .ok_or_else(|| Error::bad("invalid_target"))?;
     let invalid = || Error::bad("invalid_grant");
-    if !enabled {
+    if !enabled || !resource_enabled {
         return Err(invalid());
     }
     if input.grant_type == "refresh_token" {
@@ -561,22 +556,23 @@ pub(crate) async fn exchange(
         .bind(project.id).bind(&proof).bind(client).bind(resource_id)
         .fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     if request.redirect_uri != redirect
-        || !redirect_uris::matches(
-            &mut tx,
-            redirect_uris::Kind::ResourceClient,
-            project.id,
-            client,
-            method == "none",
-            redirect,
-        )
-        .await?
+        || !redirect_uris::matches(&mut tx, project.id, client, native, redirect).await?
         || request.resource != uri
         || !security::equal(
             request.challenge.as_bytes(),
             security::encode(&digest(verifier)).as_bytes(),
         )
         || !request.scopes.iter().all(|scope| approved.contains(scope))
-        || eligible(&mut tx, project.id, client, user, &request.scopes).await? != request.scopes
+        || eligible(
+            &mut tx,
+            project.id,
+            client,
+            resource_id,
+            user,
+            &request.scopes,
+        )
+        .await?
+            != request.scopes
     {
         return Err(invalid());
     }
@@ -670,8 +666,7 @@ async fn introspect(
     let registered: Option<ResourceCredential> = sqlx::query_as(
         "SELECT secret_digest,
         CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
-        a.enabled FROM mcp_resources r JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        WHERE r.project_id=$1 AND r.id=$2",
+        enabled FROM api_resources WHERE project_id=$1 AND id=$2",
     )
     .bind(project.id)
     .bind(resource)
@@ -689,15 +684,22 @@ async fn introspect(
     let row:Option<LiveToken>=sqlx::query_as("SELECT g.user_id,g.client_id,r.uri,
         floor(extract(epoch FROM t.expires_at))::bigint AS exp,t.scopes AS issued,g.scopes AS approved
         FROM mcp_tokens t JOIN mcp_grants g ON (t.project_id,t.grant_id)=(g.project_id,g.id)
-        JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
-        WHERE t.project_id=$1 AND t.digest=$2 AND g.resource_id=$3 AND c.enabled AND a.enabled AND t.expires_at>clock_timestamp()")
+        JOIN api_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
+        JOIN oauth_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
+        WHERE t.project_id=$1 AND t.digest=$2 AND g.resource_id=$3 AND c.enabled AND r.enabled AND t.expires_at>clock_timestamp()")
         .bind(project.id).bind(digest(&input.token)).bind(resource).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
         return Ok(inactive());
     };
-    let current = eligible(&mut tx, project.id, row.client_id, row.user_id, &row.issued).await?;
+    let current = eligible(
+        &mut tx,
+        project.id,
+        row.client_id,
+        resource,
+        row.user_id,
+        &row.issued,
+    )
+    .await?;
     let scopes = current
         .into_iter()
         .filter(|scope| row.approved.contains(scope))
@@ -736,37 +738,19 @@ async fn revoke(
         return Ok(oidc::invalid_client());
     };
     let mut tx = project::changing_session(&app, &project).await?;
-    for (table, website) in [("clients", true), ("mcp_clients", false)] {
-        let expected: Option<secret_rotation::SecretDigests> = sqlx::query_as(&format!(
-            "SELECT secret_digest,CASE WHEN previous_secret_expires_at>clock_timestamp()
-             THEN previous_secret_digest END AS previous_secret_digest
-             FROM {table} WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
-        ))
+    if oidc::authenticate_client(&mut tx, project.id, client, secret.as_deref(), method)
+        .await?
+        .is_none()
+    {
+        return Ok(oidc::invalid_client());
+    }
+    sqlx::query("DELETE FROM access_tokens WHERE project_id=$1 AND client_id=$2 AND digest=$3")
         .bind(project.id)
         .bind(client)
-        .bind(method)
-        .fetch_optional(&mut *tx)
+        .bind(digest(&input.token))
+        .execute(&mut *tx)
         .await?;
-        if let Some(expected) = expected {
-            if !expected.authenticates(secret.as_deref()) {
-                return Ok(oidc::invalid_client());
-            }
-            if website {
-                sqlx::query(
-                    "DELETE FROM access_tokens WHERE project_id=$1 AND client_id=$2 AND digest=$3",
-                )
-                .bind(project.id)
-                .bind(client)
-                .bind(digest(&input.token))
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                return Ok(StatusCode::OK.into_response());
-            }
-            return revoke_resource_token(tx, project.id, client, &input.token).await;
-        }
-    }
-    Ok(oidc::invalid_client())
+    revoke_resource_token(tx, project.id, client, &input.token).await
 }
 
 async fn revoke_resource_token(
@@ -799,19 +783,18 @@ pub(crate) async fn member_connections(
     project: Uuid,
     user: Uuid,
 ) -> Result<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('kind','resource','id',g.id,'client',c.name,'resource',a.name, 'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at,
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('kind','resource','id',g.id,'client',c.name,'resource',r.name, 'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at,
         'offline_status',CASE WHEN NOT g.offline_approved THEN NULL WHEN f.expires_at IS NOT NULL THEN 'active'
             WHEN EXISTS(SELECT 1 FROM mcp_codes code JOIN project_sessions s
                 ON (s.project_id,s.user_id,s.digest)=(code.project_id,code.user_id,code.session_digest)
                 WHERE (code.project_id,code.grant_id)=(g.project_id,g.id) AND code.expires_at>clock_timestamp()
                 AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days')
             THEN 'pending' ELSE 'ended' END)
-        FROM mcp_grants g JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
-        JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
+        FROM mcp_grants g JOIN oauth_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
+        JOIN api_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
         LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
             AND f.expires_at>clock_timestamp()
-        WHERE g.project_id=$1 AND g.user_id=$2 ORDER BY c.name,a.name,g.id")
+        WHERE g.project_id=$1 AND g.user_id=$2 ORDER BY c.name,r.name,g.id")
         .bind(project).bind(user).fetch_all(&mut **tx).await?)
 }
 
@@ -835,7 +818,7 @@ async fn disconnect(
         return Err(Error::conflict("mcp_account_changed"));
     }
     project::require_recent(&mut tx, &headers, project.id).await?;
-    if !disconnect_grant(&mut tx, project.id, input.id, None, Some(user)).await? {
+    if !disconnect_grant(&mut tx, project.id, input.id, None, Some(user), None).await? {
         return Err(Error::missing());
     }
     audit(
@@ -856,17 +839,19 @@ pub(crate) async fn disconnect_grant(
     grant: Uuid,
     resource: Option<Uuid>,
     user: Option<Uuid>,
+    client: Option<Uuid>,
 ) -> Result<bool> {
     // Pending requests are browser-bound. Grant deletion cascades to issued credentials.
     let removed = sqlx::query(
         "DELETE FROM mcp_grants
         WHERE project_id=$1 AND id=$2 AND ($3::uuid IS NULL OR resource_id=$3)
-        AND ($4::uuid IS NULL OR user_id=$4)",
+        AND ($4::uuid IS NULL OR user_id=$4) AND ($5::uuid IS NULL OR client_id=$5)",
     )
     .bind(project)
     .bind(grant)
     .bind(resource)
     .bind(user)
+    .bind(client)
     .execute(&mut **tx)
     .await?;
     Ok(removed.rows_affected() != 0)

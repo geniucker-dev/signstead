@@ -530,15 +530,18 @@ async fn account(
     .fetch_one(&mut *tx)
     .await?;
     let apps = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('id',a.id,'name',a.name,'launch_url',a.launch_url,'login_uri',a.launch_url)
-        FROM applications a WHERE a.project_id=$1 AND a.enabled AND a.launch_url IS NOT NULL AND (
-            EXISTS (SELECT 1 FROM clients c JOIN website_access_sources w
-                ON (w.project_id,w.client_id)=(c.project_id,c.id)
-                WHERE (c.project_id,c.application_id)=(a.project_id,a.id) AND w.user_id=$2)
-            OR EXISTS (SELECT 1 FROM mcp_resources r JOIN mcp_user_scope_sources w
-                ON (w.project_id,w.resource_id)=(r.project_id,r.id)
-                WHERE (r.project_id,r.application_id)=(a.project_id,a.id) AND w.user_id=$2)
-        ) ORDER BY a.name,a.id",
+        "SELECT jsonb_build_object('id',id,'name',name,'kind',kind,'launch_url',launch_url,'login_uri',launch_url)
+        FROM (
+            SELECT a.id,a.name,a.launch_url,'website' AS kind FROM oauth_clients a
+            WHERE a.project_id=$1 AND a.oidc_enabled AND a.enabled AND a.launch_url IS NOT NULL
+              AND EXISTS (SELECT FROM website_access_sources w
+                  WHERE (w.project_id,w.client_id,w.user_id)=(a.project_id,a.id,$2))
+            UNION ALL
+            SELECT r.id,r.name,r.launch_url,'resource' FROM api_resources r
+            WHERE r.project_id=$1 AND r.enabled AND r.launch_url IS NOT NULL
+              AND EXISTS (SELECT FROM mcp_user_scope_sources s
+                  WHERE (s.project_id,s.resource_id,s.user_id)=(r.project_id,r.id,$2))
+        ) apps ORDER BY name,id,kind",
     )
     .bind(project.id)
     .bind(id)

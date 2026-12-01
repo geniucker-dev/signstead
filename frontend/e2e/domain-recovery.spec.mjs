@@ -1,6 +1,7 @@
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {fixtureFetch,secondary,rp} from './network.mjs';
+import {openInstanceProject} from './console-ui.mjs';
 
 const base='/api/console/projects';
 const probe='/.well-known/signstead-domain-verify';
@@ -116,6 +117,16 @@ test('runtime recovery clears pending domain proofs and keeps domain ownership r
   await page.getByLabel('Confirm password',{exact:true}).fill('Synthetic recovery domain password');
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+
+  sql(`INSERT INTO api_resources (project_id,id,name,uri,revision,secret_digest)
+       SELECT id,gen_random_uuid(),'Protected API for ' || name,'https://api.example.test/' || name,
+              gen_random_uuid(),decode(repeat('00',32),'hex') FROM projects WHERE name IN ('paused','retired')`);
+  for(const name of ['paused','retired']){
+    await openInstanceProject(page,name);
+    const notificationList=page.locator('.surface-inset')
+      .filter({has:page.getByText('Applications and API resources to notify',{exact:true})});
+    await expect(notificationList.getByText('Protected API for '+name,{exact:true})).toBeVisible();
+  }
 
   const project=base+'/'+after.waiting.id;
   expect((await fixtureFetch(secondary+probe)).status).toBe(404);

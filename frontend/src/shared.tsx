@@ -1147,6 +1147,7 @@ export function ModalDialog({
   title,
   description,
   locked = false,
+  wide = false,
 
   footer,
   children,
@@ -1156,6 +1157,7 @@ export function ModalDialog({
   title: string;
   description?: string;
   locked?: boolean;
+  wide?: boolean;
 
   footer?: ReactNode;
   children: ReactNode;
@@ -1171,7 +1173,7 @@ export function ModalDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay" />
         <Dialog.Content
-          className="dialog-content"
+          className={wide ? 'dialog-content dialog-content-wide' : 'dialog-content'}
           {...(description ? {} : { 'aria-describedby': undefined })}
           onEscapeKeyDown={locked ? e => e.preventDefault() : undefined}
           onPointerDownOutside={locked ? e => e.preventDefault() : undefined}

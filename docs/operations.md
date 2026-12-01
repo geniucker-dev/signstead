@@ -202,7 +202,7 @@ To restore:
 
 ## Audit events and retention
 
-Instance administrators can open **Instance events** for instance-scoped events and view retained project events from **Audit log** in the instance console. Project administrators can view their project’s audit log at `/admin`. Filter by action prefix, outcome, inclusive UTC dates, or correlation ID. JSON export includes up to 10,000 events with the captured actor and actor type. Narrow the filters for larger exports.
+Instance administrators can open **Instance events** for instance-scoped events and view retained project events from **Audit log** in the instance console. Project administrators can view their project’s audit log at `/admin`. Filter by action prefix, outcome, inclusive UTC dates, or correlation ID. JSON export includes up to 10,000 events with the captured actor and actor type. Offline policy events include the public `client_id/resource_id` pair. Narrow the filters for larger exports.
 
 New events record the outcome of the logged operation and a random correlation ID shared by writes in the same database transaction. A denied outcome is recorded when the application logs that decision, such as denied MCP consent. The correlation ID links recorded events from one transaction and does not track a user across separate requests. Older events keep unknown outcomes and correlation IDs. Views expose structured target identifiers and withhold free-form historical targets.
 

@@ -28,36 +28,35 @@ async function delivery(page,label) {
 }
 
 async function fillResource(page,name,uri) {
-  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Add application',exact:true});
-  await dialog.getByRole('radio',{name:'API / MCP service',exact:true}).check();
-  await dialog.getByLabel('Service name',{exact:true}).fill(name);
+  await page.locator('.page-header, .empty-state').getByRole('button',{name:'Add API resource',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Add API resource',exact:true});
+  await dialog.getByLabel('Resource name',{exact:true}).fill(name);
   await dialog.getByLabel('Resource URI',{exact:true}).fill(uri);
   await dialog.getByRole('button',{name:'Add scope',exact:true}).click();
   for(const [index,[scope,description]] of definitions.entries()) {
     await dialog.getByLabel('Scope',{exact:true}).nth(index).fill(scope);
     await dialog.getByLabel('Description',{exact:true}).nth(index).fill(description);
   }
-  await dialog.getByRole('button',{name:'Add application',exact:true}).click();
+  await dialog.getByRole('button',{name:'Add API resource',exact:true}).click();
   return dialog;
 }
 
 async function registerClient(page,region,name,scopes,offline=false) {
-  await region.getByRole('button',{name:'Add client',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Add client',exact:true});
-  await dialog.getByLabel('Client name',{exact:true}).fill(name);
+  await region.getByRole('button',{name:'Add client for this resource',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Add application',exact:true});
+  await dialog.getByLabel('Application name',{exact:true}).fill(name);
   await dialog.getByLabel('Redirect URI 1',{exact:true}).fill(clientCallback);
   for(const scope of scopes) await dialog.getByRole('checkbox',{name:scope}).check();
   const offlineAccess=dialog.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true});
   await expect(offlineAccess).not.toBeChecked();
   await offlineAccess.setChecked(offline);
-  await dialog.getByRole('button',{name:'Add client',exact:true}).click();
+  await dialog.getByRole('button',{name:'Add application',exact:true}).click();
   return delivery(page,'MCP client secret');
 }
 
 async function setOfflineAccess(page,client,allowed) {
-  await client.getByRole('button',{name:'Edit client',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Edit client',exact:true});
+  await client.getByRole('button',{name:'Edit application',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Edit application',exact:true});
   const offline=dialog.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true});
   await expect(offline).toBeChecked({checked:!allowed});
   await offline.setChecked(allowed);
@@ -67,7 +66,7 @@ async function setOfflineAccess(page,client,allowed) {
 }
 
 async function registerResource(page,name,uri) {
-  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   await fillResource(page,name,uri);
   const result=await delivery(page,'Resource secret');
   await expect(page.getByRole('region',{name,exact:true}).getByText('No permissions assigned.',{exact:true})).toBeVisible();
@@ -154,10 +153,10 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
 
   await owner.reload();
   const resource=await registerResource(owner,resourceName,resourceURI);
-  await projectB.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await projectB.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   await expect(projectB.getByRole('region',{name:resourceName,exact:true})).toHaveCount(0);
   await owner.reload();
-  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   const region=owner.getByRole('region',{name:resourceName,exact:true});
   const resourceID=resource.id;
   await expect(region.getByLabel('Resource ID',{exact:true})).toHaveValue(resourceID);
@@ -216,7 +215,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
   await group.getByRole('combobox',{name:'Add member to group',exact:true}).selectOption({label:email});
   await group.getByRole('button',{name:'Add member',exact:true}).click();
   await expect(group.getByRole('button',{name:'Remove member',exact:true})).toBeVisible();
-  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   await applyPermission(region,'Group Sample readers');
   const grouped=region.getByRole('listitem').filter({hasText:'Group Sample readers'});
   await expect(grouped).toBeVisible();
@@ -289,7 +288,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     await group.getByRole('button',{name:'Remove member',exact:true}).click();
     await expect(group.getByRole('button',{name:'Remove member',exact:true})).toHaveCount(0);
     expect(await call(browserClient)).toMatchObject({status:401,body:{error:'invalid_token'}});
-    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
     await applyPermission(region,email);
     await expect(direct).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
@@ -305,7 +304,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     await connect(browserClient);
     await allow(browserClient);
     await owner.reload();
-    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
     await region.getByRole('button',{name:'Disconnect member',exact:true}).click();
     await expect(region.getByText('No member connections.',{exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
@@ -338,7 +337,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
       await member.getByRole('checkbox',{name:'Confirm membership change'}).check();
       await member.locator('.row-action-panel').getByRole('button',{name:disabled?'Disable member':'Enable member',exact:true}).click();
       await expect(member.getByText('Disabled',{exact:true})).toHaveCount(disabled?1:0);
-      await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+      await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
       await expect(direct).toBeVisible();
       await expect(direct.getByText('Unavailable: member disabled',{exact:true})).toHaveCount(disabled?1:0);
       expect((await call(browserClient)).status).toBe(401);
@@ -352,7 +351,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
       expect(await call(browserClient)).toEqual({status:503,body:{error:'introspection_unavailable'},challenge:null});
     });
     await loginProjectAdmin(owner,primary,projectAdminEmail,consolePassword);
-    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
+    await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
     await expect(direct).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
@@ -479,7 +478,7 @@ async function verifyOfflineReview({browser,region,email,reviewedMember,memberPa
 }
 
 async function exerciseOffline({owner,operator,browser,email,region,ageRecords,projectAdminEmail,consolePassword,memberPassword,reviewedMember}) {
-  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   async function register(name,slot,allowOffline) {
     const client=await registerClient(owner,region,name,[scope,'sample.summary'],allowOffline);
     expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:resourceURI,
@@ -636,9 +635,13 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
 
 
     await approveOffline(first,'offline');
-    await client.getByRole('button',{name:'Disable',exact:true}).click();
-    await client.getByRole('button',{name:'Enable',exact:true}).click();
-    await expect(client.getByRole('button',{name:'Disable',exact:true})).toBeVisible();
+    const navigation=owner.getByRole('navigation',{name:'Project admin'});
+    await navigation.getByRole('button',{name:'Applications',exact:true}).click();
+    const application=owner.getByRole('region',{name:'Offline sample reader',exact:true});
+    await application.getByRole('button',{name:'Disable',exact:true}).click();
+    await application.getByRole('button',{name:'Enable',exact:true}).click();
+    await expect(application.getByRole('button',{name:'Disable',exact:true})).toBeVisible();
+    await navigation.getByRole('button',{name:'API Resources',exact:true}).click();
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await approveOffline(first,'offline');

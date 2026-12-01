@@ -137,7 +137,6 @@ async fn workspace(
         "SELECT jsonb_build_object('id',id,'email',email,'role',role,'disabled',disabled_at IS NOT NULL)
         FROM project_users WHERE project_id=$1 ORDER BY email",
     ).bind(id).fetch_all(&mut *tx).await?;
-    let clients = applications::website_configuration(&mut tx, id).await?;
     let grants: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('client_id',client_id,'user_id',user_id)
         FROM website_grants WHERE project_id=$1",
@@ -170,14 +169,18 @@ async fn workspace(
     .await?;
     let events = audit_log::recent(&mut tx, Some(id)).await?;
     let mcp = mcp::admin::configuration(&mut tx, id).await?;
-    let applications = applications::configuration(&mut tx, id, &clients, &mcp).await?;
+    let applications = applications::configuration(&mut tx, id, &mcp).await?;
+    let clients: Vec<_> = applications
+        .iter()
+        .filter(|client| client["oidc_enabled"] == true)
+        .collect();
     let invites = member_management::invitations(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(json!({
         "current_account_id":actor.user,"email":actor.email,"current_session_id":actor.id,
         "project":project,"members":members,"invites":invites,"clients":clients,"grants":grants,
         "groups":groups,"group_grants":group_grants,"access":access,"events":events,"mcp":mcp,
-        "applications":applications,
+        "applications":applications,"resources":mcp["resources"],
     })))
 }
 
@@ -246,8 +249,8 @@ async fn grant(
     let (mut tx, actor) = project_admin::write(&app, &headers, &project).await?;
     let id = project.id;
     let valid = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM clients c JOIN project_users u USING (project_id)
-        WHERE c.project_id=$1 AND c.id=$2 AND u.id=$3)",
+        "SELECT EXISTS(SELECT 1 FROM oauth_clients c JOIN project_users u USING (project_id)
+        WHERE c.project_id=$1 AND c.id=$2 AND u.id=$3 AND c.oidc_enabled)",
     )
     .bind(id)
     .bind(input.client_id)

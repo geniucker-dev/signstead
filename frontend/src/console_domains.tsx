@@ -36,7 +36,7 @@ export function DomainPanel({
   change,
   bindDraft,
   reserveDraft,
-  applications,
+  integrations,
   preconfiguredHosts = [],
   record,
   recordStatus,
@@ -44,7 +44,7 @@ export function DomainPanel({
 }: {
   project: DomainProject;
 
-  applications: string[];
+  integrations: { id: string; name: string; uri?: string }[];
   preconfiguredHosts?: string[];
   record?: DomainRecord | null;
   recordStatus: 'checking' | 'ready' | 'unavailable';
@@ -61,6 +61,18 @@ export function DomainPanel({
   const retired = project.state === 'retired';
   const awaitingTxt = project.domain_live && project.domain_external && !project.domain_verified;
   const awaitingProbe = (draft || paused) && project.domain_live && project.domain_verified;
+  const notificationList = integrations.length > 0 && (
+    <div className="surface-inset">
+      <strong style={{ fontSize: 'var(--text-sm)' }}>{t('integrationsToNotify')}</strong>
+      <div className="tag-list">
+        {integrations.map(integration => (
+          <span className="tag" key={(integration.uri ? 'resource-' : 'client-') + integration.id}>
+            {integration.name}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
 
   // Draft editing state (preserved across recent_login_required reauth)
   const [draftName, setDraftName] = useState(project.name);
@@ -68,7 +80,7 @@ export function DomainPanel({
   const [confirmBind, setConfirmBind] = useState(false);
   const [confirmResume, setConfirmResume] = useState(false);
   const [draftBusy, setDraftBusy] = useState<'bind' | 'save' | null>(null);
-  const [draftError, setDraftError] = useState<unknown>();
+  const [domainError, setDomainError] = useState<unknown>();
   const [draftSaved, setDraftSaved] = useState(false);
 
   // Sync draft form inputs when the project or server revision changes
@@ -82,11 +94,11 @@ export function DomainPanel({
 
   // Clear recent_login_required error after step-up reauth completes
   useEffect(() => {
-    if (!(draftError instanceof ApiError) || draftError.message !== 'recent_login_required') return;
-    const clear = () => setDraftError(undefined);
+    if (!(domainError instanceof ApiError) || domainError.message !== 'recent_login_required') return;
+    const clear = () => setDomainError(undefined);
     window.addEventListener('signstead-reauthenticated', clear);
     return () => window.removeEventListener('signstead-reauthenticated', clear);
-  }, [draftError]);
+  }, [domainError]);
 
   // Active or in-progress external check on a draft
   const draftHasExternalCheck =
@@ -105,13 +117,13 @@ export function DomainPanel({
   async function handleDirectBind() {
     if (draftBusy || !trimmedName || !trimmedHost || !confirmBind) return;
     setDraftBusy('bind');
-    setDraftError(undefined);
+    setDomainError(undefined);
     setDraftSaved(false);
     try {
       await bindDraft(trimmedName, trimmedHost);
       setConfirmBind(false);
     } catch (err) {
-      setDraftError(err);
+      setDomainError(err);
       if (err instanceof ApiError && err.status === 409) {
         setConfirmBind(false);
       }
@@ -123,15 +135,26 @@ export function DomainPanel({
   async function handleSaveDraftDetails() {
     if (draftBusy || !trimmedName) return;
     setDraftBusy('save');
-    setDraftError(undefined);
+    setDomainError(undefined);
     setDraftSaved(false);
     try {
       await change('/domain/proposal', { name: trimmedName, host: trimmedHost });
       setDraftSaved(true);
     } catch (err) {
-      setDraftError(err);
+      setDomainError(err);
     } finally {
       setDraftBusy(null);
+    }
+  }
+
+  async function preserveDomainConflict(action: () => Promise<void>) {
+    setDomainError(undefined);
+    try {
+      await action();
+    } catch (err) {
+      // A refreshed reservation can replace the form that submitted it.
+      if (!(err instanceof ApiError) || err.message !== 'domain_check_changed') throw err;
+      setDomainError(err);
     }
   }
 
@@ -240,7 +263,7 @@ export function DomainPanel({
                           ? t('startSameDomainReview')
                           : t('reserveDomainFor24Hours')
                     }
-                    action={startOrReplaceAction}
+                    action={() => preserveDomainConflict(startOrReplaceAction)}
                   />
                 )}
                 {!isPausedFlow && project.host && (
@@ -249,12 +272,12 @@ export function DomainPanel({
                     size="sm"
                     className="form-inline-action"
                     submit={t('releaseDomainReservation')}
-                    action={() =>
+                    action={() => preserveDomainConflict(() =>
                       change('/domain/release', {
                         host: project.host,
                         revision: project.domain_revision,
                       })
-                    }
+                    )}
                   />
                 )}
             </div>
@@ -281,7 +304,7 @@ export function DomainPanel({
                     variant="primary"
                     size="sm"
                     submit={t('verifyDNSTXT')}
-                  action={() => change('/domain/verify', {})}
+                  action={() => preserveDomainConflict(() => change('/domain/verify', {}))}
                 />
               </>
             ) : (
@@ -359,6 +382,7 @@ export function DomainPanel({
       </div>
 
       <div className="card-body">
+        {Boolean(domainError) && <Callout tone="danger" role="alert">{formatError(domainError)}</Callout>}
         {/* ======================== DRAFT (INSTANCE ADMIN) ======================== */}
         {draft && (
           draftHasExternalCheck ? (
@@ -377,12 +401,12 @@ export function DomainPanel({
                       size="sm"
                       className="form-inline-action"
                       submit={t('releaseCheckSwitchToDirectBinding')}
-                      action={() =>
+                      action={() => preserveDomainConflict(() =>
                         change('/domain/release', {
                           host: project.host,
                           revision: project.domain_revision,
                         })
-                      }
+                      )}
                     />
                   </div>
                 </div>
@@ -445,12 +469,6 @@ export function DomainPanel({
                   </span>
                 </label>
               </div>
-
-              {Boolean(draftError) && (
-                <Callout tone="danger" role="alert">
-                  {formatError(draftError)}
-                </Callout>
-              )}
 
               {draftSaved && (
                 <Callout tone="success" role="status">
@@ -572,20 +590,7 @@ export function DomainPanel({
               )}
             </div>
 
-            {applications.length > 0 && (
-              <div className="surface-inset">
-                <strong style={{ fontSize: 'var(--text-sm)' }}>
-                  {t('applicationsToNotify')}
-                </strong>
-                <div className="tag-list">
-                  {applications.map((name, i) => (
-                    <span className="tag" key={i}>
-                      {name}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
+            {notificationList}
 
             {pausedCanDirectResume && project.host && (
               <Form
@@ -644,20 +649,7 @@ export function DomainPanel({
                 </div>
               )}
             </div>
-            {applications.length > 0 && (
-              <div className="surface-inset">
-                <strong style={{ fontSize: 'var(--text-sm)' }}>
-                  {t('applicationsToNotify')}
-                </strong>
-                <div className="tag-list">
-                  {applications.map((name, i) => (
-                    <span className="tag" key={i}>
-                      {name}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
+            {notificationList}
           </>
         )}
       </div>

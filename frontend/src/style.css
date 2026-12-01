@@ -2176,3 +2176,36 @@ button.stat-card:hover {
     grid-column: 1 / -1;
   }
 }
+
+
+.dialog-content-wide {
+  width: min(calc(100% - 2rem), 44rem);
+}
+
+.application-kind-grid .choice-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-items: start;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-3);
+}
+
+.application-kind-grid .choice-card-desc {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+
+@media (min-width: 701px) {
+  .application-kind-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.project-stat-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+}
+
+.stat-link {
+  cursor: pointer;
+}

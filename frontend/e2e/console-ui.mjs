@@ -124,22 +124,19 @@ export async function checkedRequest(page,path,body) {
 }
 
 export async function createWebsite(page,{redirect_uri,login_uri,trusted,...fields}) {
-  const application=await checkedRequest(page,projectAdminApi+'/applications',{
-    type:'oidc',redirect_uris:[redirect_uri],launch_url:login_uri,
+  return checkedRequest(page,projectAdminApi+'/applications',{
+    oidc_enabled:true,redirect_uris:[redirect_uri],launch_url:login_uri,
     consent_mode:trusted?'implicit':'explicit',...fields,
   });
-  return {...application,id:application.credential_id,application_id:application.id};
 }
 
 export async function createResource(page,fields) {
-  const application=await checkedRequest(page,projectAdminApi+'/applications',{type:'resource',...fields});
-  return {...application,id:application.credential_id,application_id:application.id};
+  return checkedRequest(page,projectAdminApi+'/resources',fields);
 }
 
-export async function createMcpClient(page,resource,{redirect_uri,...fields}) {
-  const path=projectAdminApi+'/applications/'+resource.application_id;
-  const {revision}=await checkedRequest(page,path);
-  return checkedRequest(page,path+'/resource/clients',{
-    revision,redirect_uris:[redirect_uri],...fields,
+export async function createMcpClient(page,resource,{redirect_uri,scopes,allow_offline,...fields}) {
+  return checkedRequest(page,projectAdminApi+'/applications',{
+    oidc_enabled:false,redirect_uris:[redirect_uri],
+    resource_grants:[{resource_id:resource.id,scopes,allow_offline}],...fields,
   });
 }

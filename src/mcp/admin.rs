@@ -1,40 +1,53 @@
 use super::*;
 use crate::console::label;
-use axum::Extension;
+use axum::{Extension, extract::Path};
 
 pub fn router() -> Router<App> {
     Router::new()
+        .route("/api/project/admin/resources", get(list).post(create))
+        .route(
+            "/api/project/admin/resources/{resource}",
+            get(detail).patch(update).delete(remove),
+        )
+        .route(
+            "/api/project/admin/resources/{resource}/disconnect",
+            post(disconnect_resource),
+        )
         .route("/api/project/admin/mcp/access", post(access))
-        .route("/api/project/admin/mcp/status", post(status))
         .route("/api/project/admin/mcp/offline", post(offline))
         .route("/api/project/admin/mcp/disconnect", post(disconnect))
 }
 
 pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
-    let resources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',a.name,'uri',r.uri,'enabled',a.enabled,
-        'application_id',a.id,'launch_url',a.launch_url,'revision',a.revision,
+    let mut resources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled,
+        'revision',r.revision,'launch_url',r.launch_url,
         'secret_revision',COALESCE(r.secret_revision,r.id),'previous_secret_expires_at',CASE WHEN r.previous_secret_expires_at>clock_timestamp() THEN r.previous_secret_expires_at END,
         'scopes',COALESCE((SELECT jsonb_agg(jsonb_build_object('scope',s.scope,'description',s.description) ORDER BY s.scope)
-          FROM mcp_scopes s WHERE (s.project_id,s.resource_id)= (r.project_id,r.id)),'[]'::jsonb))
-        FROM mcp_resources r JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        WHERE r.project_id=$1 ORDER BY a.name,r.id").bind(id).fetch_all(&mut **tx).await?;
-    let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,'resource_id',c.resource_id,
-        'secret_revision',CASE WHEN c.secret_digest IS NOT NULL THEN COALESCE(c.secret_revision,c.id) END,'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
-        'enabled',c.enabled,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',c.allow_offline,
-        'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM mcp_client_scopes s
-        WHERE (s.project_id,s.client_id)=(c.project_id,c.id) ORDER BY s.scope))
-        FROM mcp_clients c CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM resource_client_redirect_uris
+          FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)),'[]'::jsonb))
+        FROM api_resources r WHERE r.project_id=$1 ORDER BY lower(r.name),r.id").bind(id).fetch_all(&mut **tx).await?;
+    let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,
+        'resource_id',r.id,'resource_name',r.name,'resource_uri',r.uri,
+        'secret_revision',CASE WHEN c.secret_digest IS NOT NULL THEN COALESCE(c.secret_revision,c.id) END,
+        'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
+        'enabled',c.enabled,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',a.allow_offline,
+        'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
+        WHERE (s.project_id,s.client_id,s.resource_id)=(a.project_id,a.client_id,a.resource_id) ORDER BY s.scope))
+        FROM client_resource_access a
+        JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
+        JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
+        CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
             WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
-        WHERE c.project_id=$1 ORDER BY c.name,c.id").bind(id).fetch_all(&mut **tx).await?;
+        WHERE a.project_id=$1 ORDER BY lower(r.name),lower(c.name),r.id,c.id").bind(id).fetch_all(&mut **tx).await?;
     let sources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,
         'kind','member','subject',user_id) FROM mcp_user_scopes WHERE project_id=$1
         UNION ALL SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,'kind','group','subject',group_id)
         FROM mcp_group_scopes WHERE project_id=$1").bind(id).fetch_all(&mut **tx).await?;
     let connections: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',g.id,'resource_id',g.resource_id,
-        'member',u.email,'client',c.name,'scopes',g.scopes,'offline_until',f.expires_at)
+        "SELECT jsonb_build_object('kind','resource','id',g.id,'client_id',g.client_id,'resource_id',g.resource_id,
+        'resource',r.name,'member',u.email,'user_id',u.id,'client',c.name,'scopes',g.scopes,'offline_until',f.expires_at)
         FROM mcp_grants g JOIN project_users u ON (u.project_id,u.id)=(g.project_id,g.user_id)
-        JOIN mcp_clients c ON (c.project_id,c.id)=(g.project_id,g.client_id)
+        JOIN oauth_clients c ON (c.project_id,c.id)=(g.project_id,g.client_id)
+        JOIN api_resources r ON (r.project_id,r.id)=(g.project_id,g.resource_id)
         LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
             AND f.expires_at>clock_timestamp()
         WHERE g.project_id=$1 ORDER BY u.email,c.name,g.id",
@@ -42,37 +55,249 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
     .bind(id)
     .fetch_all(&mut **tx)
     .await?;
+    for resource in &mut resources {
+        for (field, entries) in [
+            ("clients", &clients),
+            ("sources", &sources),
+            ("connections", &connections),
+        ] {
+            let associated: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry["resource_id"] == resource["id"])
+                .collect();
+            resource[field] = json!(associated);
+        }
+    }
     Ok(json!({"resources":resources,"clients":clients,"sources":sources,"connections":connections}))
+}
+
+async fn read(app: &App, headers: &HeaderMap, row: &Project) -> Result<Value> {
+    let (mut tx, _) = project_admin::read(app, headers, row).await?;
+    let mut mcp = configuration(&mut tx, row.id).await?;
+    tx.commit().await?;
+    Ok(mcp["resources"].take())
+}
+
+async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!({"resources":read(&app,&headers,&row).await?})))
+}
+
+async fn detail(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    read(&app, &headers, &row)
+        .await?
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|value| value["id"] == id.to_string())
+        .map(|value| Json(value.take()))
+        .ok_or_else(Error::missing)
+}
+
+#[derive(Deserialize)]
+struct Create {
+    name: String,
+    uri: String,
+    scopes: Vec<ScopeDefinition>,
+    launch_url: Option<String>,
+    #[serde(default = "applications::enabled")]
+    enabled: bool,
+}
+
+async fn create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+    Json(input): Json<Create>,
+) -> Result<Json<Value>> {
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    actor.require_delivery(&headers)?;
+    let url = security::mcp_resource_url(&input.uri).map_err(|_| Error::bad("invalid_mcp_uri"))?;
+    if url.query().is_some() {
+        return Err(Error::bad("invalid_mcp_resource"));
+    }
+    let id = Uuid::new_v4();
+    let revision = Uuid::new_v4();
+    let secret = token();
+    let registered = sqlx::query(
+        "INSERT INTO api_resources (project_id,id,uri,name,enabled,revision,secret_digest,launch_url)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (project_id,uri) DO NOTHING",
+    )
+    .bind(row.id)
+    .bind(id)
+    .bind(&input.uri)
+    .bind(label(&input.name)?)
+    .bind(input.enabled)
+    .bind(revision)
+    .bind(digest(&secret))
+    .bind(applications::launch_url(input.launch_url.as_deref())?)
+    .execute(&mut *tx)
+    .await?;
+    if registered.rows_affected() == 0 {
+        return Err(Error::conflict("mcp_resource_already_registered"));
+    }
+    save_scopes(&mut tx, row.id, id, &input.scopes).await?;
+    audit(
+        &mut tx,
+        Some(row.id),
+        actor.audit(row.id),
+        "mcp.resource_created",
+        &id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"id":id,"revision":revision,"credential_id":id,"secret":secret,"kind":"mcp-resource"}),
+    ))
+}
+
+async fn check_revision(tx: &mut Tx<'_>, project: Uuid, id: Uuid, expected: Uuid) -> Result<()> {
+    let actual =
+        sqlx::query_scalar("SELECT revision FROM api_resources WHERE project_id=$1 AND id=$2")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(Error::missing)?;
+    applications::check_revision(actual, expected)
+}
+
+#[derive(Deserialize)]
+struct Update {
+    revision: Uuid,
+    name: Option<String>,
+    enabled: Option<bool>,
+    scopes: Option<Vec<ScopeDefinition>>,
+    #[serde(default, deserialize_with = "applications::nullable_string")]
+    launch_url: Option<Option<String>>,
+}
+
+async fn update(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Update>,
+) -> Result<Json<Value>> {
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let project = row.id;
+    check_revision(&mut tx, project, id, input.revision).await?;
+    let before: bool =
+        sqlx::query_scalar("SELECT enabled FROM api_resources WHERE project_id=$1 AND id=$2")
+            .bind(project)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let revision = Uuid::new_v4();
+    let enabled = input.enabled.unwrap_or(before);
+    let url = input
+        .launch_url
+        .as_ref()
+        .map(|url| applications::launch_url(url.as_deref()))
+        .transpose()?
+        .flatten();
+    sqlx::query(
+        "UPDATE api_resources SET name=COALESCE($3,name),enabled=$4,revision=$5,
+        launch_url=CASE WHEN $6 THEN $7 ELSE launch_url END WHERE project_id=$1 AND id=$2",
+    )
+    .bind(project)
+    .bind(id)
+    .bind(input.name.as_deref().map(label).transpose()?)
+    .bind(enabled)
+    .bind(revision)
+    .bind(input.launch_url.is_some())
+    .bind(url)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(scopes) = &input.scopes {
+        save_scopes(&mut tx, project, id, scopes).await?;
+        invalidate_narrowed_requests(&mut tx, project, id, None).await?;
+        narrow(&mut tx, project).await?;
+    }
+    if !enabled {
+        revoke_runtime(&mut tx, project, id, true).await?;
+    }
+    if before == enabled
+        || input.name.is_some()
+        || input.scopes.is_some()
+        || input.launch_url.is_some()
+    {
+        audit(
+            &mut tx,
+            Some(project),
+            actor.audit(project),
+            "mcp.resource_updated",
+            &id.to_string(),
+        )
+        .await?;
+    }
+    if before != enabled {
+        let action = if enabled {
+            "mcp.resource_enabled"
+        } else {
+            "mcp.resource_disabled"
+        };
+        audit(
+            &mut tx,
+            Some(project),
+            actor.audit(project),
+            action,
+            &id.to_string(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"id":id,"revision":revision})))
+}
+
+async fn remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<applications::Revision>,
+) -> Result<StatusCode> {
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    check_revision(&mut tx, row.id, id, input.revision).await?;
+    sqlx::query(
+        "UPDATE oauth_clients SET revision=gen_random_uuid()
+         WHERE project_id=$1 AND id IN (
+             SELECT client_id FROM client_resource_access WHERE project_id=$1 AND resource_id=$2
+         )",
+    )
+    .bind(row.id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM api_resources WHERE project_id=$1 AND id=$2")
+        .bind(row.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        Some(row.id),
+        actor.audit(row.id),
+        "mcp.resource_deleted",
+        &id.to_string(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ScopeDefinition {
     scope: String,
     description: String,
-}
-
-pub(crate) async fn insert_resource(
-    tx: &mut Tx<'_>,
-    project: Uuid,
-    application: Uuid,
-    uri: &str,
-    scopes: &[ScopeDefinition],
-) -> Result<(Uuid, String)> {
-    let url = security::mcp_resource_url(uri).map_err(|_| Error::bad("invalid_mcp_uri"))?;
-    if url.query().is_some() {
-        return Err(Error::bad("invalid_mcp_resource"));
-    }
-    let id = Uuid::new_v4();
-    let secret = token();
-    let registered = sqlx::query(
-        "INSERT INTO mcp_resources (project_id,id,application_id,uri,secret_digest) VALUES ($1,$2,$3,$4,$5)
-        ON CONFLICT (project_id,uri) DO NOTHING",
-    ).bind(project).bind(id).bind(application).bind(uri).bind(digest(&secret)).execute(&mut **tx).await?;
-    if registered.rows_affected() == 0 {
-        return Err(Error::conflict("mcp_resource_already_registered"));
-    }
-    save_scopes(tx, project, id, scopes).await?;
-    Ok((id, secret))
 }
 
 pub(crate) async fn save_scopes(
@@ -93,12 +318,25 @@ pub(crate) async fn save_scopes(
         }
         label(&item.description)?;
     }
+    let definitions: Vec<_> = definitions.into_iter().collect();
+    sqlx::query(
+        "UPDATE oauth_clients SET revision=gen_random_uuid()
+         WHERE project_id=$1 AND id IN (
+             SELECT client_id FROM client_resource_scopes
+             WHERE project_id=$1 AND resource_id=$2 AND NOT (scope=ANY($3))
+         )",
+    )
+    .bind(project)
+    .bind(resource)
+    .bind(&definitions)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "DELETE FROM mcp_scopes WHERE project_id=$1 AND resource_id=$2 AND NOT (scope=ANY($3))",
     )
     .bind(project)
     .bind(resource)
-    .bind(definitions.into_iter().collect::<Vec<_>>())
+    .bind(definitions)
     .execute(&mut **tx)
     .await?;
     for item in input {
@@ -136,10 +374,10 @@ pub(crate) async fn save_client_scopes(
     client: Uuid,
     scopes: &[String],
 ) -> Result<()> {
-    sqlx::query("DELETE FROM mcp_client_scopes WHERE project_id=$1 AND client_id=$2 AND NOT (scope=ANY($3))")
-        .bind(project).bind(client).bind(scopes).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM client_resource_scopes WHERE project_id=$1 AND client_id=$2 AND resource_id=$3 AND NOT (scope=ANY($4))")
+        .bind(project).bind(client).bind(resource).bind(scopes).execute(&mut **tx).await?;
     sqlx::query(
-        "INSERT INTO mcp_client_scopes (project_id,client_id,resource_id,scope)
+        "INSERT INTO client_resource_scopes (project_id,client_id,resource_id,scope)
         SELECT $1,$2,$3,unnest($4::text[]) ON CONFLICT DO NOTHING",
     )
     .bind(project)
@@ -239,125 +477,16 @@ async fn access(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Object {
-    Resource,
-    Client,
-}
-
-async fn check_application_revision(
-    tx: &mut Tx<'_>,
-    project: Uuid,
-    id: Uuid,
-    kind: &Object,
-    expected: Option<Uuid>,
-) -> Result<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let actual = sqlx::query_scalar(
-        "SELECT a.revision FROM mcp_resources r
-        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
-        WHERE r.project_id=$1 AND r.id=CASE WHEN $3 THEN $2 ELSE (
-            SELECT resource_id FROM mcp_clients WHERE project_id=$1 AND id=$2
-        ) END",
-    )
-    .bind(project)
-    .bind(id)
-    .bind(matches!(kind, Object::Resource))
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(Error::missing)?;
-    applications::check_revision(actual, expected)
-}
-
-#[derive(Deserialize)]
-struct Status {
-    kind: Object,
-    id: Uuid,
-    enabled: bool,
-    #[serde(default)]
-    revision: Option<Uuid>,
-}
-
-async fn status(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Extension(row): Extension<Project>,
-    Json(input): Json<Status>,
-) -> Result<StatusCode> {
-    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
-    let project = row.id;
-    check_application_revision(&mut tx, project, input.id, &input.kind, input.revision).await?;
-    let (statement, object) = match input.kind {
-        Object::Resource => (
-            "UPDATE applications a SET enabled=$3,revision=gen_random_uuid()
-            FROM mcp_resources r WHERE (a.project_id,a.id)=(r.project_id,r.application_id)
-            AND r.project_id=$1 AND r.id=$2",
-            "resource",
-        ),
-        Object::Client => (
-            "WITH updated AS (
-                UPDATE mcp_clients SET enabled=$3 WHERE project_id=$1 AND id=$2
-                RETURNING project_id,resource_id
-            )
-            UPDATE applications a SET revision=gen_random_uuid()
-            FROM updated c JOIN mcp_resources r ON (c.project_id,c.resource_id)=(r.project_id,r.id)
-            WHERE (a.project_id,a.id)=(r.project_id,r.application_id)",
-            "client",
-        ),
-    };
-    let found = sqlx::query(statement)
-        .bind(project)
-        .bind(input.id)
-        .bind(input.enabled)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if found == 0 {
-        return Err(Error::missing());
-    }
-    if !input.enabled {
-        revoke_runtime(
-            &mut tx,
-            project,
-            input.id,
-            matches!(input.kind, Object::Resource),
-        )
-        .await?;
-    }
-    let action = if input.enabled { "enabled" } else { "disabled" };
-    audit(
-        &mut tx,
-        Some(project),
-        actor.audit(project),
-        &format!("mcp.{object}_{action}"),
-        &input.id.to_string(),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub(crate) async fn revoke_runtime(
     tx: &mut Tx<'_>,
     project: Uuid,
     id: Uuid,
     resource: bool,
 ) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM mcp_requests r USING mcp_clients c
-        WHERE (r.project_id,r.client_id)=(c.project_id,c.id) AND r.project_id=$1
-        AND CASE WHEN $3 THEN c.resource_id=$2 ELSE c.id=$2 END",
-    )
-    .bind(project)
-    .bind(id)
-    .bind(resource)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND CASE WHEN $3 THEN resource_id=$2 ELSE client_id=$2 END")
-        .bind(project).bind(id).bind(resource).execute(&mut **tx).await?;
+    for table in ["mcp_requests", "mcp_grants"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE project_id=$1 AND CASE WHEN $3 THEN resource_id=$2 ELSE client_id=$2 END"))
+            .bind(project).bind(id).bind(resource).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -372,17 +501,36 @@ async fn disconnect(
     Extension(row): Extension<Project>,
     Json(input): Json<Disconnect>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
-    let project = row.id;
-    if !disconnect_grant(&mut tx, project, input.id, None, None).await? {
+    disconnect_connection(&app, &headers, &row, input.id, None).await
+}
+
+async fn disconnect_resource(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(row): Extension<Project>,
+    Path(resource): Path<Uuid>,
+    Json(input): Json<Disconnect>,
+) -> Result<StatusCode> {
+    disconnect_connection(&app, &headers, &row, input.id, Some(resource)).await
+}
+
+async fn disconnect_connection(
+    app: &App,
+    headers: &HeaderMap,
+    row: &Project,
+    grant: Uuid,
+    resource: Option<Uuid>,
+) -> Result<StatusCode> {
+    let (mut tx, actor) = project_admin::write(app, headers, row).await?;
+    if !disconnect_grant(&mut tx, row.id, grant, resource, None, None).await? {
         return Err(Error::missing());
     }
     audit(
         &mut tx,
-        Some(project),
-        actor.audit(project),
+        Some(row.id),
+        actor.audit(row.id),
         "mcp.disconnected_by_admin",
-        &input.id.to_string(),
+        &grant.to_string(),
     )
     .await?;
     tx.commit().await?;
@@ -392,8 +540,8 @@ async fn disconnect(
 #[derive(Deserialize)]
 struct Offline {
     id: Uuid,
+    resource_id: Option<Uuid>,
     allowed: bool,
-    #[serde(default)]
     revision: Option<Uuid>,
 }
 
@@ -405,43 +553,107 @@ async fn offline(
 ) -> Result<StatusCode> {
     let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
     let project = row.id;
-    check_application_revision(&mut tx, project, input.id, &Object::Client, input.revision).await?;
-    let resource =
-        sqlx::query_scalar("UPDATE mcp_clients SET allow_offline=$3 WHERE project_id=$1 AND id=$2 RETURNING resource_id")
-            .bind(project)
-            .bind(input.id)
-            .bind(input.allowed)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(Error::missing)?;
-    applications::bump_resource_revision(&mut tx, project, resource).await?;
-    if !input.allowed {
-        revoke_offline(&mut tx, project, input.id).await?;
-    }
-    let action = if input.allowed {
-        "mcp.offline_allowed"
-    } else {
-        "mcp.offline_disabled"
-    };
-    audit(
-        &mut tx,
-        Some(project),
-        actor.audit(project),
-        action,
-        &input.id.to_string(),
+    let bindings: Vec<(Uuid, bool, Uuid)> = sqlx::query_as(
+        "SELECT a.resource_id,a.allow_offline,c.revision FROM client_resource_access a
+         JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
+         WHERE a.project_id=$1 AND a.client_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3)
+         LIMIT 2",
     )
+    .bind(project)
+    .bind(input.id)
+    .bind(input.resource_id)
+    .fetch_all(&mut *tx)
     .await?;
+    let (resource, allowed, revision) = match bindings.as_slice() {
+        [] => return Err(Error::missing()),
+        [binding] => *binding,
+        _ => return Err(Error::bad("invalid_application")),
+    };
+    if let Some(expected) = input.revision {
+        applications::check_revision(revision, expected)?;
+    }
+    if allowed != input.allowed {
+        sqlx::query(
+            "UPDATE client_resource_access SET allow_offline=$4
+            WHERE (project_id,client_id,resource_id)=($1,$2,$3)",
+        )
+        .bind(project)
+        .bind(input.id)
+        .bind(resource)
+        .bind(input.allowed)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE oauth_clients SET revision=gen_random_uuid() WHERE project_id=$1 AND id=$2",
+        )
+        .bind(project)
+        .bind(input.id)
+        .execute(&mut *tx)
+        .await?;
+        record_offline_change(
+            &mut tx,
+            project,
+            input.id,
+            resource,
+            input.allowed,
+            actor.audit(project),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn revoke_offline(tx: &mut Tx<'_>, project: Uuid, client: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM mcp_requests WHERE project_id=$1 AND client_id=$2 AND request->>'offline_requested'='true'")
-        .bind(project).bind(client).execute(&mut **tx).await?;
-    sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND client_id=$2 AND offline_approved")
-        .bind(project)
-        .bind(client)
-        .execute(&mut **tx)
-        .await?;
+pub(crate) async fn record_offline_change(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    resource: Uuid,
+    allowed: bool,
+    actor: AuditActor,
+) -> Result<()> {
+    let action = if allowed {
+        "mcp.offline_allowed"
+    } else {
+        revoke_offline(tx, project, client, resource).await?;
+        "mcp.offline_disabled"
+    };
+    audit(
+        tx,
+        Some(project),
+        actor,
+        action,
+        &format!("{client}/{resource}"),
+    )
+    .await
+}
+
+async fn revoke_offline(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    resource: Uuid,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM mcp_requests WHERE (project_id,client_id,resource_id)=($1,$2,$3)
+        AND request->>'offline_requested'='true'",
+    )
+    .bind(project)
+    .bind(client)
+    .bind(resource)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM mcp_refresh_families f USING mcp_grants g
+        WHERE (f.project_id,f.grant_id)=(g.project_id,g.id)
+          AND (g.project_id,g.client_id,g.resource_id)=($1,$2,$3)",
+    )
+    .bind(project)
+    .bind(client)
+    .bind(resource)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE mcp_grants SET offline_approved=false WHERE (project_id,client_id,resource_id)=($1,$2,$3)")
+        .bind(project).bind(client).bind(resource).execute(&mut **tx).await?;
     Ok(())
 }

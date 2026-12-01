@@ -367,18 +367,22 @@ async fn details(
     let pending = project_handoff::pending(&mut tx, id).await?;
     let summary: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
-            'application_count', (SELECT count(*) FROM applications WHERE project_id=$1),
+            'application_count', (SELECT count(*) FROM oauth_clients WHERE project_id=$1),
+            'resource_count', (SELECT count(*) FROM api_resources WHERE project_id=$1),
             'member_count', (SELECT count(*) FROM project_users WHERE project_id=$1),
             'active_admin_count', (SELECT count(*) FROM project_users
                 WHERE project_id=$1 AND role='admin' AND disabled_at IS NULL),
             'group_count', (SELECT count(*) FROM project_groups WHERE project_id=$1),
             'applications', COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                'id',a.id,'name',a.name,'enabled',a.enabled,'capabilities',array_remove(ARRAY[
-                    CASE WHEN c.id IS NOT NULL THEN 'oidc' END,
-                    CASE WHEN r.id IS NOT NULL THEN 'resource' END],NULL)) ORDER BY a.name,a.id)
-                FROM applications a LEFT JOIN clients c ON (c.project_id,c.application_id)=(a.project_id,a.id)
-                LEFT JOIN mcp_resources r ON (r.project_id,r.application_id)=(a.project_id,a.id)
-                WHERE a.project_id=$1),'[]'::jsonb))",
+                'id',a.id,'name',a.name,'enabled',a.enabled,'client_type',a.client_type,
+                'capabilities',array_remove(ARRAY[
+                    CASE WHEN a.oidc_enabled THEN 'oidc' END,
+                    CASE WHEN NOT a.oidc_enabled OR EXISTS (SELECT FROM client_resource_access b
+                        WHERE (b.project_id,b.client_id)=(a.project_id,a.id)) THEN 'api' END],NULL)) ORDER BY a.name,a.id)
+                FROM oauth_clients a WHERE a.project_id=$1),'[]'::jsonb),
+            'resources', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled) ORDER BY r.name,r.id)
+                FROM api_resources r WHERE r.project_id=$1),'[]'::jsonb))",
     ).bind(id).fetch_one(&mut *tx).await?;
     let domain_record = domains::dns_record(&app, &mut tx, id).await?;
     tx.commit().await?;

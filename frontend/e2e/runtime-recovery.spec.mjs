@@ -25,8 +25,8 @@ const runtime=['bootstrap','console_sessions','console_recoveries','project_sess
   'passkey_ceremonies','authorizations','authorization_codes','access_tokens','mcp_requests','mcp_grants',
   'mcp_codes','mcp_tokens','mcp_refresh_families','mcp_refresh_tokens'];
 const durable=['console_users','projects','signing_keys','kek_policy','kek_versions','project_users',
-  'passkeys','clients','website_grants','project_groups','group_members','website_group_grants','invite_groups',
-  'member_invite_batches','mcp_resources','mcp_clients','mcp_scopes','mcp_client_scopes','mcp_user_scopes','mcp_group_scopes'];
+  'passkeys','website_grants','project_groups','group_members','website_group_grants','invite_groups',
+  'member_invite_batches','api_resources','oauth_clients','client_redirect_uris','client_resource_access','mcp_scopes','client_resource_scopes','mcp_user_scopes','mcp_group_scopes'];
 
 async function fixture(path,body) {
   return fixtureFetch(rp+path,{method:'POST',headers:fixtureHeaders,body:body===undefined?undefined:JSON.stringify(body)});

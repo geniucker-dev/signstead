@@ -32,7 +32,7 @@ async function stepUp(page,ageRecords,method,shot) {
   const {current_session_id:session}=await checkedRequest(page,workspace);
   ageRecords("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='"+session+"'");
   await projectNavigation(page).getByRole('button',{name:'Applications',exact:true}).click();
-  await button(page.locator('.page-header'),'Add application').click();
+  await button(page.locator('.page-header, .empty-state'),'Add application').click();
   const editor=dialog(page,'Add application');
   const name=method==='passkey'?'Research Library':'Northstar Library';
   await editor.getByLabel('Application name',{exact:true}).fill(name);

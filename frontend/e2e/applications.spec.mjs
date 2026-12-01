@@ -21,7 +21,7 @@ const screenshots=process.env.SIGNSTEAD_TEST_LIVE_SHOTS ?? (process.env.SIGNSTEA
   ? fileURLToPath(new URL('../test-results/live-shots/', import.meta.url)) : undefined);
 const desktop={width:1440,height:900};
 const mobile={width:390,height:844};
-const applicationPage=page=>page.locator('.page-header').getByRole('button',{name:'Add application',exact:true});
+const applicationPage=page=>page.locator('.page-header, .empty-state').getByRole('button',{name:'Add application',exact:true});
 const card=(page,name)=>page.locator('section.card').filter({has:page.getByRole('heading',{name,exact:true})});
 const button=(page,name)=>page.getByRole('button',{name,exact:true});
 const dialog=(page,name)=>page.getByRole('dialog',{name,exact:true});
@@ -134,8 +134,8 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
 
     const navigation=page.getByRole('navigation',{name:'Project admin'});
     const projectNavigation=navigation;
-    await expect(projectNavigation.getByRole('button')).toHaveCount(5);
-    for(const name of ['Overview','Applications','Members & invites','Groups','Audit log']) {
+    await expect(projectNavigation.getByRole('button')).toHaveCount(6);
+    for(const name of ['Overview','Applications','API Resources','Members & invites','Groups','Audit log']) {
       await expect(projectNavigation.getByRole('button',{name:new RegExp('^'+name)})).toBeVisible();
     }
     await expect(navigation.getByRole('button',{name:/MCP authorization/})).toHaveCount(0);
@@ -191,12 +191,20 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     await navigation.getByRole('button',{name:/^Applications/}).click();
     await applicationPage(page).click();
     const add=dialog(page,'Add application');
+    const kindGrid=add.locator('.application-kind-grid');
+    const columnCount=element=>getComputedStyle(element).gridTemplateColumns.split(' ').length;
+    expect(await kindGrid.evaluate(columnCount)).toBe(3);
+    expect((await add.boundingBox()).width).toBeGreaterThan(640);
+    await page.setViewportSize(mobile);
+    expect(await kindGrid.evaluate(columnCount)).toBe(1);
+    expect((await add.boundingBox()).width).toBeLessThan(mobile.width);
+    await page.setViewportSize(desktop);
     await add.getByLabel('Application name',{exact:true}).fill(website);
     await add.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
     await button(add,'Add redirect URI').click();
     await add.getByLabel('Redirect URI 2',{exact:true}).fill(secondCallback);
     await add.getByLabel('Launch URL (optional)',{exact:true}).fill(launch);
-    await add.getByText('Advanced OIDC settings',{exact:true}).click();
+    await add.getByText('Advanced settings',{exact:true}).click();
     await screenshot(page,'04-add-oidc',{
       mobileDetail:{name:'advanced',target:add.getByRole('radiogroup',{name:'Token authentication'})},
     });
@@ -224,50 +232,73 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
 
     await page.bringToFront();
     await applicationPage(page).click();
-    await add.getByRole('radio',{name:'API / MCP service',exact:true}).check();
-    await add.getByLabel('Service name',{exact:true}).fill(resource);
-    await add.getByLabel('Resource URI',{exact:true}).fill(rp+'/mcp');
-    await button(add,'Add scope').click();
+    await add.getByRole('radio',{name:'MCP / API client',exact:true}).check();
+    await expect(button(add,'Add application')).toBeDisabled();
+    await button(add,'Create an API resource first').click();
+    await expect(page.locator('button[aria-current=page]')).toHaveText('API Resources');
+    const addResource=dialog(page,'Add API resource');
+    await expect(addResource.getByLabel('Launch URL (optional)',{exact:true})).toHaveCount(0);
+    await addResource.getByLabel('Resource name',{exact:true}).fill(resource);
+    await addResource.getByLabel('Resource URI',{exact:true}).fill(rp+'/mcp');
+    await button(addResource,'Add scope').click();
     for(const [index,[scope,description]] of [['studio.read','Read studio records'],['studio.write','Update studio records']].entries()) {
-      await add.getByLabel('Scope',{exact:true}).nth(index).fill(scope);
-      await add.getByLabel('Description',{exact:true}).nth(index).fill(description);
+      await addResource.getByLabel('Scope',{exact:true}).nth(index).fill(scope);
+      await addResource.getByLabel('Description',{exact:true}).nth(index).fill(description);
     }
     await screenshot(page,'06-add-api-mcp');
-    await button(add,'Add application').click();
+    await button(addResource,'Add API resource').click();
     const resourceDelivery=dialog(page,'Resource introspection credentials');
     await expect(resourceDelivery.getByLabel('Resource secret',{exact:true})).toBeVisible();
     await button(resourceDelivery,'Done').click();
-
-    for(const [filter,webVisible,apiVisible] of [['Web (OIDC)',true,false],['API & MCP',false,true],['All',true,true]]) {
-      await filters.getByRole('radio',{name:filter,exact:true}).check();
-      await expect(original).toHaveCount(webVisible?1:0);
-      await expect(card(page,resource)).toHaveCount(apiVisible?1:0);
-    }
-    await screenshot(page,'07-applications-mixed');
+    await expect(original).toHaveCount(0);
+    await chooseLanguage(page,'简体中文');
+    await expect(page.locator('.sidebar-nav').getByRole('button',{name:'API 资源',exact:true})).toBeVisible();
+    await expect(button(page,'添加 API 资源')).toBeVisible();
+    await chooseLanguage(page,'English');
 
     const resourceCard=card(page,resource);
-    await button(resourceCard,'Add client').click();
-    const addClient=dialog(page,'Add client');
-    await addClient.getByLabel('Client name',{exact:true}).fill('Studio Integration');
-    await addClient.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
+    await button(resourceCard,'Add client for this resource').click();
+    const addClient=dialog(page,'Add application');
+    await expect(addClient.getByRole('radio',{name:'MCP / API client',exact:true})).toBeChecked();
+    await expect(addClient.getByRole('checkbox',{name:resource,exact:true})).toBeChecked();
+    await addClient.getByLabel('Application name',{exact:true}).fill('Studio Integration');
+    await addClient.getByLabel('Redirect URI 1',{exact:true}).evaluate((element, uris)=>{
+      const clipboardData=new DataTransfer();
+      clipboardData.setData('text/plain',uris.join('\n'));
+      element.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    },[callback,rp+'/alternate-connector']);
+    await expect(addClient.getByLabel('Redirect URI 2',{exact:true})).toHaveValue(rp+'/alternate-connector');
+    await expect(addClient.getByRole('status')).toHaveText('Select at least one scope for each selected API resource.');
+    await expect(button(addClient,'Add application')).toBeDisabled();
+    await addClient.getByRole('checkbox',{name:resource,exact:true}).uncheck();
+    await expect(addClient.getByRole('status')).toHaveText('Select at least one API resource and one scope for each selected resource.');
+    await addClient.getByRole('checkbox',{name:resource,exact:true}).check();
     await addClient.getByRole('checkbox',{name:/studio\.read/}).check();
-    await button(addClient,'Add client').click();
+    await button(addClient,'Add application').click();
     const clientDelivery=dialog(page,'MCP client credentials');
     await expect(clientDelivery.getByLabel('MCP client secret',{exact:true})).toBeVisible();
+    await expect(clientDelivery.locator('[data-token-authentication]')).toHaveText('client_secret_basic');
     await button(clientDelivery,'Done').click();
     await expect(resourceCard.getByRole('heading',{name:'Studio Integration',exact:true})).toBeVisible();
-    await button(resourceCard,'Edit client').click();
-    const editClient=dialog(page,'Edit client');
-    await editClient.getByLabel('Client name',{exact:true}).fill('Updated Integration');
+    await button(resourceCard,'Edit application').click();
+    const editClient=dialog(page,'Edit application');
+    await editClient.getByLabel('Application name',{exact:true}).fill('Updated Integration');
     await editClient.getByLabel('Redirect URI 1',{exact:true}).fill(secondCallback);
     await button(editClient,'Save changes').click();
     await expect(resourceCard.getByRole('heading',{name:'Updated Integration',exact:true})).toBeVisible();
-    await expect(resourceCard.getByText(secondCallback,{exact:true})).toBeVisible();
-    await button(resourceCard,'Delete client').click();
-    const deleteClient=dialog(page,'Delete client');
+    await button(navigation,'Applications').click();
+    const integration=card(page,'Updated Integration');
+    await expect(integration.getByText(secondCallback,{exact:true})).toBeVisible();
+    await expect(resourceCard).toHaveCount(0);
+    await integration.getByRole('link',{name:resource,exact:true}).click();
+    await expect(resourceCard).toBeFocused();
+    await button(navigation,'Applications').click();
+    await screenshot(page,'07-applications');
+    await button(integration,'Delete application').click();
+    const deleteClient=dialog(page,'Delete application');
     await deleteClient.getByRole('checkbox').check();
-    await button(deleteClient,'Delete client').click();
-    await expect(resourceCard.getByRole('heading',{name:'Updated Integration',exact:true})).toHaveCount(0);
+    await button(deleteClient,'Delete application').click();
+    await expect(integration).toHaveCount(0);
 
     await button(original,'Edit').click();
     const edit=dialog(page,'Edit application');
@@ -364,8 +395,7 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     await applicationPage(page).click();
     const nativeName='Studio CLI';
     await add.getByLabel('Application name',{exact:true}).fill(nativeName);
-    await add.getByText('Advanced OIDC settings',{exact:true}).click();
-    await add.getByLabel('Client type',{exact:true}).selectOption({label:'Native / CLI (public)'});
+    await add.getByRole('radio',{name:'Native / CLI',exact:true}).check();
     await add.getByLabel('Redirect URI 1',{exact:true}).fill('http://localhost/callback');
     await expect(add.getByText('Use the loopback IP address instead of localhost.',{exact:true})).toBeVisible();
     await expect(button(add,'Add application')).toBeDisabled();

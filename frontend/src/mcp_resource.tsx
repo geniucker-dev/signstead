@@ -1,48 +1,31 @@
 import { useI18n } from './i18n/context';
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { SecretRotation, type SecretChange } from './secret_rotation';
-import { Callout, CopyValueField, Field, Form, Icon, SelectField, StatusBadge } from './shared';
+import { CopyValueField, Form, Icon, SelectField, StatusBadge } from './shared';
 import {
-  ApplicationHeader, ClientEndpoints, RemoveApplication, ResourceClientEditor,
-  type ApplicationRegister, type ApplicationWrite, type ResourceApplication, type ResourceClient,
+  ApplicationHeader, ClientEndpoints, type ApplicationWrite, type Resource,
 } from './applications';
 
 export function ResourceCard({
-  application, issuer, members, groups, active, actions, remove, modalReauth,
-  onModalOpenChange, register, change, changeSecret,
+  resource, issuer, members, groups, active, actions, addClient, editClient, change, changeSecret,
 }: {
-  application: ResourceApplication;
-  issuer?: string | null;
+  resource: Resource;
+  issuer: string;
   members: { id: string; email: string; disabled: boolean }[];
   groups: { id: string; name: string }[];
   active: boolean;
   actions: ReactNode;
-  remove: ReactNode;
-
-  modalReauth: ReactNode;
-  onModalOpenChange: (open: boolean) => void;
-  register: ApplicationRegister;
+  addClient: () => void;
+  editClient: (id: string) => void;
   change: ApplicationWrite;
   changeSecret: (name: string, body: SecretChange) => Promise<void>;
 }) {
   const { t } = useI18n();
-
-  const { resource, clients, sources, connections } = application;
-  const endpoint = `/applications/${application.id}`;
-  const clientsEndpoint = endpoint + '/resource/clients';
-  type ClientDialog = { kind: 'add' } | { kind: 'edit' | 'delete'; client: ResourceClient };
-  const [dialog, setDialog] = useState<ClientDialog & { application: ResourceApplication }>();
-  const close = () => {
-    setDialog(undefined);
-    onModalOpenChange(false);
-  };
-  const open = (next: ClientDialog) => {
-    setDialog({ ...next, application });
-    onModalOpenChange(true);
-  };
+  const { clients, sources, connections } = resource;
+  const endpoint = `/resources/${resource.id}`;
   return (
-    <section className="card" aria-label={application.name}>
-      <ApplicationHeader application={application} actions={actions} />
+    <section className="card" id={'resource-' + resource.id} tabIndex={-1} aria-label={resource.name}>
+      <ApplicationHeader name={resource.name} enabled={resource.enabled} badge={t('apiResource')} launchUrl={resource.launch_url || undefined} actions={actions} />
       <div className="card-body">
         <ClientEndpoints id={resource.id} issuer={issuer} resource />
         <CopyValueField label={t('resourceURI')} value={resource.uri} />
@@ -224,9 +207,9 @@ export function ResourceCard({
 
         <div className="form-stack">
           <div className="item-row">
-            <h3>{t('oauthClients')}</h3>
-            {active && <button type="button" className="btn btn-secondary btn-sm" onClick={() => open({ kind: 'add' })}>
-              <Icon name="plus" size={15} /> {t('addClient')}
+            <h3>{t('authorizedApplications')}</h3>
+            {active && <button type="button" className="btn btn-secondary btn-sm" onClick={addClient}>
+              <Icon name="plus" size={15} /> {t('addClientForResource')}
             </button>}
           </div>
           {clients.length === 0 && <p className="field-help">{t('noClientsRegistered')}</p>}
@@ -240,34 +223,16 @@ export function ResourceCard({
                 <StatusBadge tone="neutral" dot={false}>{client.token_endpoint_auth_method}</StatusBadge>
                 {client.allow_offline && <StatusBadge tone="info" dot={false}>{t('offlineAllowed')}</StatusBadge>}
               </div>
-              <ClientEndpoints id={client.id} redirectUris={client.redirect_uris} />
               <div className="tag-list">{client.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
-              {client.client_type === 'confidential_web' && (
-                <SecretRotation object={client} kind="mcp-client" active={active} change={changeSecret} />
-              )}
               {active && (
-                <div className="btn-group">
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => open({ kind: 'edit', client })}>{t('editClient')}</button>
-                  <Form variant="secondary" size="sm" className="form-inline-action"
-                    submit={client.enabled ? t('disable') : t('enable')}
-                    action={() => change(clientsEndpoint + '/' + client.id, {
-                      revision: application.revision, enabled: !client.enabled,
-                    }, 'PATCH')} />
-                  <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => open({ kind: 'delete', client })}>{t('deleteClient')}</button>
-                </div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => editClient(client.id)}>
+                  {t('editApplication')}
+                </button>
               )}
             </div>
           ))}
         </div>
-        {remove}
       </div>
-      {dialog?.kind === 'delete' ? (
-        <RemoveApplication name={dialog.client.name} client close={close} reauth={modalReauth}
-          remove={() => change(clientsEndpoint + '/' + dialog.client.id, { revision: dialog.application.revision }, 'DELETE')} />
-      ) : dialog && (
-        <ResourceClientEditor application={dialog.application} client={dialog.kind === 'edit' ? dialog.client : undefined}
-          close={close} reauth={modalReauth} register={register} save={change} />
-      )}
     </section>
   );
 }

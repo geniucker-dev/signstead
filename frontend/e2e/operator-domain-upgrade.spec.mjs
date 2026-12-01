@@ -26,7 +26,7 @@ function sql(statement) {
   return result.stdout.toString().trim();
 }
 
-test('0022–0025 preserve domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
+test('0022–0026 preserve domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
   test.setTimeout(220_000);
   page.setDefaultTimeout(15_000);
   await page.goto(admin+'/console/claim');
@@ -219,7 +219,8 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
     'website_grants','access_tokens','mcp_scopes','mcp_client_scopes','mcp_user_scopes',
     'mcp_grants','mcp_tokens','mcp_refresh_families','mcp_refresh_tokens',
   ];
-  const copy=table=>'INSERT INTO '+table+' SELECT * FROM fixture_current.'+table+';';
+  const copy=table=>'INSERT INTO '+table+' SELECT * FROM fixture_current.'+
+    (table==='mcp_client_scopes'?'client_resource_scopes':table)+';';
   sql(`BEGIN;
     CREATE TABLE _sqlx_migrations (LIKE fixture_current._sqlx_migrations INCLUDING ALL);
     INSERT INTO _sqlx_migrations SELECT * FROM fixture_current._sqlx_migrations WHERE version<=23;
@@ -231,25 +232,27 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
     ${preserved.slice(0,3).map(copy).join('\n')}
     INSERT INTO clients (project_id,id,name,redirect_uri,login_uri,secret_digest,token_auth_method,allow_no_pkce,
       secret_revision,previous_secret_digest,previous_secret_expires_at)
-      SELECT c.project_id,c.id,a.name,u.uri,a.launch_url,c.secret_digest,c.token_auth_method,c.allow_no_pkce,
+      SELECT c.project_id,c.id,c.name,u.uri,c.launch_url,c.secret_digest,c.token_auth_method,c.allow_no_pkce,
         c.secret_revision,c.previous_secret_digest,c.previous_secret_expires_at
-      FROM fixture_current.clients c JOIN fixture_current.applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
-      JOIN fixture_current.website_redirect_uris u ON (u.project_id,u.client_id)=(c.project_id,c.id);
+      FROM fixture_current.oauth_clients c
+      JOIN fixture_current.client_redirect_uris u ON (u.project_id,u.client_id)=(c.project_id,c.id) WHERE c.oidc_enabled;
     INSERT INTO mcp_resources (project_id,id,name,uri,secret_digest,enabled,secret_revision,previous_secret_digest,previous_secret_expires_at)
-      SELECT r.project_id,r.id,a.name,r.uri,r.secret_digest,a.enabled,r.secret_revision,r.previous_secret_digest,r.previous_secret_expires_at
-      FROM fixture_current.mcp_resources r JOIN fixture_current.applications a ON (a.project_id,a.id)=(r.project_id,r.application_id);
+      SELECT r.project_id,r.id,r.name,r.uri,r.secret_digest,r.enabled,r.secret_revision,r.previous_secret_digest,r.previous_secret_expires_at
+      FROM fixture_current.api_resources r;
     INSERT INTO mcp_clients (project_id,id,resource_id,name,redirect_uri,secret_digest,enabled,allow_offline,
       secret_revision,previous_secret_digest,previous_secret_expires_at)
-      SELECT c.project_id,c.id,c.resource_id,c.name,u.uri,c.secret_digest,c.enabled,c.allow_offline,
+      SELECT c.project_id,c.id,a.resource_id,c.name,u.uri,c.secret_digest,c.enabled,a.allow_offline,
         c.secret_revision,c.previous_secret_digest,c.previous_secret_expires_at
-      FROM fixture_current.mcp_clients c JOIN fixture_current.resource_client_redirect_uris u ON (u.project_id,u.client_id)=(c.project_id,c.id);
+      FROM fixture_current.oauth_clients c
+      JOIN fixture_current.client_resource_access a ON (a.project_id,a.client_id)=(c.project_id,c.id)
+      JOIN fixture_current.client_redirect_uris u ON (u.project_id,u.client_id)=(c.project_id,c.id) WHERE NOT c.oidc_enabled;
     ${preserved.slice(3).map(copy).join('\n')}
     COMMIT`);
   expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('23');
   expect(sql("SELECT to_regclass('public.applications') IS NULL")).toBe('t');
 
   expect((await fixture('/fixture/restart?keep-hosts=1')).status).toBe(200);
-  expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('25');
+  expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('26');
   expect((await userinfo()).status).toBe(200);
   await member.goto(rp+'/mcp-client');
   await callMcp();
@@ -273,17 +276,20 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
   await expect(operator.getByRole('link',{name:'Open project admin',exact:true})).toHaveAttribute('href',primary+'/admin');
   const {applications}=await api(account,projectAdminApi+'/applications');
   expect(applications).toEqual(expect.arrayContaining([
-    expect.objectContaining({type:'oidc',name:'Legacy website',launch_url:launch,enabled:true,
-      oidc:expect.objectContaining({id:credentials.id,redirect_uris:[callback],consent_mode:'implicit'})}),
-    expect.objectContaining({type:'resource',name:'Legacy resource',enabled:true,
-      resource:expect.objectContaining({id:resource.id,uri:resourceURI}),
-      clients:[expect.objectContaining({id:client.id,redirect_uris:[clientCallback],scopes:[scope],allow_offline:true})],
+    expect.objectContaining({oidc_enabled:true,name:'Legacy website',launch_url:launch,enabled:true,
+      id:credentials.id,redirect_uris:[callback],consent_mode:'implicit'}),
+    expect.objectContaining({oidc_enabled:false,id:client.id,redirect_uris:[clientCallback],
+      resource_grants:[expect.objectContaining({resource_id:resource.id,scopes:[scope],allow_offline:true})]}),
+  ]));
+  const {resources}=await api(account,projectAdminApi+'/resources');
+  expect(resources).toEqual(expect.arrayContaining([
+    expect.objectContaining({name:'Legacy resource',enabled:true,id:resource.id,uri:resourceURI,
       sources:[expect.objectContaining({kind:'member',subject,scope})]}),
   ]));
   await projectNavigation(account).getByRole('button',{name:'Applications',exact:true}).click();
-  for(const name of ['Legacy website','Legacy resource']) {
-    await expect(account.getByRole('heading',{name,exact:true})).toBeVisible();
-  }
+  await expect(account.getByRole('heading',{name:'Legacy website',exact:true})).toBeVisible();
+  await projectNavigation(account).getByRole('button',{name:'API Resources',exact:true}).click();
+  await expect(account.getByRole('heading',{name:'Legacy resource',exact:true})).toBeVisible();
   expect((await userinfo()).status).toBe(200);
   await member.goto(rp+'/mcp-client');
   await callMcp();

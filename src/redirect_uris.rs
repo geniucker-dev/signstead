@@ -1,21 +1,6 @@
 use crate::*;
 use url::Url;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    Website,
-    ResourceClient,
-}
-
-impl Kind {
-    fn table(self) -> &'static str {
-        match self {
-            Self::Website => "website_redirect_uris",
-            Self::ResourceClient => "resource_client_redirect_uris",
-        }
-    }
-}
-
 // Keep the original path and query, including escaping and case, when comparing loopback URIs.
 fn loopback(raw: &str) -> Option<(&str, &str)> {
     let remainder = raw.strip_prefix("http://")?;
@@ -113,32 +98,24 @@ fn is_reserved_host(
         .any(|name| host.eq_ignore_ascii_case(name.trim_end_matches('.')))
 }
 
-async fn registered(
-    tx: &mut Tx<'_>,
-    kind: Kind,
-    project: Uuid,
-    client: Uuid,
-) -> Result<Vec<String>> {
-    let query = format!(
-        "SELECT uri FROM {} WHERE project_id=$1 AND client_id=$2",
-        kind.table()
-    );
-    Ok(sqlx::query_scalar(&query)
-        .bind(project)
-        .bind(client)
-        .fetch_all(&mut **tx)
-        .await?)
+async fn registered(tx: &mut Tx<'_>, project: Uuid, client: Uuid) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT uri FROM client_redirect_uris WHERE project_id=$1 AND client_id=$2",
+    )
+    .bind(project)
+    .bind(client)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 pub(crate) async fn matches(
     tx: &mut Tx<'_>,
-    kind: Kind,
     project: Uuid,
     client: Uuid,
     native: bool,
     requested: &str,
 ) -> Result<bool> {
-    Ok(registered(tx, kind, project, client)
+    Ok(registered(tx, project, client)
         .await?
         .iter()
         .any(|uri| covers(native, uri, requested)))
@@ -149,54 +126,47 @@ pub(crate) async fn replace(
     tx: &mut Tx<'_>,
     app: &App,
     project: &Project,
-    kind: Kind,
     client: Uuid,
     native: bool,
     uris: &[String],
 ) -> Result<()> {
-    let existing = registered(tx, kind, project.id, client).await?;
+    let existing = registered(tx, project.id, client).await?;
     validate(app, project, uris, native, &existing)?;
-    save(tx, kind, project.id, client, native, uris).await
+    save(tx, project.id, client, native, uris).await
 }
 
 async fn save(
     tx: &mut Tx<'_>,
-    kind: Kind,
     project: Uuid,
     client: Uuid,
     native: bool,
     uris: &[String],
 ) -> Result<()> {
-    let table = kind.table();
-    let removed = sqlx::query(&format!(
-        "DELETE FROM {table} WHERE project_id=$1 AND client_id=$2 AND NOT (uri=ANY($3))"
-    ))
+    let removed = sqlx::query(
+        "DELETE FROM client_redirect_uris WHERE project_id=$1 AND client_id=$2 AND NOT (uri=ANY($3))"
+    )
     .bind(project)
     .bind(client)
     .bind(uris)
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    sqlx::query(&format!(
-        "INSERT INTO {table} (project_id,client_id,uri) SELECT $1,$2,unnest($3::text[]) ON CONFLICT DO NOTHING"
-    )).bind(project).bind(client).bind(uris).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO client_redirect_uris (project_id,client_id,uri) SELECT $1,$2,unnest($3::text[]) ON CONFLICT DO NOTHING"
+    ).bind(project).bind(client).bind(uris).execute(&mut **tx).await?;
     if removed == 0 {
         return Ok(());
     }
-    let statements = match kind {
-        Kind::Website => [
-            ("authorizations", "q.client_id=$2"),
-            ("authorization_codes", "q.client_id=$2"),
-        ],
-        Kind::ResourceClient => [
-            ("mcp_requests", "q.client_id=$2"),
-            (
-                "mcp_codes",
-                "EXISTS (SELECT 1 FROM mcp_grants g
-                WHERE (g.project_id,g.id)=(q.project_id,q.grant_id) AND g.client_id=$2)",
-            ),
-        ],
-    };
+    let statements = [
+        ("authorizations", "q.client_id=$2"),
+        ("authorization_codes", "q.client_id=$2"),
+        ("mcp_requests", "q.client_id=$2"),
+        (
+            "mcp_codes",
+            "EXISTS (SELECT 1 FROM mcp_grants g
+            WHERE (g.project_id,g.id)=(q.project_id,q.grant_id) AND g.client_id=$2)",
+        ),
+    ];
     for (table, owner) in statements {
         let filter = format!("FROM {table} q WHERE q.project_id=$1 AND {owner}");
         let callbacks: Vec<String> = sqlx::query_scalar(&format!(

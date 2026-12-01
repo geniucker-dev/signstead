@@ -2,11 +2,11 @@
 
 [English](README.md) · 简体中文
 
-Signstead 为 OIDC 应用提供按项目隔离的统一登录，为 API 和 MCP 服务提供 OAuth 授权。在控制台的**应用**中，可以统一管理回调地址、成员和用户组准入以及已授权连接。每个项目拥有独立的 HTTPS 登录域名、成员目录和签名密钥。
+Signstead 为 OIDC 应用提供按项目隔离的统一登录，为 API 和 MCP 服务提供 OAuth 授权。项目管理员在**应用**中管理 OAuth 客户端和回调地址，在 **API 资源**中管理受保护的服务、权限范围和成员准入。每个项目拥有独立的 HTTPS 登录域名、成员目录和签名密钥。
 
 控制台与成员门户默认跟随浏览器语言，支持英语和简体中文，也可在语言菜单中锁定语言。
 
-实例台负责项目域名、生命周期、首位管理员交接和应急访问。项目管理员通过项目账号登录 `https://id.example1.com/admin`，管理应用、成员、群组、访问权限和审计。
+实例台负责项目域名、生命周期、首位管理员交接和应急访问。项目管理员通过项目账号登录 `https://id.example1.com/admin`。项目后台提供**总览**、**应用**、**API 资源**、**成员与邀请**、**用户组**和**审计日志**。
 
 ## 快速开始
 
@@ -30,7 +30,7 @@ cargo test --locked
 (cd frontend && bun test && bun run build)
 ```
 
-将 `SIGNSTEAD_TEST_DATABASE_URL` 指向测试角色可创建 schema 的临时 PostgreSQL 数据库，即可一并运行迁移和 OAuth 集成测试。测试会创建独立 schema、将带存量数据的 0023 经 0024 升级至 0025，并调用控制台与项目路由。
+将 `SIGNSTEAD_TEST_DATABASE_URL` 指向测试角色可创建 schema 的临时 PostgreSQL 数据库，即可一并运行迁移和 OAuth 集成测试。测试会创建独立 schema、将带存量数据的 0023 经 0024、0025 升级至 0026，并调用控制台与项目路由。0026 保留已登记的客户端 ID、资源 ID、回调地址、密钥和现有连接，并允许一个客户端访问多个资源。
 
 浏览器测试需要 Rust、Bun 1.4.3、PostgreSQL 命令行工具、OpenSSL 和 `script`。Bun 同时运行测试执行器和本地依赖方。先安装固定版本的 Playwright 浏览器，再在仓库目录运行测试：
 

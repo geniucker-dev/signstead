@@ -1,6 +1,6 @@
 import { useI18n } from './i18n/context';
-import { useState, type ReactNode } from 'react';
-import { CopyValueField, Field, Form, Icon, ModalDialog, SegmentedControl, SelectField, StatusBadge } from './shared';
+import { useId, useState, type ReactNode } from 'react';
+import { Callout, CopyValueField, Field, Form, Icon, ModalDialog, SegmentedControl, StatusBadge } from './shared';
 import type { SecretState } from './secret_rotation';
 
 export type ClientType = 'confidential_web' | 'native_public';
@@ -9,39 +9,54 @@ type ClientCredentials = Omit<SecretState, 'secret_revision'> & (
   | { client_type: 'confidential_web'; secret_revision: string }
   | { client_type: 'native_public'; secret_revision: null }
 );
-export type WebsiteClient = ClientCredentials & {
+export type ResourceGrant = {
+  resource_id: string;
+  resource_name: string;
+  resource_uri: string;
+  scopes: string[];
+  allow_offline: boolean;
+};
+export type ResourceClient = Pick<ResourceGrant, 'scopes' | 'allow_offline'> & {
+  id: string;
+  name: string;
+  enabled: boolean;
+  token_endpoint_auth_method: string;
+};
+export type ResourceSource = { scope: string; kind: 'member' | 'group'; subject: string };
+export type ApplicationConnection = {
+  kind: 'website' | 'resource';
+  id: string;
+  user_id: string;
+  member: string;
+  client: string;
+  resource?: string;
+  scopes: string[];
+  offline_until?: string | null;
+};
+export type Application = ClientCredentials & {
+  enabled: boolean;
+  revision: string;
+  oidc_enabled: boolean;
+  launch_url: string | null;
   redirect_uris: string[];
   token_auth_method: string;
   allow_no_pkce: boolean;
   consent_mode: 'implicit' | 'explicit';
+  resource_grants: ResourceGrant[];
+  connections: ApplicationConnection[];
 };
-export type Resource = SecretState & { uri: string; scopes: ApplicationScope[] };
-export type ResourceClient = ClientCredentials & {
+export type Resource = SecretState & {
+  uri: string;
   enabled: boolean;
-  allow_offline: boolean;
-  token_endpoint_auth_method: string;
-  redirect_uris: string[];
-  scopes: string[];
-};
-export type ResourceSource = { scope: string; kind: 'member' | 'group'; subject: string };
-export type ApplicationConnection = {
-  id: string;
-  user_id?: string;
-  member: string;
-  client: string;
-  scopes: string[];
-  offline_until?: string | null;
-};
-type ApplicationBase = { id: string; name: string; launch_url: string | null; enabled: boolean; revision: string; connections: ApplicationConnection[] };
-export type ResourceApplication = ApplicationBase & {
-  type: 'resource';
-  resource: Resource;
+  launch_url: string | null;
+  revision: string;
+  scopes: ApplicationScope[];
   clients: ResourceClient[];
   sources: ResourceSource[];
+  connections: ApplicationConnection[];
 };
-export type Application = (ApplicationBase & { type: 'oidc'; oidc: WebsiteClient }) | ResourceApplication;
 export type ApplicationWrite = (endpoint: string, body: unknown, method?: 'PATCH' | 'DELETE') => Promise<void>;
-export type ApplicationRegister = (name: string, endpoint: `/applications${string}`, body: Record<string, unknown>) => Promise<void>;
+export type ApplicationRegister = (name: string, endpoint: '/applications' | '/resources', body: Record<string, unknown>) => Promise<void>;
 
 type RedirectIssue = 'invalid' | 'duplicate' | 'localhost';
 function redirectIssue(uri: string, native: boolean): RedirectIssue | undefined {
@@ -63,6 +78,7 @@ function RedirectEditor({ entries, onChange, native, existing }: {
   entries: string[]; onChange: (uris: string[]) => void; native: boolean; existing?: string[];
 }) {
   const { t } = useI18n();
+  const errorId = useId();
 
   return (
     <fieldset className="application-fields">
@@ -84,6 +100,7 @@ function RedirectEditor({ entries, onChange, native, existing }: {
                 spellCheck={false}
                 aria-label={t('redirectURIPosition', { position: index + 1 })}
                 aria-invalid={Boolean(issue)}
+                aria-describedby={issue ? errorId + index : undefined}
                 value={uri}
                 placeholder={native ? 'http://127.0.0.1/callback' : 'https://app.example.org/callback'}
                 onChange={event => onChange(entries.map((value, row) => row === index ? event.target.value : value))}
@@ -101,7 +118,7 @@ function RedirectEditor({ entries, onChange, native, existing }: {
                 <Icon name="x" size={16} />
               </button>
             </div>
-            {issue && <p className="field-help" role="status">
+            {issue && <p className="field-help" role="status" id={errorId + index}>
               {issue === 'duplicate'
                 ? t('error.duplicate_redirect_uri')
                 : issue === 'localhost'
@@ -157,111 +174,189 @@ function ScopeEditor({ entries, onChange }: {
   );
 }
 
-function ClientTypeField({ clientType, onChange, disabled }: {
-  clientType: ClientType; onChange: (value: ClientType) => void; disabled: boolean
-}) {
-  const { t } = useI18n();
-
-  return (
-    <SelectField name="client_type" label={t('clientType')} value={clientType}
-      onChange={value => onChange(value as ClientType)} disabled={disabled}>
-      <option value="confidential_web">{t('confidentialWeb')}</option>
-      <option value="native_public">{t('nativeCLIPublic')}</option>
-    </SelectField>
-  );
-}
-
 function validRedirects(uris: string[], native: boolean, existing?: string[]) {
   return uris.length >= 1 && uris.length <= 32 && new Set(uris).size === uris.length
     && uris.every(uri => existing?.includes(uri) || !redirectIssue(uri, native));
 }
 
-export function ApplicationEditor({ application, close, reauth, save, register }: {
-  application?: Application; close: () => void; reauth: ReactNode;
-  save: ApplicationWrite; register: ApplicationRegister
+type ApplicationKind = 'web' | 'native' | 'api';
+const applicationKinds = [
+  { value: 'web', label: 'webApplication', help: 'webApplicationHelp' },
+  { value: 'native', label: 'nativeApplication', help: 'nativeApplicationHelp' },
+  { value: 'api', label: 'apiClient', help: 'apiClientHelp' },
+] as const;
+
+type GrantOptions = Pick<ResourceGrant, 'scopes' | 'allow_offline'>;
+const emptyGrant = { scopes: [], allow_offline: false };
+
+export function ApplicationEditor({ application, resources, resourceId, createResource, close, reauth, save, register }: {
+  application?: Application; resources: Resource[]; resourceId?: string;
+  createResource: () => void; close: () => void; reauth: ReactNode;
+  save: ApplicationWrite; register: ApplicationRegister;
 }) {
   const { t } = useI18n();
+  const descriptionId = useId();
+  const [kind, setKind] = useState<ApplicationKind>(application
+    ? !application.oidc_enabled ? 'api' : application.client_type === 'native_public' ? 'native' : 'web'
+    : resourceId ? 'api' : 'web');
+  const [redirects, setRedirects] = useState(application?.redirect_uris ?? ['']);
+  const [apiClientType, setApiClientType] = useState<ClientType>(application?.client_type ?? 'confidential_web');
+  const [consent, setConsent] = useState<'implicit' | 'explicit'>(application?.consent_mode ?? 'implicit');
+  const [method, setMethod] = useState(application?.token_auth_method ?? 'client_secret_basic');
+  const [allowNoPkce, setAllowNoPkce] = useState(application?.allow_no_pkce ?? false);
+  const [grants, setGrants] = useState<Record<string, GrantOptions>>(() => {
+    if (application) return Object.fromEntries(application.resource_grants.map(grant => [grant.resource_id, grant]));
+    const initialResource = resourceId ?? (resources.length === 1 ? resources[0].id : undefined);
+    return initialResource ? { [initialResource]: emptyGrant } : {};
+  });
+  const oidc = kind !== 'api';
+  const native = kind === 'native' || (kind === 'api' && apiClientType === 'native_public');
+  const needsResource = !oidc && !application && resources.length === 0;
+  const resourceGrants = resources.flatMap(resource => {
+    const options = grants[resource.id];
+    if (!options) return [];
+    return [{
+      resource_id: resource.id, allow_offline: options.allow_offline,
+      scopes: options.scopes.filter(scope => resource.scopes.some(definition => definition.scope === scope)),
+    }];
+  });
+  const initialGrants = application?.resource_grants ?? [];
+  const invalidGrants = resourceGrants.some(grant => !grant.scopes.length
+    && !initialGrants.some(initial => initial.resource_id === grant.resource_id && !initial.scopes.length));
+  const submittedGrants = oidc && !application ? [] : resourceGrants;
+  const missingGrants = !oidc && !submittedGrants.length;
+  const blockedGrants = ((application || !oidc) && invalidGrants) || (missingGrants && (!application || resources.length > 0));
 
-  const website = application?.type === 'oidc' ? application.oidc : undefined;
-  const resource = application?.type === 'resource' ? application.resource : undefined;
-  const [type, setType] = useState<Application['type']>(application?.type ?? 'oidc');
-  const [redirects, setRedirects] = useState(website?.redirect_uris ?? ['']);
-  const [scopes, setScopes] = useState(resource?.scopes ?? [{ scope: '', description: '' }]);
-  const [clientType, setClientType] = useState<ClientType>(website?.client_type ?? 'confidential_web');
-  const [consent, setConsent] = useState<'implicit' | 'explicit'>(website?.consent_mode ?? 'implicit');
-  const [method, setMethod] = useState(website?.token_auth_method ?? 'client_secret_basic');
-  const native = clientType === 'native_public';
+  function selectResource(id: string, selected: boolean) {
+    setGrants(current => {
+      const next = { ...current };
+      if (selected) next[id] = initialGrants.find(grant => grant.resource_id === id) ?? emptyGrant;
+      else delete next[id];
+      return next;
+    });
+  }
+
   return (
-    <ModalDialog open onClose={close} title={application ? t('editApplication') : t('addApplication')}>
+    <ModalDialog open wide onClose={close} title={application ? t('editApplication') : t('addApplication')}>
       <div className="form-stack">
         {reauth}
         <Form submit={application ? t('saveChanges') : t('addApplication')}
-          disabled={type === 'oidc' && !validRedirects(redirects, native, website?.redirect_uris)}
+          disabled={!validRedirects(redirects, native, application?.redirect_uris)
+            || blockedGrants}
           extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
           action={async fields => {
             const body = {
-              name: fields.name, launch_url: fields.launch_url || null,
-              ...(type === 'oidc'
-                ? { redirect_uris: redirects, consent_mode: consent, token_auth_method: native ? 'none' : method, allow_no_pkce: !native && method === 'client_secret_post' && fields.allow_no_pkce === 'on' }
-                : { scopes }),
+              name: fields.name, redirect_uris: redirects, token_auth_method: native ? 'none' : method,
+              resource_grants: submittedGrants,
+              ...(oidc ? {
+                launch_url: fields.launch_url || null, consent_mode: consent,
+                allow_no_pkce: !native && method === 'client_secret_post' && allowNoPkce,
+              } : {}),
             };
             if (application) await save('/applications/' + application.id, { ...body, revision: application.revision }, 'PATCH');
             else await register(fields.name.trim(), '/applications', {
-              ...body, type, ...(type === 'oidc' ? { client_type: clientType } : { uri: fields.uri }),
+              ...body, oidc_enabled: oidc, client_type: native ? 'native_public' : 'confidential_web',
             });
             close();
           }}>
           {!application && (
-            <div className="choice-grid" role="radiogroup" aria-label={t('applicationType')}>
-              {(['oidc', 'resource'] as const).map(choice => (
-                <label key={choice} className={'choice-card' + (choice === type ? ' is-selected' : '')}>
-                  <input type="radio" name="application_type" checked={choice === type} onChange={() => setType(choice)} />
-                  <span className="choice-card-title">{choice === 'oidc' ? t('webApplicationOIDC') : t('apiMCPService')}</span>
-                </label>
-              ))}
-            </div>
+            <fieldset className="application-fields">
+              <legend className="field-label">{t('applicationType')}</legend>
+              <div className="choice-grid application-kind-grid">
+                {applicationKinds.map(choice => (
+                  <label key={choice.value} className={'choice-card' + (choice.value === kind ? ' is-selected' : '')}>
+                    <input type="radio" name="application_type" aria-label={t(choice.label)} aria-describedby={descriptionId + choice.value} checked={choice.value === kind} onChange={() => setKind(choice.value)} />
+                    <span className="choice-card-title">{t(choice.label)}</span>
+                    <span className="choice-card-desc" id={descriptionId + choice.value}>{t(choice.help)}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
           )}
-          <Field name="name" label={type === 'oidc' ? t('applicationName') : t('serviceName')}
-            initial={application?.name} maxLength={100} />
-          {type === 'resource' ? (
+          {needsResource ? (
+            <Callout tone="warning">
+              <p>{t('apiClientNeedsResource')}</p>
+              <button type="button" className="btn btn-secondary" onClick={createResource}>{t('createResourceFirst')}</button>
+            </Callout>
+          ) : (
             <>
-              <Field name="uri" type="url" mono label={t('resourceURI')} initial={resource?.uri}
-                readOnly={Boolean(resource)} placeholder="https://api.example.org/v1" />
-              <ScopeEditor entries={scopes} onChange={setScopes} />
-            </>
-          ) : <RedirectEditor entries={redirects} onChange={setRedirects} native={native} existing={website?.redirect_uris} />}
-          <Field name="launch_url" type="url" mono required={false}
-            label={t('launchURLOptional')}
-            initial={application?.launch_url ?? ''} placeholder="https://app.example.org/"
-            help={type === 'resource' ? t('resourceLaunchURLHelp') : t('leaveBlankToHideTheShortcutInTheMemberPortal')} />
-          {type === 'oidc' && (
-            <>
-              <SegmentedControl label={t('authorizationConsent')} value={consent} onChange={setConsent}
+              <Field name="name" label={t('applicationName')} initial={application?.name} maxLength={100} />
+              {!oidc && !application && <SegmentedControl label={t('credentialType')} value={apiClientType} onChange={setApiClientType}
                 options={[
-                  { value: 'implicit', label: t('skipConsentFirstParty') },
-                  { value: 'explicit', label: t('askForConsent') },
-                ]} />
-              <details className="disclosure">
-                <summary><span>{t('advancedOIDCSettings')}</span><Icon name="chevron-down" size={16} /></summary>
+                  { value: 'confidential_web', label: t('confidentialCredential') },
+                  { value: 'native_public', label: t('publicCredential') },
+                ]} />}
+              <RedirectEditor entries={redirects} onChange={setRedirects} native={native} existing={application?.redirect_uris} />
+              {oidc && <>
+                <Field name="launch_url" type="url" mono required={false} label={t('launchURLOptional')}
+                  initial={application?.launch_url ?? ''} placeholder="https://app.example.org/"
+                  help={t('leaveBlankToHideTheShortcutInTheMemberPortal')} />
+                <SegmentedControl label={t('authorizationConsent')} value={consent} onChange={setConsent}
+                  options={[
+                    { value: 'implicit', label: t('skipConsentFirstParty') },
+                    { value: 'explicit', label: t('askForConsent') },
+                  ]} />
+              </>}
+              {!native && <details className="disclosure">
+                <summary><span>{t('advancedSettings')}</span><Icon name="chevron-down" size={16} /></summary>
                 <div className="disclosure-body">
-                  <ClientTypeField clientType={clientType} onChange={setClientType} disabled={Boolean(application)} />
-                  {!native && (
-                    <>
-                      <SegmentedControl label={t('tokenAuthentication')} value={method} onChange={setMethod}
-                        options={[
-                          { value: 'client_secret_basic', label: 'client_secret_basic' },
-                          { value: 'client_secret_post', label: 'client_secret_post' },
-                        ]} />
-                      {method === 'client_secret_post' && (
-                        <label className="check-row">
-                          <input name="allow_no_pkce" type="checkbox" defaultChecked={website?.allow_no_pkce} />
-                          <span>{t('allowLegacyClientsToOmitPKCE')}</span>
-                        </label>
-                      )}
-                    </>
+                  <SegmentedControl label={t('tokenAuthentication')} value={method} onChange={setMethod}
+                    options={[
+                      { value: 'client_secret_basic', label: 'client_secret_basic' },
+                      { value: 'client_secret_post', label: 'client_secret_post' },
+                    ]} />
+                  {oidc && method === 'client_secret_post' && (
+                    <label className="check-row">
+                      <input type="checkbox" checked={allowNoPkce} onChange={event => setAllowNoPkce(event.target.checked)} />
+                      <span>{t('allowLegacyClientsToOmitPKCE')}</span>
+                    </label>
                   )}
                 </div>
-              </details>
+              </details>}
+              {(!oidc || application) && resources.length > 0 && (
+                <fieldset className="application-fields">
+                  <legend className="field-label">{t('apiResources')}</legend>
+                  {resources.map(resource => {
+                    const options = grants[resource.id];
+                    return <div key={resource.id} className="surface-inset">
+                      <label className="check-row">
+                        <input type="checkbox" checked={Boolean(options)} onChange={event => selectResource(resource.id, event.target.checked)} />
+                        <strong>{resource.name}</strong>
+                      </label>
+                      {options && <>
+                        <fieldset className="application-fields">
+                          <legend className="field-label">{t('scopes')}</legend>
+                          {resource.scopes.map(scope => <label className="check-row" key={scope.scope}>
+                            <input type="checkbox" checked={options.scopes.includes(scope.scope)} onChange={event => {
+                              const selected = event.target.checked;
+                              setGrants(current => {
+                                const options = current[resource.id];
+                                if (!options) return current;
+                                const scopes = selected ? [...options.scopes, scope.scope] : options.scopes.filter(item => item !== scope.scope);
+                                return { ...current, [resource.id]: { ...options, scopes } };
+                              });
+                            }} />
+                            <span><code>{scope.scope}</code> · {scope.description}</span>
+                          </label>)}
+                        </fieldset>
+                        <label className="check-row">
+                          <input type="checkbox" checked={options.allow_offline} onChange={event => {
+                            const allow_offline = event.target.checked;
+                            setGrants(current => {
+                              const options = current[resource.id];
+                              return options ? { ...current, [resource.id]: { ...options, allow_offline } } : current;
+                            });
+                          }} />
+                          <span>{t('allowThisClientToRequestOfflineAccess')}</span>
+                        </label>
+                      </>}
+                    </div>;
+                  })}
+                  {blockedGrants && <p className="field-help" role="status">
+                    {t(missingGrants ? 'selectAnApiResource' : 'selectScopesForEachApiResource')}
+                  </p>}
+                </fieldset>
+              )}
             </>
           )}
         </Form>
@@ -270,12 +365,43 @@ export function ApplicationEditor({ application, close, reauth, save, register }
   );
 }
 
-export function RemoveApplication({ name, client, close, remove, reauth }: {
-  name: string; client?: boolean; close: () => void; remove: () => Promise<void>; reauth: ReactNode
+export function ResourceEditor({ resource, close, reauth, save, register }: {
+  resource?: Resource; close: () => void; reauth: ReactNode;
+  save: ApplicationWrite; register: ApplicationRegister;
+}) {
+  const { t } = useI18n();
+  const [scopes, setScopes] = useState(resource?.scopes ?? [{ scope: '', description: '' }]);
+  return <ModalDialog open onClose={close} title={resource ? t('editApiResource') : t('addApiResource')}>
+    <div className="form-stack">
+      {reauth}
+      <Form submit={resource ? t('saveChanges') : t('addApiResource')}
+        extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
+        action={async fields => {
+          const body = { name: fields.name, scopes };
+          if (resource) await save('/resources/' + resource.id, {
+            ...body, revision: resource.revision, ...(resource.launch_url ? { launch_url: fields.launch_url || null } : {}),
+          }, 'PATCH');
+          else await register(fields.name.trim(), '/resources', { ...body, uri: fields.uri });
+          close();
+        }}>
+        <Field name="name" label={t('resourceName')} initial={resource?.name} maxLength={100} />
+        <Field name="uri" type="url" mono label={t('resourceURI')} initial={resource?.uri}
+          readOnly={Boolean(resource)} placeholder="https://api.example.org/v1" />
+        {resource?.launch_url && <Field name="launch_url" type="url" mono required={false}
+          label={t('launchURLOptional')} initial={resource.launch_url}
+          help={t('leaveBlankToHideTheShortcutInTheMemberPortal')} />}
+        <ScopeEditor entries={scopes} onChange={setScopes} />
+      </Form>
+    </div>
+  </ModalDialog>;
+}
+
+export function RemoveApplication({ name, resource, close, remove, reauth }: {
+  name: string; resource?: boolean; close: () => void; remove: () => Promise<void>; reauth: ReactNode
 }) {
   const { t } = useI18n();
 
-  const label = client ? t('deleteClient') : t('deleteApplication');
+  const label = resource ? t('deleteApiResource') : t('deleteApplication');
   return (
     <ModalDialog open onClose={close} title={label} description={name}>
       <div className="form-stack">
@@ -292,30 +418,30 @@ export function RemoveApplication({ name, client, close, remove, reauth }: {
   );
 }
 
-export function ApplicationHeader({ application, actions }: { application: Application; actions?: ReactNode }) {
+export function ApplicationHeader({ name, badge, enabled, launchUrl, actions }: { name: string; badge: string; enabled: boolean; launchUrl?: string | null; actions?: ReactNode }) {
   const { t } = useI18n();
 
   return (
     <div className="card-header">
       <div className="card-header-copy">
         <div className="item-row-title">
-          <h2>{application.name}</h2>
-          <StatusBadge tone="info" dot={false}>{application.type === 'oidc' ? t('webOIDC') : t('apiMCP')}</StatusBadge>
-          <StatusBadge tone={application.enabled ? 'success' : 'neutral'}>
-            {application.enabled ? t('enabled') : t('disabled')}
+          <h2>{name}</h2>
+          <StatusBadge tone="info" dot={false}>{badge}</StatusBadge>
+          <StatusBadge tone={enabled ? 'success' : 'neutral'}>
+            {enabled ? t('enabled') : t('disabled')}
           </StatusBadge>
         </div>
-        {application.launch_url
-          ? <a className="card-description mono" target="_blank" rel="noreferrer" href={application.launch_url}>{application.launch_url}</a>
-          : <p className="card-description">{t('launchURLNotSet')}</p>}
+        {launchUrl
+          ? <a className="card-description mono" target="_blank" rel="noreferrer" href={launchUrl}>{launchUrl}</a>
+          : launchUrl === null && <p className="card-description">{t('launchURLNotSet')}</p>}
       </div>
       {actions}
     </div>
   );
 }
 
-export function ClientEndpoints({ id, redirectUris, issuer, resource }: {
-  id: string; redirectUris?: string[]; issuer?: string | null; resource?: boolean
+export function ClientEndpoints({ id, redirectUris, issuer, resource, apiClient }: {
+  id: string; redirectUris?: string[]; issuer?: string | null; resource?: boolean; apiClient?: boolean
 }) {
   const { t } = useI18n();
 
@@ -326,8 +452,8 @@ export function ClientEndpoints({ id, redirectUris, issuer, resource }: {
         <>
           <CopyValueField label={t('issuerURL')} value={issuer} />
           <CopyValueField
-            label={resource ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
-            value={issuer + (resource ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
+            label={resource || apiClient ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
+            value={issuer + (resource || apiClient ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
         </>
       )}
       {redirectUris?.length ? (
@@ -337,53 +463,5 @@ export function ClientEndpoints({ id, redirectUris, issuer, resource }: {
         </div>
       ) : null}
     </div>
-  );
-}
-
-export function ResourceClientEditor({ application, client, close, reauth, save, register }: {
-  application: ResourceApplication; client?: ResourceClient; close: () => void; reauth: ReactNode;
-  save: ApplicationWrite; register: ApplicationRegister
-}) {
-  const { t } = useI18n();
-
-  const [redirects, setRedirects] = useState(client?.redirect_uris ?? ['']);
-  const [clientType, setClientType] = useState<ClientType>(client?.client_type ?? 'confidential_web');
-  const native = clientType === 'native_public';
-  const endpoint = `/applications/${application.id}/resource/clients` as const;
-  return (
-    <ModalDialog open onClose={close} title={client ? t('editClient') : t('addClient')}>
-      <div className="form-stack">
-        {reauth}
-        <Form disabled={!validRedirects(redirects, native, client?.redirect_uris)} submit={client ? t('saveChanges') : t('addClient')}
-          extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
-          action={async fields => {
-            const body = {
-              revision: application.revision,
-              name: fields.name, redirect_uris: redirects, allow_offline: fields.allow_offline === 'on',
-              scopes: application.resource.scopes.filter(scope => fields['scope-' + scope.scope]).map(scope => scope.scope),
-            };
-            if (client) await save(endpoint + '/' + client.id, body, 'PATCH');
-            else await register(fields.name.trim(), endpoint, { ...body, client_type: clientType });
-            close();
-          }}>
-          <Field name="name" label={t('clientName')} initial={client?.name} maxLength={100} />
-          <ClientTypeField clientType={clientType} onChange={setClientType} disabled={Boolean(client)} />
-          <RedirectEditor entries={redirects} onChange={setRedirects} native={native} existing={client?.redirect_uris} />
-          <fieldset className="application-fields">
-            <legend className="field-label">{t('scopes')}</legend>
-            {application.resource.scopes.map(scope => (
-              <label className="check-row" key={scope.scope}>
-                <input name={'scope-' + scope.scope} type="checkbox" defaultChecked={client?.scopes.includes(scope.scope)} />
-                <span><code>{scope.scope}</code> · {scope.description}</span>
-              </label>
-            ))}
-          </fieldset>
-          <label className="check-row">
-            <input name="allow_offline" type="checkbox" defaultChecked={client?.allow_offline} />
-            <span>{t('allowThisClientToRequestOfflineAccess')}</span>
-          </label>
-        </Form>
-      </div>
-    </ModalDialog>
   );
 }

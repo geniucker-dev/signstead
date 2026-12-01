@@ -77,7 +77,15 @@ pub(super) async fn rotate(
         tx.commit().await?;
         return Err(invalid());
     }
-    let mut current = eligible(&mut tx, project, client, family.user_id, &family.scopes).await?;
+    let mut current = eligible(
+        &mut tx,
+        project,
+        client,
+        resource,
+        family.user_id,
+        &family.scopes,
+    )
+    .await?;
     if current.is_empty() {
         return Err(invalid());
     }

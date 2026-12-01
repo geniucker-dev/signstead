@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Signstead provides project-scoped sign-in for OIDC applications and OAuth authorization for API and MCP services. Project administrators manage both from **Applications** at `https://id.example1.com/admin`, including member and group assignments, redirect URIs, and authorized connections. Each project has a dedicated HTTPS login domain, member directory, and signing keys.
+Signstead provides project-scoped sign-in for OIDC applications and OAuth authorization for API and MCP services. At `https://id.example1.com/admin`, project administrators manage OAuth clients and redirect URIs under **Applications** and protected services, scopes, and member permissions under **API Resources**. Each project has a dedicated HTTPS login domain, member directory, and signing keys.
 
 The instance console handles project domains, lifecycle, initial administrator handoff, and emergency access. Project administrators sign in with their project account and manage the project on its login domain.
 
@@ -30,7 +30,7 @@ cargo test --locked
 (cd frontend && bun test && bun run build)
 ```
 
-Set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test role can create schemas to include the migration and OAuth integration test. It creates a temporary schema, upgrades seeded version 0023 data through 0024 and 0025, and drives the console and project routers.
+Set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test role can create schemas to include the migration and OAuth integration test. It creates a temporary schema, upgrades seeded version 0023 data through 0024, 0025, and 0026, and drives the console and project routers. Migration 0026 preserves registered client IDs, resource IDs, redirects, secrets, and existing connections while allowing each client to access multiple resources.
 
 The browser test suite requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `script`. Bun runs both the test runner and the local relying party. Install the pinned Playwright browser, then run the suites from the checkout:
 

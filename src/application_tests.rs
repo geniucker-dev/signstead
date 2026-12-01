@@ -18,6 +18,7 @@ const WEBSITE_URI: &str = "https://website.example.org/callback";
 const MCP_URI: &str = "https://tool.example.org/api";
 const LEGACY_WEBSITE_URI: &str = "https://legacy.example.org/return?escaped=%2f";
 const LEGACY_RESOURCE_URI: &str = "https://legacy-api.example.org";
+const LEGACY_RESOURCE_LAUNCH: &str = "https://legacy-api.example.org/Open?escaped=%2f";
 const MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Clone)]
@@ -114,6 +115,16 @@ impl Browser {
             .header(header::AUTHORIZATION, format!("Basic {credential}"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(query(body)))
+            .unwrap();
+        self.router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn userinfo(&self, tokens: &Value) -> Response {
+        let bearer = tokens["access_token"].as_str().unwrap();
+        let request = Request::get("/oauth/userinfo")
+            .header(header::HOST, self.host)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::empty())
             .unwrap();
         self.router.clone().oneshot(request).await.unwrap()
     }
@@ -348,6 +359,47 @@ async fn migrations_from_empty_database() {
         return;
     };
     MIGRATOR.run(&db).await.unwrap();
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn migration_0026_locks_runtime_tables_before_prune() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    migrate_through(&db, 25).await;
+
+    let migration = &MIGRATOR.migrations[25];
+    assert_eq!(migration.version, 26);
+    let (first_statement, remaining_sql) = migration.sql.split_once(';').unwrap();
+    let mut upgrade = db.begin().await.unwrap();
+    sqlx::query(first_statement)
+        .execute(&mut *upgrade)
+        .await
+        .unwrap();
+
+    let mut prune = db.acquire().await.unwrap();
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut *prune)
+        .await
+        .unwrap();
+    for table in ["mcp_codes", "mcp_tokens", "mcp_refresh_families"] {
+        let delete = format!("DELETE FROM {table} WHERE expires_at<=clock_timestamp()");
+        let result = sqlx::query(&delete).execute(&mut *prune).await;
+        let code = result
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(sqlx::error::DatabaseError::code);
+        assert_eq!(code.as_deref(), Some("55P03"), "{delete}: {result:?}");
+    }
+    prune.close().await.unwrap();
+
+    sqlx::raw_sql(remaining_sql)
+        .execute(&mut *upgrade)
+        .await
+        .unwrap();
+    upgrade.commit().await.unwrap();
     drop_test_schema(control, db, schema).await;
 }
 
@@ -703,7 +755,188 @@ async fn upgrade_and_application_protocol() {
         )]
     );
 
+    migrate_through(&db, 24).await;
+    sqlx::query(
+        "UPDATE applications a SET launch_url=$3 FROM mcp_resources r
+         WHERE (a.project_id,a.id)=(r.project_id,r.application_id) AND (r.project_id,r.id)=($1,$2)",
+    )
+    .bind(project)
+    .bind(legacy_resource)
+    .bind(LEGACY_RESOURCE_LAUNCH)
+    .execute(&db)
+    .await
+    .unwrap();
+    let legacy_mcp_code = security::token();
+    let legacy_mcp_transaction = security::token();
+    let legacy_mcp_browser = security::token();
+    let prior_mcp_secret = security::token();
+    let prior_resource_secret = security::token();
+    let request = json!({
+        "resource": LEGACY_RESOURCE_URI, "redirect_uri": "https://legacy-api.example.org/return?escaped=%2F",
+        "state":"legacy-mcp", "challenge":security::encode(&security::digest(&legacy_verifier)),
+        "scopes":["legacy.read"]
+    });
+    for (table, id, redirect) in [
+        (
+            "website_redirect_uris",
+            legacy_client,
+            "https://legacy.example.org/Z?escaped=%2F",
+        ),
+        (
+            "resource_client_redirect_uris",
+            legacy_mcp_client,
+            "https://legacy-api.example.org/Z?escaped=%2f",
+        ),
+    ] {
+        sqlx::query(&format!("INSERT INTO {table} VALUES ($1,$2,$3)"))
+            .bind(project)
+            .bind(id)
+            .bind(redirect)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    for (table, id, secret) in [
+        ("mcp_clients", legacy_mcp_client, &prior_mcp_secret),
+        ("mcp_resources", legacy_resource, &prior_resource_secret),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET secret_revision=gen_random_uuid(),
+            previous_secret_digest=$3,previous_secret_expires_at=clock_timestamp()+interval '1 hour'
+            WHERE (project_id,id)=($1,$2)"
+        ))
+        .bind(project)
+        .bind(id)
+        .bind(security::digest(secret))
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO website_consents (project_id,client_id,user_id,scopes)
+        VALUES ($1,$2,$3,ARRAY['openid','email'])",
+    )
+    .bind(project)
+    .bind(legacy_client)
+    .bind(member)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO access_tokens (project_id,digest,client_id,user_id,session_digest,scope)
+        VALUES ($1,'legacy-website-access',$2,$3,$4,'openid email')",
+    )
+    .bind(project)
+    .bind(legacy_client)
+    .bind(member)
+    .bind(&session_digest)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_requests (project_id,digest,browser_digest,client_id,request)
+        VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(project)
+    .bind(security::digest(&legacy_mcp_transaction))
+    .bind(security::digest(&legacy_mcp_browser))
+    .bind(legacy_mcp_client)
+    .bind(&request)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO mcp_requests (project_id,digest,browser_digest,client_id,request)
+        VALUES ($1,'orphan','browser',$2,jsonb_build_object('resource','https://unknown.example.org/mcp'))")
+        .bind(project).bind(legacy_mcp_client).execute(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_codes (project_id,digest,grant_id,user_id,session_digest,request)
+        VALUES ($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(project)
+    .bind(security::digest(&legacy_mcp_code))
+    .bind(legacy_grant)
+    .bind(member)
+    .bind(&session_digest)
+    .bind(&request)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    migrate_through(&db, 25).await;
+    let snapshot = async |table: &str, filter: &str| -> Value {
+        let record = if table == "mcp_requests" {
+            "to_jsonb(t)-'resource_id'"
+        } else {
+            "to_jsonb(t)"
+        };
+        sqlx::query_scalar(&format!(
+            "SELECT COALESCE(jsonb_agg(record ORDER BY record),'[]')
+            FROM (SELECT {record} AS record FROM {table} t {filter}) saved"
+        ))
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let mut preserved = Vec::new();
+    for table in [
+        "website_grants",
+        "website_group_grants",
+        "website_consents",
+        "authorizations",
+        "authorization_codes",
+        "access_tokens",
+        "mcp_requests",
+        "mcp_grants",
+        "mcp_codes",
+        "mcp_tokens",
+        "mcp_refresh_families",
+        "mcp_refresh_tokens",
+    ] {
+        let filter = if table == "mcp_requests" {
+            "WHERE digest<>'orphan'::bytea"
+        } else {
+            ""
+        };
+        preserved.push((table, snapshot(table, filter).await));
+    }
+    sqlx::query(
+        "INSERT INTO mcp_clients (project_id,id,resource_id,name,secret_digest)
+         SELECT project_id,$3,resource_id,'Conflicting client',secret_digest
+         FROM mcp_clients WHERE project_id=$1 AND id=$2",
+    )
+    .bind(project)
+    .bind(legacy_mcp_client)
+    .bind(legacy_client)
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut migration_connection = db.acquire().await.unwrap();
+    let collision = MIGRATOR.run(&mut *migration_connection).await.unwrap_err();
+    migration_connection.close().await.unwrap();
+    assert!(collision.to_string().contains("OAuth client IDs collide"));
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('oauth_clients') IS NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    );
+    sqlx::query("DELETE FROM mcp_clients WHERE project_id=$1 AND id=$2")
+        .bind(project)
+        .bind(legacy_client)
+        .execute(&db)
+        .await
+        .unwrap();
     MIGRATOR.run(&db).await.unwrap();
+    for (table, before) in preserved {
+        assert_eq!(snapshot(table, "").await, before, "{table}");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>("SELECT resource_id FROM mcp_requests")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        legacy_resource
+    );
     let historical_actors: Vec<(String, String, String)> =
         sqlx::query_as("SELECT action,actor_kind,actor_label FROM audit_events ORDER BY action")
             .fetch_all(&db)
@@ -842,28 +1075,117 @@ async fn upgrade_and_application_protocol() {
     assert_eq!(details["applications"], listed["applications"]);
     assert_eq!(details["clients"][0]["id"], legacy_client.to_string());
     let legacy = listed["applications"].as_array().unwrap();
-    assert_eq!(legacy.len(), 3);
-    assert_ne!(legacy[0]["id"], legacy[1]["id"]);
-    assert_eq!(legacy[0]["resource"]["id"], legacy_resource.to_string());
-    assert_eq!(legacy[0]["clients"][0]["id"], legacy_mcp_client.to_string());
+    assert_eq!(legacy.len(), 2);
+    let mcp = legacy
+        .iter()
+        .find(|row| row["id"] == legacy_mcp_client.to_string())
+        .unwrap();
+    assert_eq!(mcp["oidc_enabled"], false);
     assert_eq!(
-        legacy[0]["clients"][0]["redirect_uris"],
-        json!(["https://legacy-api.example.org/return?escaped=%2F"])
+        mcp["redirect_uris"],
+        json!([
+            "https://legacy-api.example.org/Z?escaped=%2f",
+            "https://legacy-api.example.org/return?escaped=%2F"
+        ])
     );
-    assert_eq!(legacy[0]["clients"][0]["scopes"], json!(["legacy.read"]));
-    assert_eq!(legacy[0]["enabled"], true);
-    assert_eq!(legacy[0]["launch_url"], Value::Null);
-    assert_eq!(legacy[1]["oidc"]["id"], legacy_client.to_string());
-    assert_eq!(legacy[1]["oidc"]["allow_no_pkce"], true);
-    assert_eq!(legacy[1]["oidc"]["consent_mode"], "implicit");
     assert_eq!(
-        legacy[1]["oidc"]["redirect_uris"],
-        json!(["https://legacy.example.org/return?escaped=%2f"])
+        mcp["resource_grants"][0]["resource_id"],
+        legacy_resource.to_string()
     );
-    assert_eq!(legacy[1]["launch_url"], "https://legacy.example.org/login");
-    assert!(legacy[1]["oidc"]["previous_secret_expires_at"].is_string());
-    assert_eq!(legacy[2]["resource"]["id"], disabled_resource.to_string());
-    assert_eq!(legacy[2]["enabled"], false);
+    assert_eq!(mcp["resource_grants"][0]["scopes"], json!(["legacy.read"]));
+    assert_eq!(mcp["resource_grants"][0]["allow_offline"], true);
+    assert!(mcp["previous_secret_expires_at"].is_string());
+    let oidc = legacy
+        .iter()
+        .find(|row| row["id"] == legacy_client.to_string())
+        .unwrap();
+    assert_eq!(oidc["allow_no_pkce"], true);
+    assert_eq!(oidc["consent_mode"], "implicit");
+    assert_eq!(
+        oidc["redirect_uris"],
+        json!([
+            "https://legacy.example.org/Z?escaped=%2F",
+            "https://legacy.example.org/return?escaped=%2f"
+        ])
+    );
+    assert_eq!(oidc["launch_url"], "https://legacy.example.org/login");
+    assert!(oidc["previous_secret_expires_at"].is_string());
+    let legacy_resources = details["resources"].as_array().unwrap();
+    assert_eq!(legacy_resources[0]["id"], legacy_resource.to_string());
+    assert_eq!(legacy_resources[0]["launch_url"], LEGACY_RESOURCE_LAUNCH);
+    assert_eq!(legacy_resources[1]["id"], disabled_resource.to_string());
+    assert_eq!(legacy_resources[1]["enabled"], false);
+    let resource_path = format!("{base}/resources/{legacy_resource}");
+    let resource = json(manager.get(&resource_path, "").await, StatusCode::OK).await;
+    assert_eq!(resource["launch_url"], LEGACY_RESOURCE_LAUNCH);
+    let account = json(
+        browser.get("/api/project/account", "").await,
+        StatusCode::OK,
+    )
+    .await;
+    let apps_with_legacy_id: Vec<_> = account["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|app| app["id"] == legacy_resource.to_string())
+        .collect();
+    assert_eq!(apps_with_legacy_id.len(), 2);
+    assert!(
+        apps_with_legacy_id.iter().any(|app| {
+            app["kind"] == "resource" && app["launch_url"] == LEGACY_RESOURCE_LAUNCH
+        })
+    );
+    let pending_mcp = (
+        legacy_mcp_transaction.clone(),
+        format!("; __Host-signstead-mcp-{legacy_mcp_transaction}={legacy_mcp_browser}"),
+    );
+    let context = json(
+        mcp_consent_context(&browser, &pending_mcp).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(context["status"], "consent");
+    let denied = browser
+        .json(
+            Method::POST,
+            "/api/project/mcp/consent",
+            json!({
+                "transaction":pending_mcp.0,"review":context["review"],"allow":false,
+            }),
+            &pending_mcp.1,
+        )
+        .await;
+    status(&denied, StatusCode::OK);
+    let code_result = browser
+        .basic_form(
+            "/oauth/token",
+            legacy_mcp_client,
+            &prior_mcp_secret,
+            &[
+                ("grant_type", "authorization_code"),
+                ("resource", LEGACY_RESOURCE_URI),
+                ("code", &legacy_mcp_code),
+                (
+                    "redirect_uri",
+                    "https://legacy-api.example.org/return?escaped=%2F",
+                ),
+                ("code_verifier", &legacy_verifier),
+            ],
+        )
+        .await;
+    assert_eq!(
+        json(code_result, StatusCode::OK).await["scope"],
+        "legacy.read"
+    );
+    let previous_result = browser
+        .basic_form(
+            "/oauth/introspect",
+            legacy_resource,
+            &prior_resource_secret,
+            &[("token", &legacy_access)],
+        )
+        .await;
+    assert_eq!(json(previous_result, StatusCode::OK).await["active"], true);
 
     let transaction_cookie =
         format!("; __Host-signstead-authorization-{legacy_transaction}={legacy_browser}");
@@ -956,8 +1278,21 @@ async fn upgrade_and_application_protocol() {
     let replay = json(refresh(&legacy_used_refresh).await, StatusCode::BAD_REQUEST).await;
     assert_eq!(replay["error"], "invalid_grant");
 
+    status(
+        &browser
+            .json(
+                Method::POST,
+                "/api/project/authorization/disconnect",
+                json!({
+                    "id":legacy_client,"account_id":member
+                }),
+                "",
+            )
+            .await,
+        StatusCode::NO_CONTENT,
+    );
     let invalid = json(manager.json(Method::POST, &apps, json!({
-        "type":"oidc","name":"localhost","client_type":"native_public","redirect_uris":["http://localhost/callback"]
+        "oidc_enabled":true,"name":"localhost","client_type":"native_public","redirect_uris":["http://localhost/callback"]
     }), "").await, StatusCode::BAD_REQUEST).await;
     assert_eq!(invalid["error"], "loopback_ip_literal_required");
     let created = json(
@@ -966,7 +1301,7 @@ async fn upgrade_and_application_protocol() {
                 Method::POST,
                 &apps,
                 json!({
-                    "type":"oidc","name":"Native website","client_type":"native_public",
+                    "oidc_enabled":true,"name":"Native website","client_type":"native_public",
                     "redirect_uris":["http://127.0.0.1:1100/return?data=%2f", WEBSITE_URI],
                     "launch_url":"https://portal.example.org/open",
                 }),
@@ -1421,55 +1756,52 @@ async fn upgrade_and_application_protocol() {
 
     let read_scope = json!({"scope":"docs:read","description":"Read docs"});
     let write_scope = json!({"scope":"docs:write","description":"Write docs"});
-    let service = json(manager.json(Method::POST, &apps, json!({
-        "type":"resource","name":"Resource","uri":MCP_URI,"scopes":[read_scope, write_scope]
-    }), "").await, StatusCode::OK).await;
-    let service_path = format!("{apps}/{}", service["id"].as_str().unwrap());
-    let clients_path = format!("{service_path}/resource/clients");
-    let allow_scope = async |scope| {
-        let result = manager.json(Method::POST, &format!("{base}/mcp/access"), json!({
-            "resource":service["credential_id"],"scope":scope,"kind":"member","subject":member,"allow":true,
+    let resources = format!("{base}/resources");
+    let service = json(
+        manager
+            .json(
+                Method::POST,
+                &resources,
+                json!({
+                    "name":"Resource","uri":MCP_URI,"scopes":[read_scope, write_scope]
+                }),
+                "",
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let resource = &service["id"];
+    let service_path = format!("{resources}/{}", resource.as_str().unwrap());
+    let allow_scope =
+        async |scope| {
+            let result = manager.json(Method::POST, &format!("{base}/mcp/access"), json!({
+            "resource":resource,"scope":scope,"kind":"member","subject":member,"allow":true,
         }), "").await;
-        status(&result, StatusCode::NO_CONTENT);
-    };
+            status(&result, StatusCode::NO_CONTENT);
+        };
     allow_scope("docs:read").await;
     allow_scope("docs:write").await;
-    let tool = json(manager.json(Method::POST, &clients_path, json!({
-        "revision":service["revision"],
-        "name":"CLI","client_type":"native_public","redirect_uris":["http://[::1]/callback"],
-        "allow_offline":true,"scopes":["docs:read","docs:write"],
+    let tool = json(manager.json(Method::POST, &apps, json!({
+        "oidc_enabled":false,"name":"CLI","client_type":"native_public","redirect_uris":["http://[::1]/callback"],
+        "resource_grants":[{"resource_id":resource,"allow_offline":true,"scopes":["docs:read","docs:write"]}]
     }), "").await, StatusCode::OK).await;
     assert_eq!(tool["secret"], Value::Null);
-    let stale_delete = manager
-        .json(
-            Method::DELETE,
-            &service_path,
-            json!({
-                "revision":service["revision"],
-            }),
-            "",
-        )
-        .await;
-    assert_eq!(
-        json(stale_delete, StatusCode::CONFLICT).await["error"],
-        "application_changed"
-    );
     let client = tool["id"].as_str().unwrap();
-    let client_path = format!("{clients_path}/{client}");
+    let client_path = format!("{apps}/{client}");
     let callback = "http://[::1]:31372/callback";
-    let revision = application_revision(&manager, &service_path).await;
-    let original_redirects = json!(["http://[::1]/callback"]);
+    let revision = application_revision(&manager, &client_path).await;
     let update_client = manager
         .json(
             Method::PATCH,
             &client_path,
             json!({
-                "revision":revision,"redirect_uris":original_redirects,"name":"Updated CLI",
+                "revision":revision,"redirect_uris":["http://[::1]/callback"],"name":"Updated CLI",
             }),
             "",
         )
         .await;
-    status(&update_client, StatusCode::NO_CONTENT);
+    status(&update_client, StatusCode::OK);
     let stale_update = manager
         .json(
             Method::PATCH,
@@ -1485,46 +1817,16 @@ async fn upgrade_and_application_protocol() {
         "application_changed"
     );
 
-    let revision = application_revision(&manager, &service_path).await;
     let sibling_callback = "https://sibling.example.org/cb";
-    let sibling = json(manager.json(Method::POST, &clients_path, json!({
-        "revision":revision,"name":"Sibling","client_type":"confidential_web","redirect_uris":[sibling_callback],
-        "scopes":["docs:read","docs:write"],
+    let sibling = json(manager.json(Method::POST, &apps, json!({
+        "oidc_enabled":false,"name":"Sibling","client_type":"confidential_web","redirect_uris":[sibling_callback],
+        "resource_grants":[{"resource_id":resource,"scopes":["docs:read","docs:write"]}]
     }), "").await, StatusCode::OK).await;
     let sibling = sibling["id"].as_str().unwrap();
-    let before = json(manager.get(&service_path, "").await, StatusCode::OK).await;
-    assert_ne!(before["revision"], revision);
-
-    for (endpoint, body) in [
-        (
-            "status",
-            json!({
-                "revision":revision,"kind":"resource","id":service["credential_id"],"enabled":false,
-            }),
-        ),
-        (
-            "status",
-            json!({
-                "revision":revision,"kind":"client","id":sibling,"enabled":false,
-            }),
-        ),
-        (
-            "offline",
-            json!({"revision":revision,"id":client,"allowed":false}),
-        ),
-    ] {
-        let response = manager
-            .json(Method::POST, &format!("{base}/mcp/{endpoint}"), body, "")
-            .await;
-        assert_eq!(
-            json(response, StatusCode::CONFLICT).await["error"],
-            "application_changed"
-        );
-        assert_eq!(
-            json(manager.get(&service_path, "").await, StatusCode::OK).await,
-            before
-        );
-    }
+    assert_eq!(
+        application_revision(&manager, &service_path).await,
+        service["revision"]
+    );
 
     let request_consent = async |client: &str, callback: &str, scope: &str| {
         let path = authorization_path(client, callback, &verifier, "", scope, Some(MCP_URI));
@@ -1581,34 +1883,15 @@ async fn upgrade_and_application_protocol() {
             .await;
             allow_scope("docs:write").await;
         } else {
-            status(
-                &manager
-                    .json(
-                        Method::PATCH,
-                        &client_path,
-                        json!({
-                            "revision":revision,"scopes":["docs:read"],
-                        }),
-                        "",
-                    )
-                    .await,
-                StatusCode::NO_CONTENT,
-            );
+            let revision = application_revision(&manager, &client_path).await;
+            status(&manager.json(Method::PATCH, &client_path, json!({
+                "revision":revision,"resource_grants":[{"resource_id":resource,"allow_offline":true,"scopes":["docs:read"]}]
+            }), "").await, StatusCode::OK);
         }
-        let revision = application_revision(&manager, &service_path).await;
-        status(
-            &manager
-                .json(
-                    Method::PATCH,
-                    &client_path,
-                    json!({
-                        "revision":revision,"scopes":["docs:read","docs:write"],
-                    }),
-                    "",
-                )
-                .await,
-            StatusCode::NO_CONTENT,
-        );
+        let revision = application_revision(&manager, &client_path).await;
+        status(&manager.json(Method::PATCH, &client_path, json!({
+            "revision":revision,"resource_grants":[{"resource_id":resource,"allow_offline":true,"scopes":["docs:read","docs:write"]}]
+        }), "").await, StatusCode::OK);
         assert_eq!(
             json(
                 mcp_consent_context(&browser, &removed).await,
@@ -1679,7 +1962,7 @@ async fn upgrade_and_application_protocol() {
             )
             .await,
     );
-    let revision = application_revision(&manager, &service_path).await;
+    let revision = application_revision(&manager, &client_path).await;
     status(
         &manager
             .json(
@@ -1690,20 +1973,6 @@ async fn upgrade_and_application_protocol() {
             )
             .await,
         StatusCode::NO_CONTENT,
-    );
-    let stale_delete = manager
-        .json(
-            Method::DELETE,
-            &service_path,
-            json!({
-                "revision":revision,
-            }),
-            "",
-        )
-        .await;
-    assert_eq!(
-        json(stale_delete, StatusCode::CONFLICT).await["error"],
-        "application_changed"
     );
     let revision = application_revision(&manager, &service_path).await;
     status(
@@ -1750,13 +2019,708 @@ async fn upgrade_and_application_protocol() {
         false
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM applications")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM oauth_clients")
             .fetch_one(&db)
             .await
             .unwrap(),
         3
     );
 
+    drop_test_schema(control, db, schema).await;
+}
+
+async fn oauth_test_project(db: &PgPool) -> (Browser, Uuid, Uuid) {
+    let project = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let proof = security::token();
+    sqlx::query(
+        "INSERT INTO projects (id,name,host,state,issuer,probe,activated_at)
+        VALUES ($1,'Resource isolation',$2,'active',$3,'',clock_timestamp())",
+    )
+    .bind(project)
+    .bind(LOGIN)
+    .bind(format!("https://{LOGIN}"))
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO project_users (project_id,id,email,password_hash,role)
+        VALUES ($1,$2,$3,'unused','admin')",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(MEMBER)
+    .execute(db)
+    .await
+    .unwrap();
+    let session: Uuid = sqlx::query_scalar(
+        "INSERT INTO project_sessions (project_id,user_id,digest)
+        VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(security::digest(&proof))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let app = App(Arc::new(Config {
+        db: db.clone(),
+        rates: Mutex::default(),
+        admin: ADMIN.into(),
+        reserved: HashSet::from([LOGIN.into()]),
+        domain_dns: None,
+        keys: kek::Keyring::test_only([19; 32]),
+        passkey_decoy_key: zeroize::Zeroizing::new([0; 32]),
+        dummy_hash: String::new(),
+        password_slots: tokio::sync::Semaphore::new(1),
+        key_slots: tokio::sync::Semaphore::new(1),
+    }));
+    let browser = Browser {
+        router: project_admin::router()
+            .merge(oidc::router())
+            .merge(mcp::router())
+            .route_layer(middleware::from_fn_with_state(
+                app.clone(),
+                project::boundary,
+            ))
+            .with_state(app),
+        host: LOGIN,
+        session: format!("{}={proof}", project::COOKIE),
+        csrf: security::token(),
+        delivery_session: Some(session),
+    };
+    (browser, project, member)
+}
+
+#[tokio::test]
+async fn shared_client_keeps_resource_permissions_and_credentials_isolated() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    const A: &str = "https://a.example.org/mcp";
+    const B: &str = "https://b.example.org/mcp";
+    let (browser, _, member) = oauth_test_project(&db).await;
+    let resources = "/api/project/admin/resources";
+    let applications = "/api/project/admin/applications";
+    let access = "/api/project/admin/mcp/access";
+    let consent = "/api/project/mcp/consent";
+    let create_resource = async |name, uri| {
+        json(browser.json(Method::POST, resources, json!({
+            "name":name,"uri":uri,"scopes":[{"scope":"data.read","description":"Read data"}]
+        }), "").await, StatusCode::OK).await
+    };
+    let a = create_resource("Resource A", A).await;
+    let b = create_resource("Resource B", B).await;
+    let grant = |resource: &Value, allow_offline| {
+        json!({
+            "resource_id":resource["id"],"scopes":["data.read"],"allow_offline":allow_offline
+        })
+    };
+    let change_access = async |resource: &Value, allow| {
+        status(&browser.json(Method::POST, access, json!({
+            "resource":resource["id"],"scope":"data.read","kind":"member","subject":member,"allow":allow
+        }), "").await, StatusCode::NO_CONTENT);
+    };
+    change_access(&a, true).await;
+    let client = json(browser.json(Method::POST, applications, json!({
+        "name":"Shared MCP client","oidc_enabled":false,"token_auth_method":"client_secret_post",
+        "redirect_uris":[WEBSITE_URI],"resource_grants":[grant(&a,true),grant(&b,true)]
+    }), "").await, StatusCode::OK).await;
+    let client_id = client["id"].as_str().unwrap();
+    let client_secret = client["secret"].as_str().unwrap();
+    assert_eq!(client["id"], client["credential_id"]);
+    assert_eq!(client["token_endpoint_auth_method"], "client_secret_post");
+    let application = format!("{applications}/{client_id}");
+    let verifier = security::token();
+    let request = |uri| {
+        authorization_path(
+            client_id,
+            WEBSITE_URI,
+            &verifier,
+            "",
+            "data.read offline_access",
+            uri,
+        )
+    };
+    for uri in [None, Some("https://missing.example.org/mcp")] {
+        let response = browser.get(&request(uri), "").await;
+        assert_eq!(param(&location(&response), "error"), "invalid_target");
+    }
+    let duplicated = format!("{}&{}", request(Some(A)), query(&[("resource", B)]));
+    assert_eq!(
+        param(&location(&browser.get(&duplicated, "").await), "error"),
+        "invalid_request"
+    );
+
+    let authorize = async |uri| pending(&browser.get(&request(Some(uri)), "").await);
+    let decide = async |transaction: &(String, String), context: &Value| {
+        let decision = json(browser.json(Method::POST, consent, json!({
+            "transaction":transaction.0,"review":context["review"],"allow":true,"offline":true
+        }), &transaction.1).await, StatusCode::OK).await;
+        Url::parse(decision["location"].as_str().unwrap()).unwrap()
+    };
+    let exchange = async |code: &str, uri| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", client_id),
+                    ("client_secret", client_secret),
+                    ("code", code),
+                    ("redirect_uri", WEBSITE_URI),
+                    ("code_verifier", &verifier),
+                    ("resource", uri),
+                ],
+            )
+            .await
+    };
+    let refresh = async |token: &str, uri| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", client_id),
+                    ("client_secret", client_secret),
+                    ("refresh_token", token),
+                    ("resource", uri),
+                ],
+            )
+            .await
+    };
+    let inspect = async |resource: &Value, tokens: &Value| {
+        json(
+            browser
+                .basic_form(
+                    "/oauth/introspect",
+                    resource["id"].as_str().unwrap().parse().unwrap(),
+                    resource["secret"].as_str().unwrap(),
+                    &[("token", tokens["access_token"].as_str().unwrap())],
+                )
+                .await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    let denied = authorize(B).await;
+    let denied_context = json(mcp_consent_context(&browser, &denied).await, StatusCode::OK).await;
+    assert_eq!(denied_context["status"], "unavailable");
+    assert_eq!(
+        param(&decide(&denied, &denied_context).await, "error"),
+        "access_denied"
+    );
+
+    let approve = async |uri| {
+        let transaction = authorize(uri).await;
+        let context = json(
+            mcp_consent_context(&browser, &transaction).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(context["status"], "consent");
+        param(&decide(&transaction, &context).await, "code")
+    };
+    let code_a = approve(A).await;
+    assert_eq!(
+        json(exchange(&code_a, B).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    let tokens_a = json(exchange(&code_a, A).await, StatusCode::OK).await;
+    assert_eq!(inspect(&a, &tokens_a).await["aud"], A);
+    assert_eq!(inspect(&b, &tokens_a).await, json!({"active":false}));
+    let renewal_a = tokens_a["refresh_token"].as_str().unwrap();
+    assert_eq!(
+        json(refresh(renewal_a, B).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+
+    change_access(&b, true).await;
+    let code_b = approve(B).await;
+    assert_eq!(
+        json(exchange(&code_b, A).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    let tokens_b = json(exchange(&code_b, B).await, StatusCode::OK).await;
+    assert_eq!(inspect(&b, &tokens_b).await["aud"], B);
+    assert_eq!(inspect(&a, &tokens_b).await, json!({"active":false}));
+    let renewal_b = tokens_b["refresh_token"].as_str().unwrap();
+    let patch = async |grants| {
+        let revision = application_revision(&browser, &application).await;
+        json(
+            browser
+                .json(
+                    Method::PATCH,
+                    &application,
+                    json!({
+                        "revision":revision,"resource_grants":grants
+                    }),
+                    "",
+                )
+                .await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    patch([grant(&a, true), grant(&b, false)].to_vec()).await;
+    assert_eq!(
+        json(refresh(renewal_b, B).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    assert_eq!(inspect(&b, &tokens_b).await["active"], true);
+    assert_eq!(inspect(&a, &tokens_a).await["active"], true);
+    let before = application_revision(&browser, &application).await;
+    let offline_path = "/api/project/admin/mcp/offline";
+    let policy = json!({"id":client_id,"resource_id":b["id"],"allowed":true});
+    status(
+        &browser
+            .json(Method::POST, offline_path, policy.clone(), "")
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+    let after = application_revision(&browser, &application).await;
+    assert_ne!(before, after);
+    status(
+        &browser.json(Method::POST, offline_path, policy, "").await,
+        StatusCode::NO_CONTENT,
+    );
+    assert_eq!(application_revision(&browser, &application).await, after);
+    let target = format!("{client_id}/{}", b["id"].as_str().unwrap());
+    for endpoint in ["audit", "audit/export"] {
+        for action in ["mcp.offline_allowed", "mcp.offline_disabled"] {
+            let response = json(
+                browser
+                    .get(
+                        &format!("/api/project/admin/{endpoint}?action={action}"),
+                        "",
+                    )
+                    .await,
+                StatusCode::OK,
+            )
+            .await;
+            let events = response["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert_eq!(event["action"], action);
+            assert_eq!(event["target"], target);
+            let serialized = event.to_string();
+            for private_value in [
+                client_secret,
+                b["secret"].as_str().unwrap(),
+                renewal_b,
+                B,
+                "data.read",
+            ] {
+                assert!(!serialized.contains(private_value));
+            }
+        }
+    }
+
+    change_access(&b, false).await;
+    assert_eq!(inspect(&b, &tokens_b).await, json!({"active":false}));
+    assert_eq!(inspect(&a, &tokens_a).await["active"], true);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mcp_grants")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        1
+    );
+    let a_pending = authorize(A).await;
+    let b_pending = pending(
+        &browser
+            .get(
+                &authorization_path(client_id, WEBSITE_URI, &verifier, "", "data.read", Some(B)),
+                "",
+            )
+            .await,
+    );
+    patch(vec![grant(&a, true)]).await;
+    assert_eq!(
+        json(
+            mcp_consent_context(&browser, &a_pending).await,
+            StatusCode::OK
+        )
+        .await["status"],
+        "consent"
+    );
+    assert_eq!(
+        json(
+            mcp_consent_context(&browser, &b_pending).await,
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"],
+        "invalid_authorization"
+    );
+    assert_eq!(
+        json(refresh(renewal_a, B).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_target"
+    );
+    let refreshed = json(refresh(renewal_a, A).await, StatusCode::OK).await;
+    assert_eq!(inspect(&a, &refreshed).await["active"], true);
+    let resource_a = format!("{resources}/{}", a["id"].as_str().unwrap());
+    status(
+        &browser
+            .json(
+                Method::DELETE,
+                &resource_a,
+                json!({"revision":a["revision"]}),
+                "",
+            )
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+    let retained = json(browser.get(&application, "").await, StatusCode::OK).await;
+    assert_eq!(retained["resource_grants"], json!([]));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mcp_grants")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0
+    );
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn resource_changes_invalidate_only_affected_client_revisions() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, _, _) = oauth_test_project(&db).await;
+    let resources = "/api/project/admin/resources";
+    let applications = "/api/project/admin/applications";
+    let read = json!({"scope":"data.read","description":"Read data"});
+    let write = json!({"scope":"data.write","description":"Write data"});
+    let resource_payload = json!({"name":"API","uri":MCP_URI,"scopes":[read,write]});
+    let resource = post_json(&browser, resources, resource_payload, StatusCode::OK).await;
+    let resource_path = format!("{resources}/{}", resource["id"].as_str().unwrap());
+    assert_eq!(
+        json(browser.get(&resource_path, "").await, StatusCode::OK).await["launch_url"],
+        Value::Null
+    );
+    let mut second_resource = json!({
+        "name":"API with a shortcut","uri":"https://other.example.org/mcp","scopes":[read],
+        "launch_url":"http://other.example.org/open"
+    });
+    post_json(
+        &browser,
+        resources,
+        second_resource.clone(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    second_resource["launch_url"] = json!(LEGACY_RESOURCE_LAUNCH);
+    let registered = post_json(&browser, resources, second_resource, StatusCode::OK).await;
+    let listed = json(browser.get(resources, "").await, StatusCode::OK).await;
+    assert!(listed["resources"].as_array().unwrap().iter().any(|entry| {
+        entry["id"] == registered["id"] && entry["launch_url"] == LEGACY_RESOURCE_LAUNCH
+    }));
+
+    let client = async |name, scope: Option<&str>| {
+        let grants = scope.map(|scope| json!({"resource_id":resource["id"],"scopes":[scope]}));
+        let client = post_json(
+            &browser,
+            applications,
+            json!({
+                "name":name, "oidc_enabled":true, "redirect_uris":[WEBSITE_URI],
+                "resource_grants":grants.into_iter().collect::<Vec<_>>()
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        let path = format!("{applications}/{}", client["id"].as_str().unwrap());
+        let revision = application_revision(&browser, &path).await;
+        (path, revision)
+    };
+    let (writer, writer_revision) = client("Writer", Some("data.write")).await;
+    let (reader, reader_revision) = client("Reader", Some("data.read")).await;
+    let (website, website_revision) = client("Website", None).await;
+    let patch_resource = async |fields: Value| {
+        let mut body = fields;
+        body["revision"] = application_revision(&browser, &resource_path).await;
+        json(
+            browser.json(Method::PATCH, &resource_path, body, "").await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    patch_resource(json!({"scopes":[read],"launch_url":LEGACY_RESOURCE_LAUNCH})).await;
+    assert_eq!(
+        application_revision(&browser, &reader).await,
+        reader_revision
+    );
+    assert_eq!(
+        application_revision(&browser, &website).await,
+        website_revision
+    );
+    patch_resource(json!({"scopes":[read,write]})).await;
+    assert_eq!(
+        json(browser.get(&resource_path, "").await, StatusCode::OK).await["launch_url"],
+        LEGACY_RESOURCE_LAUNCH
+    );
+    for empty in [json!(""), Value::Null] {
+        patch_resource(json!({"launch_url":empty})).await;
+        assert_eq!(
+            json(browser.get(&resource_path, "").await, StatusCode::OK).await["launch_url"],
+            Value::Null
+        );
+        patch_resource(json!({"launch_url":LEGACY_RESOURCE_LAUNCH})).await;
+    }
+
+    let stale_write = browser.json(Method::PATCH, &writer, json!({
+        "revision":writer_revision,"resource_grants":[{"resource_id":resource["id"],"scopes":["data.write"]}]
+    }), "").await;
+    assert_eq!(
+        json(stale_write, StatusCode::CONFLICT).await["error"],
+        "application_changed"
+    );
+    let rename = async |path: &str, revision: &Value| {
+        browser
+            .json(
+                Method::PATCH,
+                path,
+                json!({"revision":revision,"name":"Renamed client"}),
+                "",
+            )
+            .await
+    };
+    status(&rename(&reader, &reader_revision).await, StatusCode::OK);
+    let reader_revision = application_revision(&browser, &reader).await;
+    let writer_revision = application_revision(&browser, &writer).await;
+    let revision = application_revision(&browser, &resource_path).await;
+    status(
+        &browser
+            .json(
+                Method::DELETE,
+                &resource_path,
+                json!({"revision":revision}),
+                "",
+            )
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+    for (path, revision) in [(&reader, &reader_revision), (&writer, &writer_revision)] {
+        assert_eq!(
+            json(rename(path, revision).await, StatusCode::CONFLICT).await["error"],
+            "application_changed"
+        );
+    }
+    assert_eq!(
+        application_revision(&browser, &website).await,
+        website_revision
+    );
+    status(&rename(&website, &website_revision).await, StatusCode::OK);
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, member) = oauth_test_project(&db).await;
+    let kid = Uuid::new_v4();
+    let (envelope, jwk) = security::signing_key(&[19; 32], 1, project, kid)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
+        .bind(project).bind(kid).bind(envelope).bind(jwk).execute(&db).await.unwrap();
+    const A: &str = "https://dual-a.example.org/mcp";
+    const B: &str = "https://dual-b.example.org/mcp";
+    let create_resource = async |name, uri| {
+        let resource = post_json(
+            &browser,
+            "/api/project/admin/resources",
+            json!({
+                "name":name,"uri":uri,"scopes":[{"scope":"data.read","description":"Read data"}]
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        status(&browser.json(Method::POST, "/api/project/admin/mcp/access", json!({
+            "resource":resource["id"],"scope":"data.read","kind":"member","subject":member,"allow":true
+        }), "").await, StatusCode::NO_CONTENT);
+        resource
+    };
+    let a = create_resource("Dual-use A", A).await;
+    let b = create_resource("Dual-use B", B).await;
+    let grant = |resource: &Value| json!({"resource_id":resource["id"],"scopes":["data.read"],"allow_offline":true});
+    let client = post_json(&browser, "/api/project/admin/applications", json!({
+        "name":"Dual-use client","oidc_enabled":true,"token_auth_method":"client_secret_post","allow_no_pkce":true,
+        "redirect_uris":[WEBSITE_URI],"resource_grants":[grant(&a),grant(&b)]
+    }), StatusCode::OK).await;
+    let id = client["id"].as_str().unwrap();
+    let secret = client["secret"].as_str().unwrap();
+    status(
+        &browser
+            .json(
+                Method::POST,
+                "/api/project/admin/grant",
+                json!({
+                    "client_id":id,"user_id":member,"allow":true
+                }),
+                "",
+            )
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+
+    let verifier = security::token();
+    let authorize = |scope, pkce: Option<&str>, resource: Option<&str>| {
+        let mut fields = vec![
+            ("client_id", id),
+            ("redirect_uri", WEBSITE_URI),
+            ("response_type", "code"),
+            ("scope", scope),
+            ("state", "dual-use"),
+        ];
+        let challenge = security::encode(&security::digest(&verifier));
+        if let Some(method) = pkce {
+            fields.extend([
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", method),
+            ]);
+        }
+        if let Some(resource) = resource {
+            fields.push(("resource", resource));
+        }
+        format!("/oauth/authorize?{}", query(&fields))
+    };
+    let oidc = browser
+        .get(&authorize("openid email", None, None), "")
+        .await;
+    let oidc_code = param(&location(&oidc), "code");
+    for resource in [A, B] {
+        for pkce in [None, Some("plain")] {
+            let response = browser
+                .get(
+                    &authorize("data.read offline_access", pkce, Some(resource)),
+                    "",
+                )
+                .await;
+            assert_eq!(param(&location(&response), "error"), "invalid_request");
+        }
+    }
+    let approve = async |resource| {
+        let transaction = pending(
+            &browser
+                .get(
+                    &authorize("data.read offline_access", Some("S256"), Some(resource)),
+                    "",
+                )
+                .await,
+        );
+        let context = json(
+            mcp_consent_context(&browser, &transaction).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(context["status"], "consent");
+        let decision = json(browser.json(Method::POST, "/api/project/mcp/consent", json!({
+            "transaction":transaction.0,"review":context["review"],"allow":true,"offline":true
+        }), &transaction.1).await, StatusCode::OK).await;
+        param(
+            &Url::parse(decision["location"].as_str().unwrap()).unwrap(),
+            "code",
+        )
+    };
+    let exchange = async |code: &str, resource: Option<&str>, pkce| {
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", id),
+            ("client_secret", secret),
+            ("code", code),
+            ("redirect_uri", WEBSITE_URI),
+        ];
+        if pkce {
+            fields.push(("code_verifier", &verifier));
+        }
+        if let Some(uri) = resource {
+            fields.push(("resource", uri));
+        }
+        browser.form("/oauth/token", &fields).await
+    };
+    let code_a = approve(A).await;
+    let code_b = approve(B).await;
+    for (code, resource) in [(&oidc_code, Some(A)), (&code_a, None)] {
+        assert_eq!(
+            json(
+                exchange(code, resource, true).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await["error"],
+            "invalid_grant"
+        );
+    }
+    let oidc_tokens = json(exchange(&oidc_code, None, false).await, StatusCode::OK).await;
+    let a_tokens = json(exchange(&code_a, Some(A), true).await, StatusCode::OK).await;
+    let b_tokens = json(exchange(&code_b, Some(B), true).await, StatusCode::OK).await;
+    let inspect = async |resource: &Value, tokens: &Value| {
+        json(
+            browser
+                .basic_form(
+                    "/oauth/introspect",
+                    resource["id"].as_str().unwrap().parse().unwrap(),
+                    resource["secret"].as_str().unwrap(),
+                    &[("token", tokens["access_token"].as_str().unwrap())],
+                )
+                .await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    for (resource, tokens) in [(&a, &a_tokens), (&b, &b_tokens)] {
+        assert_eq!(
+            inspect(resource, &oidc_tokens).await,
+            json!({"active":false})
+        );
+        assert_eq!(inspect(resource, tokens).await["active"], true);
+        status(&browser.userinfo(tokens).await, StatusCode::UNAUTHORIZED);
+    }
+    let refresh_a = a_tokens["refresh_token"].as_str().unwrap();
+    status(
+        &browser
+            .form(
+                "/oauth/revoke",
+                &[
+                    ("client_id", id),
+                    ("client_secret", secret),
+                    ("token", refresh_a),
+                ],
+            )
+            .await,
+        StatusCode::OK,
+    );
+    let refresh = async |tokens: &Value, resource| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", id),
+                    ("client_secret", secret),
+                    ("resource", resource),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ],
+            )
+            .await
+    };
+    assert_eq!(
+        json(refresh(&a_tokens, A).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    assert_eq!(inspect(&a, &a_tokens).await, json!({"active":false}));
+    assert_eq!(inspect(&b, &b_tokens).await["active"], true);
+    let b_refreshed = json(refresh(&b_tokens, B).await, StatusCode::OK).await;
+    assert_eq!(inspect(&b, &b_refreshed).await["active"], true);
+    assert_eq!(
+        json(browser.userinfo(&oidc_tokens).await, StatusCode::OK).await["sub"],
+        member.to_string()
+    );
     drop_test_schema(control, db, schema).await;
 }
 
@@ -2149,7 +3113,8 @@ async fn handoff_and_authority(
     );
     let detail = json(instance.get(instance_path, "").await, StatusCode::OK).await;
     assert_eq!(detail["summary"]["active_admin_count"], 0);
-    assert_eq!(detail["summary"]["application_count"], 3);
+    assert_eq!(detail["summary"]["application_count"], 2);
+    assert_eq!(detail["summary"]["resource_count"], 2);
     assert_eq!(detail["admins"], json!([]));
     assert!(detail.get("members").is_none());
 

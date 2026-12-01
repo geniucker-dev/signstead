@@ -5,7 +5,7 @@ import * as Label from '@radix-ui/react-label';
 import { AuditPanel } from './audit';
 import { SecretRotation, type SecretChange } from './secret_rotation';
 import { ResourceCard } from './mcp_resource';
-import { ApplicationEditor, ApplicationHeader, ClientEndpoints, RemoveApplication, type Application, type ApplicationRegister } from './applications';
+import { ApplicationEditor, ApplicationHeader, ClientEndpoints, RemoveApplication, ResourceEditor, type Application, type ApplicationRegister, type Resource } from './applications';
 import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import {
   AccountAvatar,
@@ -42,6 +42,8 @@ type AccessSource = Grant & { group_id: string | null };
 type Details = DeliverySession & {
   current_account_id: string;
   applications: Application[];
+  clients: Application[];
+  resources: Resource[];
   project: Project;
   members: Member[];
   invites: Invitation[];
@@ -70,7 +72,7 @@ type PendingDelivery = {
   credential?: Credential;
   groups?: string[];
 };
-type Section = 'overview' | 'members' | 'groups' | 'applications' | 'audit';
+type Section = 'overview' | 'members' | 'groups' | 'applications' | 'resources' | 'audit';
 
 const base = '/api/project';
 const path = base + '/admin';
@@ -127,17 +129,22 @@ export default function ProjectAdmin() {
     null,
   );
   const [inviteResendId, setInviteResendId] = useState<string | null>(null);
-  const [appDialog, setAppDialog] = useState<{ kind: 'add' } | { kind: 'edit' | 'delete'; application: Application }>();
-  const [resourceDialogOpen, setResourceDialogOpen] = useState(false);
-  const [applicationFilter, setApplicationFilter] = useState<'all' | Application['type']>('all');
-
+  const [appDialog, setAppDialog] = useState<{ kind: 'add'; resourceId?: string } | { kind: 'edit' | 'delete'; application: Application }>();
+  const [resourceDialog, setResourceDialog] = useState<{ kind: 'add' } | { kind: 'edit' | 'delete'; resource: Resource }>();
+  const [resourceTarget, setResourceTarget] = useState<string>();
+  useEffect(() => {
+    if (section === 'resources' && resourceTarget) {
+      const card = document.getElementById('resource-' + resourceTarget);
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'start' });
+      setResourceTarget(undefined);
+    }
+  }, [section, resourceTarget]);
 
   const project = details?.project;
   const listing = details;
   const credential = delivery?.credential;
   const activeAdminCount = details?.members.filter(member => member.role === 'admin' && !member.disabled).length;
-  const hasResourceApplications = details?.applications.some(application => application.type === 'resource');
-  const visibleApplications = details?.applications.filter(application => applicationFilter === 'all' || application.type === applicationFilter) ?? [];
   const stateLabel = (state: Project['state']) => t(state === 'active' ? 'active2' : state === 'draft' ? 'draft' : state === 'suspended' ? 'paused' : 'retired');
 
   function loseAccess() {
@@ -215,7 +222,7 @@ export default function ProjectAdmin() {
 
   async function prepareDelivery(
     proj: Project, target: string,
-    action: '/invite' | '/invite/resend' | '/recover' | '/secrets' | `/applications${string}`,
+    action: '/invite' | '/invite/resend' | '/recover' | '/secrets' | '/applications' | '/resources',
     body: unknown, groups?: string[],
   ) {
     if (!details || deliveryInProgress.current) return;
@@ -282,10 +289,11 @@ export default function ProjectAdmin() {
     </>;
   }
 
-  const modalOpen = Boolean(inviteModalOpen || roleTarget || appDialog || resourceDialogOpen);
+  const modalOpen = Boolean(inviteModalOpen || roleTarget || appDialog || resourceDialog);
   const navigation: { key: Section; label: string; icon: IconName }[] = [
     { key: 'overview', label: t('overview'), icon: 'folder' },
     { key: 'applications', label: t('applications'), icon: 'apps' },
+    { key: 'resources', label: t('apiResources'), icon: 'plug' },
     { key: 'members', label: t('membersInvites'), icon: 'users' },
     { key: 'groups', label: t('groups'), icon: 'layers' },
     { key: 'audit', label: t('auditLog'), icon: 'audit' },
@@ -332,13 +340,18 @@ export default function ProjectAdmin() {
           {!modalOpen && reauthenticated && <ReauthenticatedNotice />}
           {section === 'overview' && <>
             <header className="page-header"><div className="page-header-copy"><h1>{project.name}</h1></div></header>
-            <div className="stat-grid">
-              {[
-                [t('applications'), details.applications.length],
-                [t('members'), details.members.length],
-                [t('projectAdminDirectory'), activeAdminCount],
-                [t('groups'), details.groups.length],
-              ].map(([label, count]) => <div className="stat-card" key={label}><span className="stat-label">{label}</span><strong className="stat-value">{count}</strong></div>)}
+            <div className="stat-grid project-stat-grid">
+              {([
+                ['applications', t('applications'), details.applications.length],
+                ['resources', t('apiResources'), details.resources.length],
+                ['members', t('members'), details.members.length],
+                ['groups', t('groups'), details.groups.length],
+              ] as const).map(([key, label, count]) => (
+                <button type="button" className="stat-card stat-link" key={key} onClick={() => setSection(key)}>
+                  <span className="stat-label">{label}</span><strong className="stat-value">{count}</strong>
+                </button>
+              ))}
+              <div className="stat-card"><span className="stat-label">{t('projectAdminDirectory')}</span><strong className="stat-value">{activeAdminCount}</strong></div>
             </div>
             <section className="card"><div className="card-body">
               <CopyValueField label={t('issuerURL')} value={project.issuer} />
@@ -902,10 +915,10 @@ export default function ProjectAdmin() {
                   const available = details.members.filter(
                     m => !group.member_ids.includes(m.id),
                   );
-                  const assignedApps = details.applications
-                    .filter(c => c.type === 'oidc' &&
+                  const assignedApps = details.clients
+                    .filter(c =>
                       details.group_grants.some(
-                        gg => gg.group_id === group.id && gg.client_id === c.oidc.id,
+                        gg => gg.group_id === group.id && gg.client_id === c.id,
                       ),
                     )
                     .map(c => c.name);
@@ -1057,8 +1070,9 @@ export default function ProjectAdmin() {
               <div className="page-header">
                 <div className="page-header-copy">
                   <h1>{t('applications')}</h1>
+                  <p className="page-subtitle">{t('applicationsSubtitle')}</p>
                 </div>
-                {project.state === 'active' && (
+                {project.state === 'active' && details.applications.length > 0 && (
                   <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
                     <Icon name="plus" size={16} /> {t('addApplication')}
                   </button>
@@ -1069,21 +1083,15 @@ export default function ProjectAdmin() {
                   {t('projectSignInIsUnavailableSavedAssignmentsAreShownBelow')}
                 </Callout>
               )}
-              {hasResourceApplications && (
-                <SegmentedControl label={t('applicationType')}
-                  value={applicationFilter} onChange={setApplicationFilter}
-                  options={[
-                    { value: 'all', label: t('all') },
-                    { value: 'oidc', label: t('webOIDC') },
-                    { value: 'resource', label: t('apiMCP') },
-                  ]} />
-              )}
-              {visibleApplications.length === 0 && (
+              {details.applications.length === 0 && (
                 <section className="card">
-                  <EmptyState icon="apps" title={t('noApplicationsToDisplay')} />
+                  <EmptyState icon="apps" title={t('noApplicationsToDisplay')} description={t('noApplicationsHelp')}
+                    action={project.state === 'active' && <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
+                      <Icon name="plus" size={16} /> {t('addApplication')}
+                    </button>} />
                 </section>
               )}
-              {visibleApplications.map(application => {
+              {details.applications.map(application => {
                 const active = project.state === 'active';
                 const endpoint = `/applications/${application.id}`;
                 const actions = active && (
@@ -1095,49 +1103,39 @@ export default function ProjectAdmin() {
                       className="form-inline-action"
                       submit={application.enabled ? t('disable') : t('enable')}
                       action={() => changeProject(endpoint, { revision: application.revision, enabled: !application.enabled }, 'PATCH')} />
-                  </div>
-                );
-                const remove = active && (
-                  <div className="application-danger">
-                    <button type="button" className="btn btn-danger-outline btn-sm"
-                      onClick={() => setAppDialog({ kind: 'delete', application })}>
+                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => setAppDialog({ kind: 'delete', application })}>
                       {t('deleteApplication')}
                     </button>
                   </div>
                 );
-                if (application.type === 'resource') {
-                  return (
-                    <ResourceCard key={application.id} application={application} issuer={project.issuer}
-                      members={details.members} groups={details.groups} active={active}
-                      actions={actions} remove={remove} modalReauth={renderModalReauth()}
-                      onModalOpenChange={setResourceDialogOpen} change={changeProject}
-                      changeSecret={(name, body) => changeSecret(project, name, body)}
-                      register={registerApplication(project)} />
-                  );
-                }
-                const client = application.oidc;
+                const client = application;
+                const websiteConnections = client.connections.filter(connection => connection.kind === 'website');
+                const resourceConnections = client.connections.filter(connection => connection.kind === 'resource');
                 const directGrants = details.grants.filter(g => g.client_id === client.id);
                 const groupGrants = details.group_grants.filter(g => g.client_id === client.id);
                 const unassignedGroups = details.groups.filter(group => !groupGrants.some(grant => grant.group_id === group.id));
                 const unassignedMembers = details.members.filter(member => !directGrants.some(grant => grant.user_id === member.id));
                 return (
-                  <section className="card" key={application.id}>
-                    <ApplicationHeader application={application} actions={actions} />
+                  <section className="card" key={application.id} aria-label={application.name}>
+                    <ApplicationHeader name={application.name} enabled={application.enabled}
+                      badge={t(!client.oidc_enabled ? 'apiClientBadge' : client.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
+                      launchUrl={client.oidc_enabled ? client.launch_url : undefined} actions={actions} />
                     <div className="card-body">
-                      <ClientEndpoints id={client.id} issuer={project.issuer} redirectUris={client.redirect_uris} />
+                      <ClientEndpoints id={client.id} issuer={project.issuer} redirectUris={client.redirect_uris} apiClient={!client.oidc_enabled} />
                       <div className="tag-list">
                         <StatusBadge tone="info" dot={false}>{client.token_auth_method}</StatusBadge>
                         <StatusBadge tone={client.allow_no_pkce ? 'warning' : 'neutral'} dot={false}>
                           {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}
                         </StatusBadge>
-                        <StatusBadge tone="neutral" dot={false}>
+                        {client.oidc_enabled && <StatusBadge tone="neutral" dot={false}>
                           {client.consent_mode === 'explicit' ? t('askForConsent') : t('skipConsentFirstParty')}
-                        </StatusBadge>
+                        </StatusBadge>}
                       </div>
                       {client.client_type === 'confidential_web' && (
-                        <SecretRotation object={client} kind="website" active={active}
+                        <SecretRotation object={client} kind={client.oidc_enabled ? 'website' : 'mcp-client'} active={active}
                           change={(name, body) => changeSecret(project, name, body)} />
                       )}
+                      {client.oidc_enabled && <>
                       <div className="form-grid-2">
                         {/* Group Assignments */}
                         <div className="surface-inset">
@@ -1317,38 +1315,132 @@ export default function ProjectAdmin() {
                           </div>
                         </div>
                       )}
-                      {application.connections.length > 0 && (
+                      {websiteConnections.length > 0 && (
                         <div className="surface-inset">
                           <h3>{t('savedAuthorizations')}</h3>
                           <ul className="item-list">
-                            {application.connections.map(connection => (
+                            {websiteConnections.map(connection => (
                               <li className="item-row" key={connection.user_id}>
                                 <div className="item-row-main">
                                   <strong>{connection.member}</strong>
                                   <p>{connection.scopes.join(' · ')}</p>
                                 </div>
                                 {active && <Form size="sm" variant="danger-outline" submit={t('disconnect')}
-                                  action={() => changeProject(endpoint + '/disconnect', { id: connection.user_id })} />}
+                                  action={() => changeProject(endpoint + '/disconnect', { id: connection.user_id, kind: 'website' })} />}
                               </li>
                             ))}
                           </ul>
                         </div>
                       )}
-                      {remove}
+                      </>}
+                      {(!client.oidc_enabled || client.resource_grants.length > 0) && <div className="surface-inset">
+                        <h3>{t('apiResources')}</h3>
+                        {client.resource_grants.length === 0 && <p className="field-help">{t('noResourceGrants')}</p>}
+                        <ul className="item-list">
+                          {client.resource_grants.map(grant => <li className="item-row" key={grant.resource_id}>
+                            <div className="item-row-main">
+                              <div className="item-row-title">
+                                <a href={'#resource-' + grant.resource_id} onClick={event => {
+                                  event.preventDefault();
+                                  setSection('resources');
+                                  setResourceTarget(grant.resource_id);
+                                }}>{grant.resource_name}</a>
+                                {grant.allow_offline && <StatusBadge tone="info" dot={false}>{t('offlineAllowed')}</StatusBadge>}
+                              </div>
+                              <div className="tag-list">{grant.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
+                            </div>
+                          </li>)}
+                        </ul>
+                      </div>}
+                      {(!client.oidc_enabled || resourceConnections.length > 0) && <div className="surface-inset">
+                        <h3>{t('memberConnections')}</h3>
+                        {resourceConnections.length === 0 && <p className="field-help">{t('noMemberConnections')}</p>}
+                        <ul className="item-list">
+                          {resourceConnections.map(connection => <li className="item-row" key={connection.id}>
+                            <div className="item-row-main">
+                              <strong>{connection.member}</strong>
+                              <p>{connection.resource} · {connection.scopes.join(' · ')}</p>
+                            </div>
+                            {active && <Form size="sm" variant="danger-outline" submit={t('disconnect')}
+                              action={() => changeProject(endpoint + '/disconnect', { id: connection.id, kind: 'resource' })} />}
+                          </li>)}
+                        </ul>
+                      </div>}
                     </div>
                   </section>
                 );
               })}
-              {appDialog?.kind === 'delete' ? (
-                <RemoveApplication name={appDialog.application.name}
-                  close={() => setAppDialog(undefined)} reauth={renderModalReauth()}
-                  remove={() => changeProject('/applications/' + appDialog.application.id, { revision: appDialog.application.revision }, 'DELETE')} />
-              ) : appDialog && (
-                <ApplicationEditor application={appDialog.kind === 'edit' ? appDialog.application : undefined}
-                  close={() => setAppDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
-                  register={registerApplication(project)} />
-              )}
             </div>
+          )}
+
+          {section === 'resources' && (
+            <div className="form-stack">
+              <div className="page-header">
+                <div className="page-header-copy">
+                  <h1>{t('apiResources')}</h1>
+                  <p className="page-subtitle">{t('apiResourcesSubtitle')}</p>
+                </div>
+                {project.state === 'active' && details.resources.length > 0 && (
+                  <button type="button" className="btn btn-primary" onClick={() => setResourceDialog({ kind: 'add' })}>
+                    <Icon name="plus" size={16} /> {t('addApiResource')}
+                  </button>
+                )}
+              </div>
+              {details.resources.length === 0 && <section className="card">
+                <EmptyState icon="plug" title={t('noApiResources')} description={t('noApiResourcesHelp')}
+                  action={project.state === 'active' && <button type="button" className="btn btn-primary" onClick={() => setResourceDialog({ kind: 'add' })}>
+                    <Icon name="plus" size={16} /> {t('addApiResource')}
+                  </button>} />
+              </section>}
+              {details.resources.map(resource => {
+                const active = project.state === 'active';
+                return <ResourceCard key={resource.id} resource={resource} issuer={project.issuer} active={active}
+                  members={details.members} groups={details.groups} change={changeProject}
+                  changeSecret={(name, body) => changeSecret(project, name, body)}
+                  addClient={() => setAppDialog({ kind: 'add', resourceId: resource.id })}
+                  editClient={id => {
+                    const application = details.applications.find(client => client.id === id);
+                    if (application) setAppDialog({ kind: 'edit', application });
+                  }}
+                  actions={active && <div className="btn-group">
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setResourceDialog({ kind: 'edit', resource })}>
+                      {t('edit')}
+                    </button>
+                    <Form size="sm" variant={resource.enabled ? 'danger-outline' : 'secondary'} className="form-inline-action"
+                      submit={resource.enabled ? t('disable') : t('enable')}
+                      action={() => changeProject('/resources/' + resource.id, { revision: resource.revision, enabled: !resource.enabled }, 'PATCH')} />
+                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => setResourceDialog({ kind: 'delete', resource })}>
+                      {t('deleteApiResource')}
+                    </button>
+                  </div>} />;
+              })}
+            </div>
+          )}
+
+          {appDialog?.kind === 'delete' ? (
+            <RemoveApplication name={appDialog.application.name}
+              close={() => setAppDialog(undefined)} reauth={renderModalReauth()}
+              remove={() => changeProject('/applications/' + appDialog.application.id, { revision: appDialog.application.revision }, 'DELETE')} />
+          ) : appDialog && (
+            <ApplicationEditor key={appDialog.kind === 'add' ? 'add-' + (appDialog.resourceId ?? '') : appDialog.application.id}
+              application={appDialog.kind === 'edit' ? appDialog.application : undefined}
+              resources={details.resources} resourceId={appDialog.kind === 'add' ? appDialog.resourceId : undefined}
+              createResource={() => {
+                setAppDialog(undefined);
+                setSection('resources');
+                setResourceDialog({ kind: 'add' });
+              }}
+              close={() => setAppDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
+              register={registerApplication(project)} />
+          )}
+          {resourceDialog?.kind === 'delete' ? (
+            <RemoveApplication resource name={resourceDialog.resource.name}
+              close={() => setResourceDialog(undefined)} reauth={renderModalReauth()}
+              remove={() => changeProject('/resources/' + resourceDialog.resource.id, { revision: resourceDialog.resource.revision }, 'DELETE')} />
+          ) : resourceDialog && (
+            <ResourceEditor resource={resourceDialog.kind === 'edit' ? resourceDialog.resource : undefined}
+              close={() => setResourceDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
+              register={registerApplication(project)} />
           )}
 
           {/* ---------- AUDIT LOG ---------- */}

@@ -58,11 +58,17 @@ Member display name and username (`preferred_username`) are both optional. Signs
 
 ## Applications
 
-Use **Applications** to manage OIDC websites and API / MCP services. Each application has a name, state, and optional HTTPS Launch URL. The member portal shows an enabled application when its Launch URL is set and the member has a website assignment or resource permission. A website assignment can come from a direct grant or a group.
+Use **Applications** to register web, native, and MCP / API OAuth clients. The application ID is the OAuth `client_id`. Each client has its own redirect URIs and token authentication method. An enabled OIDC client with an HTTPS Launch URL appears in the member portal for members with direct or group website access. An application can also be authorized for multiple API resources, with scopes and offline access configured for each resource.
 
-All project management changes require a password or passkey confirmation if the administrator last authenticated more than ten minutes ago. The reauthentication preserves the current session. Disabling an application clears pending authorizations and revokes its Signstead credentials. Re-enabling restores configured assignments. Deletion also removes the configuration and preserves its audit history.
+## API Resources
 
-The project API uses `/api/project/admin/applications` for list and create and `/{application}` beneath it for detail, update, and delete. Send the current `revision` with an application PATCH or DELETE. A stale revision returns `409 application_changed`. Manage resource clients at `/{application}/resource/clients`. Send the current application `revision` when adding, editing, or deleting a resource client. Every successful change advances the application revision. Revoke saved connections at `/{application}/disconnect`. Assignments, secrets, and MCP controls are under `/api/project/admin`. Send the current project session ID as `X-Signstead-Delivery-Session` for requests that return a link or secret.
+Register protected endpoints, scope definitions, and introspection credentials under **API Resources**. Assign each scope to members or groups in the resource card. The card shows authorized applications and member connections. **Add client for this resource** opens the application editor with the resource selected.
+
+Management changes require a password or passkey confirmation when the last authentication is more than ten minutes old. Disabling a client clears its pending authorizations and revokes its Signstead credentials across all resources. Disabling or deleting an API resource affects connections and credentials for that resource. The client registrations and their other resource grants are preserved. Deletion preserves audit history.
+
+Use `/api/project/admin/applications` and `/api/project/admin/resources` for list and create, and append `/{id}` for detail, update, or deletion. PATCH and DELETE require the current `revision`. A stale revision returns `409 application_changed`. Append `/{id}/disconnect` to disconnect a member. For an application, submit the member ID with `kind: "website"` or the grant ID with `kind: "resource"`. Send the active project session ID in `X-Signstead-Delivery-Session` on requests that deliver a link or secret.
+
+Upgrading through migration 0026 retains each OAuth client and resource ID, existing redirect URIs, secret rotations, admissions, and live OAuth credentials. Old resource client management scripts should use the applications endpoint with `resource_grants`, and resource management scripts should use the resources endpoint.
 
 ## Passkeys and recovery
 
