@@ -4,6 +4,8 @@
 
 ## 1. Configure `.env` and generate secrets
 
+Compose builds Signstead from source. Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
+
 Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and any pre-reserved project hostnames (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
 
 Set `SIGNSTEAD_ADMIN_HOST` and `SIGNSTEAD_PROJECT_HOSTS` in `.env` (separate multiple project hostnames with commas):
@@ -11,6 +13,13 @@ Set `SIGNSTEAD_ADMIN_HOST` and `SIGNSTEAD_PROJECT_HOSTS` in `.env` (separate mul
 ```env
 SIGNSTEAD_ADMIN_HOST=admin.example.org
 SIGNSTEAD_PROJECT_HOSTS=id.example1.com
+```
+
+Both application ports bind to host loopback (`127.0.0.1`) by default: `SIGNSTEAD_ADMIN_PORT` defaults to `8080` (console) and `SIGNSTEAD_AUTH_PORT` defaults to `8081` (project sign-in). If those default ports are already in use on the host, you can optionally add custom host ports to `.env`:
+
+```env
+SIGNSTEAD_ADMIN_PORT=18080
+SIGNSTEAD_AUTH_PORT=18081
 ```
 
 Domains you manage yourself can be pre-confirmed in `SIGNSTEAD_PROJECT_HOSTS`. For domains provided by someone else, the person who controls DNS adds a project-specific TXT record to confirm binding. Both modes can be used at the same time, and both still finish with an HTTPS check. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
@@ -49,7 +58,7 @@ done
 SH
 ```
 
-Add these two site blocks to your existing `Caddyfile` and keep both application ports (`8080` for console, `8081` for project auth) on loopback. Avoid logging sensitive query strings, and replace `admin.example.org` and `id.example1.com` with hostnames you control. Caddy's HTTP upstream preserves `Host` by default ([`reverse_proxy` defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)).
+Add these two site blocks to your existing `Caddyfile` and keep both application ports on host loopback (`8080` for console and `8081` for project auth by default; the container's internal operations check still uses `8082`). If you set `SIGNSTEAD_ADMIN_PORT=18080` and `SIGNSTEAD_AUTH_PORT=18081` in `.env`, update the two `reverse_proxy` targets to `127.0.0.1:18080` and `127.0.0.1:18081`. Avoid logging sensitive query strings, and replace `admin.example.org` and `id.example1.com` with hostnames you control. Caddy's HTTP upstream preserves `Host` by default ([`reverse_proxy` defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)).
 
 ```caddyfile
 admin.example.org {
@@ -61,7 +70,7 @@ id.example1.com {
 }
 ```
 
-For a custom project domain, you can prepare the Caddy site and verify the DNS TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
+For an existing deployment, after changing ports in `.env`, run `docker compose up -d signstead` from the original project directory to apply the new port mapping, then reload the updated Caddy sites using your existing method. For a custom project domain, you can prepare the Caddy site and verify the DNS TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
 
 ## 3. Claim the console
 

@@ -4,6 +4,8 @@
 
 ## 1. 配置 `.env` 并生成密钥
 
+当前 Compose 从源码构建。在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
+
 先将控制台主机名（`admin.example.org`）和预留的项目主机名（`id.example1.com`）的 DNS A、AAAA 或 CNAME 记录指向部署入口，确保后续可签发可用的 HTTPS 证书。
 
 在 `.env` 中设置 `SIGNSTEAD_ADMIN_HOST` 和 `SIGNSTEAD_PROJECT_HOSTS`（多个项目主机名用英文逗号分隔）：
@@ -11,6 +13,13 @@
 ```env
 SIGNSTEAD_ADMIN_HOST=admin.example.org
 SIGNSTEAD_PROJECT_HOSTS=id.example1.com
+```
+
+两个应用端口默认仅绑定宿主机回环地址（`127.0.0.1`）：`SIGNSTEAD_ADMIN_PORT`（控制台宿主端口）默认为 `8080`，`SIGNSTEAD_AUTH_PORT`（项目登录宿主端口）默认为 `8081`。如果默认端口已被占用，可在 `.env` 中按需添加一组自选宿主端口：
+
+```env
+SIGNSTEAD_ADMIN_PORT=18080
+SIGNSTEAD_AUTH_PORT=18081
 ```
 
 部署者自己管理的域名可预先列入 `SIGNSTEAD_PROJECT_HOSTS` 直接确认；其他人提供的域名则由能修改 DNS 的人添加项目专属 TXT 记录来确认绑定。两种方式可同时使用，最后都需要完成 HTTPS 检查。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
@@ -49,7 +58,7 @@ done
 SH
 ```
 
-在已有 `Caddyfile` 中加入以下两段站点配置，并将两个应用端口（控制台 `8080`、项目登录 `8081`）保持在回环地址上。避免将含敏感信息的查询字符串写入日志，将 `admin.example.org` 和 `id.example1.com` 替换为你控制的主机名。Caddy 的 HTTP 上游默认保留 `Host`（见 [`reverse_proxy` 默认行为](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)）。
+在已有 `Caddyfile` 中加入以下两段站点配置，并将两个应用端口保持在宿主机回环地址上（控制台默认为 `8080`、项目登录默认为 `8081`；容器内的运维检查仍走 `8082`）。如果使用了上面的 `18080`/`18081` 示例，请将两处 `reverse_proxy` 对应改为 `127.0.0.1:18080` 和 `127.0.0.1:18081`。避免将含敏感信息的查询字符串写入日志，将 `admin.example.org` 和 `id.example1.com` 替换为你控制的主机名。Caddy 的 HTTP 上游默认保留 `Host`（见 [`reverse_proxy` 默认行为](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)）。
 
 ```caddyfile
 admin.example.org {
@@ -61,7 +70,7 @@ id.example1.com {
 }
 ```
 
-对于自定义项目域名，配置 Caddy 站点和验证 DNS TXT 可以分别准备；TXT 验证成功后，Signstead 才会提供用于 HTTPS 激活的探测值。
+对于已有部署，修改 `.env` 中的端口后，在原项目目录运行 `docker compose up -d signstead` 使新的端口映射生效，并按现有方式重新加载改过的 Caddy 站点。对于自定义项目域名，配置 Caddy 站点和验证 DNS TXT 可以分别准备；TXT 验证成功后，Signstead 才会提供用于 HTTPS 激活的探测值。
 
 ## 3. 认领控制台
 
