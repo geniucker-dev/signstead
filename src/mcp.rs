@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 
 pub(crate) mod admin;
 mod refresh;
-const TOKEN_AUTH_METHOD: &str = "client_secret_basic";
 
 pub fn router() -> Router<App> {
     Router::new()
@@ -89,6 +88,33 @@ pub(crate) async fn narrow(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
     Ok(())
 }
 
+// Use the post-update client scopes while holding the project write lock.
+pub(crate) async fn invalidate_narrowed_requests(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    resource: Uuid,
+    client: Option<Uuid>,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM mcp_requests q USING mcp_clients c
+        WHERE (q.project_id,q.client_id)=(c.project_id,c.id)
+          AND c.project_id=$1 AND c.resource_id=$2 AND ($3::uuid IS NULL OR c.id=$3)
+          AND EXISTS (
+              SELECT FROM jsonb_array_elements_text(q.request->'scopes') AS requested(scope)
+              WHERE NOT EXISTS (
+                  SELECT FROM mcp_client_scopes s
+                  WHERE (s.project_id,s.client_id,s.scope)=(q.project_id,q.client_id,requested.scope)
+              )
+          )",
+    )
+    .bind(project)
+    .bind(resource)
+    .bind(client)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 fn browser_cookie(id: &str) -> String {
     format!("__Host-signstead-mcp-{id}")
 }
@@ -105,8 +131,9 @@ pub(crate) async fn authorize(
     let state = field("state");
     let reply = |error| oidc::authorization_redirect(redirect, state, project, "error", error);
     let row: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
-        "SELECT r.id,r.uri,c.enabled AND r.enabled,c.allow_offline FROM mcp_clients c
+        "SELECT r.id,r.uri,c.enabled AND a.enabled,c.allow_offline FROM mcp_clients c
         JOIN mcp_resources r ON (r.project_id,r.id)=(c.project_id,c.resource_id)
+        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
         WHERE c.project_id=$1 AND c.id=$2",
     )
     .bind(project.id)
@@ -202,7 +229,11 @@ pub(crate) async fn authorize(
         .bind(project.id).bind(digest(&id)).bind(digest(&browser)).bind(client).bind(Stored(request))
         .execute(&mut *tx).await?;
     tx.commit().await?;
-    let mut response = Redirect::to(&format!("/consent?transaction={id}")).into_response();
+    let mut response = Redirect::to(&format!(
+        "/consent?transaction={id}{}",
+        oidc::locale_query(field("ui_locales"))
+    ))
+    .into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         security::set_cookie(&browser_cookie(&id), &browser, 300)
@@ -223,7 +254,7 @@ struct RequestRow {
     resource_id: Uuid,
     client_name: String,
     resource_name: String,
-    callback: String,
+    native: bool,
     uri: String,
     enabled: bool,
     allow_offline: bool,
@@ -240,13 +271,24 @@ async fn pending(
         return Err(invalid());
     }
     let proof = security::cookie(headers, &browser_cookie(id)).ok_or_else(invalid)?;
-    let row: RequestRow=sqlx::query_as("SELECT q.client_id,c.resource_id,c.name AS client_name,r.name AS resource_name,
-        c.redirect_uri AS callback,r.uri,c.enabled AND r.enabled AS enabled,c.allow_offline,q.request
+    let row: RequestRow=sqlx::query_as("SELECT q.client_id,c.resource_id,c.name AS client_name,a.name AS resource_name,
+        c.client_type='native_public' AS native,r.uri,c.enabled AND a.enabled AS enabled,c.allow_offline,q.request
         FROM mcp_requests q JOIN mcp_clients c ON (c.project_id,c.id)=(q.project_id,q.client_id)
         JOIN mcp_resources r ON (r.project_id,r.id)=(c.project_id,c.resource_id)
+        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
         WHERE q.project_id=$1 AND q.digest=$2 AND q.browser_digest=$3 AND q.expires_at>clock_timestamp()
         FOR UPDATE OF q").bind(project).bind(digest(id)).bind(digest(&proof)).fetch_optional(&mut **tx).await?.ok_or_else(invalid)?;
-    if row.callback != row.request.0.redirect_uri || row.uri != row.request.0.resource {
+    if row.uri != row.request.0.resource
+        || !redirect_uris::matches(
+            tx,
+            redirect_uris::Kind::ResourceClient,
+            project,
+            row.client_id,
+            row.native,
+            &row.request.0.redirect_uri,
+        )
+        .await?
+    {
         return Err(invalid());
     }
     Ok(row)
@@ -263,7 +305,7 @@ async fn context(
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
     let mut response = json!({"status":"login","client":row.client_name,"resource":row.resource_name,
-        "uri":row.uri,"callback":row.callback,"project":project.name,"offline":row.allow_offline && row.request.0.offline_requested});
+        "uri":row.uri,"callback":row.request.0.redirect_uri,"project":project.name,"offline":row.allow_offline && row.request.0.offline_requested});
     if let Some((user, session)) = session {
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
@@ -342,7 +384,7 @@ async fn decide(
             audit(
                 &mut tx,
                 Some(project.id),
-                Some(user),
+                AuditActor::project(project.id, user),
                 if input.offline {
                     "mcp.offline_consent_granted"
                 } else {
@@ -359,7 +401,9 @@ async fn decide(
         audit(
             &mut tx,
             Some(project.id),
-            actor,
+            actor
+                .map(|user| AuditActor::project(project.id, user))
+                .unwrap_or(AuditActor::System),
             "mcp.consent_denied",
             &row.client_id.to_string(),
         )
@@ -438,7 +482,7 @@ pub(crate) async fn exchange(
     project: &Project,
     mut tx: Tx<'_>,
     client: Uuid,
-    secret: &str,
+    secret: Option<&str>,
     method: &str,
     input: &oidc::Exchange,
 ) -> Result<Response> {
@@ -455,18 +499,20 @@ pub(crate) async fn exchange(
         sqlx::query_as(
             "SELECT c.secret_digest,
         CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_digest END AS previous_secret_digest,
-        r.id AS resource_id,r.uri,c.enabled AND r.enabled AS enabled,c.allow_offline FROM mcp_clients c
+        r.id AS resource_id,r.uri,c.enabled AND a.enabled AS enabled,c.allow_offline FROM mcp_clients c
         JOIN mcp_resources r ON (c.project_id,c.resource_id)=(r.project_id,r.id)
-        WHERE c.project_id=$1 AND c.id=$2",
+        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
+        WHERE c.project_id=$1 AND c.id=$2 AND c.token_auth_method=$3",
         )
         .bind(project.id)
         .bind(client)
+        .bind(method)
         .fetch_optional(&mut *tx)
         .await?
     else {
         return Ok(oidc::invalid_client());
     };
-    if method != TOKEN_AUTH_METHOD || !secrets.matches(secret) {
+    if !secrets.authenticates(secret) {
         return Ok(oidc::invalid_client());
     }
     if !matches!(
@@ -509,13 +555,21 @@ pub(crate) async fn exchange(
         "SELECT g.id,g.user_id,g.scopes,g.offline_approved,c.request FROM mcp_codes c
         JOIN mcp_grants g ON (c.project_id,c.grant_id)=(g.project_id,g.id)
         JOIN project_sessions s ON (c.project_id,c.user_id,c.session_digest)=(s.project_id,s.user_id,s.digest)
-        JOIN mcp_clients cl ON (cl.project_id,cl.id)=(g.project_id,g.client_id)
-        WHERE c.project_id=$1 AND c.digest=$2 AND g.client_id=$3 AND g.resource_id=$4 AND cl.redirect_uri=$5
+        WHERE c.project_id=$1 AND c.digest=$2 AND g.client_id=$3 AND g.resource_id=$4
         AND c.expires_at>clock_timestamp() AND s.expires_at>clock_timestamp()
         AND s.last_seen>clock_timestamp()-interval '7 days' FOR UPDATE OF c")
-        .bind(project.id).bind(&proof).bind(client).bind(resource_id).bind(redirect)
+        .bind(project.id).bind(&proof).bind(client).bind(resource_id)
         .fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     if request.redirect_uri != redirect
+        || !redirect_uris::matches(
+            &mut tx,
+            redirect_uris::Kind::ResourceClient,
+            project.id,
+            client,
+            method == "none",
+            redirect,
+        )
+        .await?
         || request.resource != uri
         || !security::equal(
             request.challenge.as_bytes(),
@@ -540,7 +594,7 @@ pub(crate) async fn exchange(
     audit(
         &mut tx,
         Some(project.id),
-        Some(user),
+        AuditActor::project(project.id, user),
         "mcp.token_issued",
         &grant.to_string(),
     )
@@ -616,7 +670,8 @@ async fn introspect(
     let registered: Option<ResourceCredential> = sqlx::query_as(
         "SELECT secret_digest,
         CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
-        enabled FROM mcp_resources WHERE project_id=$1 AND id=$2",
+        a.enabled FROM mcp_resources r JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
+        WHERE r.project_id=$1 AND r.id=$2",
     )
     .bind(project.id)
     .bind(resource)
@@ -635,8 +690,9 @@ async fn introspect(
         floor(extract(epoch FROM t.expires_at))::bigint AS exp,t.scopes AS issued,g.scopes AS approved
         FROM mcp_tokens t JOIN mcp_grants g ON (t.project_id,t.grant_id)=(g.project_id,g.id)
         JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
+        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
         JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
-        WHERE t.project_id=$1 AND t.digest=$2 AND g.resource_id=$3 AND c.enabled AND t.expires_at>clock_timestamp()")
+        WHERE t.project_id=$1 AND t.digest=$2 AND g.resource_id=$3 AND c.enabled AND a.enabled AND t.expires_at>clock_timestamp()")
         .bind(project.id).bind(digest(&input.token)).bind(resource).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
         return Ok(inactive());
@@ -654,45 +710,80 @@ async fn introspect(
         "exp":row.exp,"client_id":row.client_id,"token_type":"Bearer"})).into_response())
 }
 
+#[derive(Deserialize)]
+struct Revocation {
+    token: String,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
 async fn revoke(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     headers: HeaderMap,
-    form: std::result::Result<Form<Introspection>, axum::extract::rejection::FormRejection>,
+    form: std::result::Result<Form<Revocation>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
     let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
     if input.token.is_empty() {
         return Err(Error::bad("invalid_request"));
     }
-    let Some((client, secret)) = oidc::client_credential(&headers)
-        .filter(|_| headers.get_all(header::AUTHORIZATION).iter().count() == 1)
+    let Some((client, secret, method)) = oidc::endpoint_credential(
+        &headers,
+        input.client_id.as_deref(),
+        input.client_secret.as_deref(),
+    )?
     else {
         return Ok(oidc::invalid_client());
     };
     let mut tx = project::changing_session(&app, &project).await?;
-    let expected: Option<secret_rotation::SecretDigests> = sqlx::query_as(
-        "SELECT secret_digest,
-        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest
-        FROM mcp_clients WHERE project_id=$1 AND id=$2",
-    )
-    .bind(project.id)
-    .bind(client)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if !expected.is_some_and(|secrets| secrets.matches(&secret)) {
-        return Ok(oidc::invalid_client());
+    for (table, website) in [("clients", true), ("mcp_clients", false)] {
+        let expected: Option<secret_rotation::SecretDigests> = sqlx::query_as(&format!(
+            "SELECT secret_digest,CASE WHEN previous_secret_expires_at>clock_timestamp()
+             THEN previous_secret_digest END AS previous_secret_digest
+             FROM {table} WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
+        ))
+        .bind(project.id)
+        .bind(client)
+        .bind(method)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(expected) = expected {
+            if !expected.authenticates(secret.as_deref()) {
+                return Ok(oidc::invalid_client());
+            }
+            if website {
+                sqlx::query(
+                    "DELETE FROM access_tokens WHERE project_id=$1 AND client_id=$2 AND digest=$3",
+                )
+                .bind(project.id)
+                .bind(client)
+                .bind(digest(&input.token))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(StatusCode::OK.into_response());
+            }
+            return revoke_resource_token(tx, project.id, client, &input.token).await;
+        }
     }
-    if input.token.len() == 43
-        && !refresh::revoke(&mut tx, project.id, client, &input.token).await?
-    {
+    Ok(oidc::invalid_client())
+}
+
+async fn revoke_resource_token(
+    mut tx: Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    token: &str,
+) -> Result<Response> {
+    if token.len() == 43 && !refresh::revoke(&mut tx, project, client, token).await? {
         let removed=sqlx::query("DELETE FROM mcp_tokens t USING mcp_grants g
             WHERE (t.project_id,t.grant_id)=(g.project_id,g.id) AND t.project_id=$1 AND t.digest=$2 AND g.client_id=$3")
-            .bind(project.id).bind(digest(&input.token)).bind(client).execute(&mut *tx).await?.rows_affected();
+            .bind(project).bind(digest(token)).bind(client).execute(&mut *tx).await?.rows_affected();
         if removed > 0 {
             audit(
                 &mut tx,
-                Some(project.id),
-                None,
+                Some(project),
+                AuditActor::System,
                 "mcp.token_revoked",
                 &client.to_string(),
             )
@@ -708,7 +799,7 @@ pub(crate) async fn member_connections(
     project: Uuid,
     user: Uuid,
 ) -> Result<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',g.id,'client',c.name,'resource',r.name, 'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at,
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('kind','resource','id',g.id,'client',c.name,'resource',a.name, 'uri',r.uri,'scopes',g.scopes,'offline_until',f.expires_at,
         'offline_status',CASE WHEN NOT g.offline_approved THEN NULL WHEN f.expires_at IS NOT NULL THEN 'active'
             WHEN EXISTS(SELECT 1 FROM mcp_codes code JOIN project_sessions s
                 ON (s.project_id,s.user_id,s.digest)=(code.project_id,code.user_id,code.session_digest)
@@ -717,9 +808,10 @@ pub(crate) async fn member_connections(
             THEN 'pending' ELSE 'ended' END)
         FROM mcp_grants g JOIN mcp_clients c ON (g.project_id,g.client_id)=(c.project_id,c.id)
         JOIN mcp_resources r ON (g.project_id,g.resource_id)=(r.project_id,r.id)
+        JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
         LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
             AND f.expires_at>clock_timestamp()
-        WHERE g.project_id=$1 AND g.user_id=$2 ORDER BY c.name,r.name,g.id")
+        WHERE g.project_id=$1 AND g.user_id=$2 ORDER BY c.name,a.name,g.id")
         .bind(project).bind(user).fetch_all(&mut **tx).await?)
 }
 
@@ -742,23 +834,40 @@ async fn disconnect(
     if user != input.account_id {
         return Err(Error::conflict("mcp_account_changed"));
     }
-    let row = sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND user_id=$2 AND id=$3")
-        .bind(project.id)
-        .bind(user)
-        .bind(input.id)
-        .execute(&mut *tx)
-        .await?;
-    if row.rows_affected() == 0 {
+    project::require_recent(&mut tx, &headers, project.id).await?;
+    if !disconnect_grant(&mut tx, project.id, input.id, None, Some(user)).await? {
         return Err(Error::missing());
     }
     audit(
         &mut tx,
         Some(project.id),
-        Some(user),
+        AuditActor::project(project.id, user),
         "mcp.connection_revoked",
         &input.id.to_string(),
     )
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn disconnect_grant(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    grant: Uuid,
+    resource: Option<Uuid>,
+    user: Option<Uuid>,
+) -> Result<bool> {
+    // Pending requests are browser-bound. Grant deletion cascades to issued credentials.
+    let removed = sqlx::query(
+        "DELETE FROM mcp_grants
+        WHERE project_id=$1 AND id=$2 AND ($3::uuid IS NULL OR resource_id=$3)
+        AND ($4::uuid IS NULL OR user_id=$4)",
+    )
+    .bind(project)
+    .bind(grant)
+    .bind(resource)
+    .bind(user)
+    .execute(&mut **tx)
+    .await?;
+    Ok(removed.rows_affected() != 0)
 }

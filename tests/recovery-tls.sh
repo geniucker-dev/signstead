@@ -54,8 +54,8 @@ DATABASE_URL=$src "$app" migrate
 source_sql() { "$pg/psql" "$src" -XqAt -v ON_ERROR_STOP=1 "$@"; }
 source_sql <<'SQL'
 INSERT INTO bootstrap(digest,expires_at) VALUES (decode('abcd','hex'),clock_timestamp()+interval '1 hour');
-INSERT INTO console_users(id,email,password_hash,instance_admin)
-VALUES (gen_random_uuid(),'admin@example.test','fixture-unused',true);
+INSERT INTO console_users(id,email,password_hash)
+VALUES (gen_random_uuid(),'admin@example.test','fixture-unused');
 CREATE TABLE rollback_parent(id int PRIMARY KEY);
 CREATE TABLE rollback_child(parent int REFERENCES rollback_parent);
 INSERT INTO rollback_parent VALUES (1);

@@ -49,6 +49,8 @@ unset DATABASE_URL_FILE
 export DATABASE_URL="postgres://signstead@localhost/signstead?host=$work"
 export SIGNSTEAD_TEST_RESTORED_DATABASE_URL="postgres://signstead@localhost/signstead_restore?host=$work/restored-socket"
 export SIGNSTEAD_TEST_WORK="$work"
+export SIGNSTEAD_UI_DIR="$work/ui"
+export SIGNSTEAD_FRONTEND_OUT_DIR="$SIGNSTEAD_UI_DIR"
 "$PG_BIN/initdb" -A trust -U signstead -D "$work/pg" >"$work/initdb.log"
 "$PG_BIN/pg_ctl" -D "$work/pg" -l "$work/postgres.log" -w start -o "-c listen_addresses='' -k '$work'" >/dev/null
 "$PG_BIN/createdb" -h "$work" -U signstead signstead

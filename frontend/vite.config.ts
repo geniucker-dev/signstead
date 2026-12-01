@@ -7,8 +7,18 @@ export default defineConfig(({ mode }) => {
   }
   return {
     build: {
-      outDir: `dist/${mode}`,
-      rollupOptions: { input: resolve(`${mode}.html`) }
+      outDir: resolve(process.env.SIGNSTEAD_FRONTEND_OUT_DIR ?? 'dist', mode),
+      rollupOptions: {
+        input: resolve(`${mode}.html`),
+        onwarn(warning, warn) {
+          // These entry points render entirely in the browser. Radix marks its
+          // client components for React Server Components consumers.
+          if (warning.code === 'MODULE_LEVEL_DIRECTIVE'
+            && warning.id?.includes('/node_modules/@radix-ui/')
+            && warning.message.includes('"use client"')) return;
+          warn(warning);
+        },
+      },
     }
   };
 });

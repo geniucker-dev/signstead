@@ -90,11 +90,11 @@ docker compose exec signstead signstead bootstrap-token
 
 ## 5. 邀请自己并登录第一个网站
 
-1. 在「成员与邀请」中输入自己的邮箱，生成并复制邀请链接（Signstead 不会自动发送邮件），然后在项目登录主机（`https://id.example1.com`）上打开链接接受邀请。
-2. 在「应用」中登记网站提供的确切 HTTPS 回调 URL 和同源登录 URL，并确认信任该第一方网站。
+1. 在实例台保留默认勾选的「启用后立即签发首个项目管理员邀请」。启用后，如果邀请由自己接受，选择「打开激活链接」。也可将链接私下交给受邀人。在项目登录域接受邀请后，进入 `https://id.example1.com/admin`。
+2. 在「应用」中选择「添加应用 → 网站应用（OIDC）」，登记网站提供的确切 HTTPS 回调地址。如需在成员门户展示快捷入口，可填写「应用入口地址」。
 3. 将显示的客户端 ID、仅显示一次的客户端密钥以及项目发现地址（`https://id.example1.com/.well-known/openid-configuration`）填入网站配置，使用带 `S256` 的授权码流程和 `client_secret_basic`。
 4. 将该网站分配给自己的项目成员账号。
 5. 从网站的登录入口发起登录，确认能够打开受保护页面。
 6. 退出网站后，用新的隐私窗口直接打开受保护地址，确认会跳转登录或被拒绝访问。
 
-打开 `https://admin.example.org` 可回到控制台。成员打开 `https://id.example1.com` 可查看自己的账号和获准访问的网站。
+实例操作请访问 `https://admin.example.org`，项目管理请访问 `https://id.example1.com/admin`。成员打开 `https://id.example1.com` 可查看账号资料、打开已配置入口地址的获准应用，并管理已保存的授权。

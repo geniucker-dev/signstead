@@ -1,479 +1,265 @@
-import { createHash } from 'node:crypto';
-import { expect } from '@playwright/test';
-import {focusAndVerifyDelivery,hideUnfocusedWindow,holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
+import {expect} from '@playwright/test';
+import {randomUUID} from 'node:crypto';
+import {
+  apiRequest,checkedRequest,chooseLanguage,claimProjectInvitation,instanceNavigation,instanceProjects,
+  loginProjectAdmin,openInstanceProject,projectAdminApi,projectNavigation,
+} from './console-ui.mjs';
+import {admin,rp,secondary} from './network.mjs';
 
-const base='/api/console';
-const rolePath=(id, operation) => [base+'/administrators/'+id+'/access', operation];
+const projectName='Northstar Workspace';
+const firstAdmin='northstar-admin@example.test';
+const memberEmail='northstar-member@example.test';
+const extraAdmin='northstar-coadmin@example.test';
+const instancePeer='instance-peer@example.test';
+const projectPassword='synthetic Northstar project password';
+const recoveredPassword='synthetic Northstar recovered password';
 
-async function request(page, path, body) {
-  return page.evaluate(async ({path,body}) => {
-    const csrf=(await (await fetch('/api/console/csrf')).json()).csrf;
-    const response=await fetch(path,body === undefined ? {} : {
-      method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body),
-    });
-    return {status:response.status,body:response.status===204 ? null : await response.json()};
-  },{path,body});
+const button=(scope,name)=>scope.getByRole('button',{name,exact:true});
+const dialog=(page,name)=>page.getByRole('dialog',{name,exact:true});
+const row=(page,email)=>page.getByRole('listitem').filter({hasText:email});
+const workspace=projectAdminApi+'/workspace';
+
+async function changeRole(page,address,action,shot) {
+  await button(row(page,address),action).click();
+  const confirmation=dialog(page,action);
+  await expect(confirmation.getByText(address,{exact:true})).toBeVisible();
+  if (shot) await shot(page,'project-make-admin');
+  await button(confirmation,action).click();
+  await expect(confirmation).toHaveCount(0);
 }
 
-async function invitation(page, email, projects, instance=false) {
-  await page.getByLabel('Administrator email').fill(email);
-  if (instance) await page.getByRole('radio',{name:/^Instance administrator/}).check();
-  for (const name of projects) await page.getByRole('checkbox',{name:new RegExp('^'+name+' ')}).check();
-  await page.getByRole('button',{name:'Create administrator invitation'}).click();
-  const dialog=page.getByRole('dialog');
-  await expect(dialog).toContainText(email);
-  const url=await dialog.getByLabel('Administrator invitation link').inputValue();
-  await dialog.getByRole('button',{name:'Done'}).click();
-  return url;
+async function stepUp(page,ageRecords,method,shot) {
+  const {current_session_id:session}=await checkedRequest(page,workspace);
+  ageRecords("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='"+session+"'");
+  await projectNavigation(page).getByRole('button',{name:'Applications',exact:true}).click();
+  await button(page.locator('.page-header'),'Add application').click();
+  const editor=dialog(page,'Add application');
+  const name=method==='passkey'?'Research Library':'Northstar Library';
+  await editor.getByLabel('Application name',{exact:true}).fill(name);
+  await editor.getByLabel('Redirect URI 1',{exact:true}).fill(rp+'/auth/'+method+'/callback');
+  await editor.getByLabel('Launch URL (optional)',{exact:true}).fill(rp+'/auth/login');
+  const refused=page.waitForResponse(response=>response.url()===secondary+projectAdminApi+'/applications' &&
+    response.request().method()==='POST' && !response.ok());
+  await button(editor,'Add application').click();
+  expect(await (await refused).json()).toMatchObject({error:'recent_login_required'});
+  await expect(editor.getByText('Confirm your identity',{exact:true})).toBeVisible();
+  await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
+  if (shot && method==='password') await shot(page,'project-step-up');
+  const confirmed=page.waitForResponse(response=>response.url().startsWith(secondary+'/api/project/') &&
+    (response.url().endsWith('/reauthenticate') || response.url().endsWith('/passkeys/assert/finish')) &&
+    response.request().method()==='POST');
+  if (method==='password') {
+    await editor.getByLabel('Current password',{exact:true}).fill(projectPassword);
+    await button(editor,'Confirm password').click();
+  } else {
+    await button(editor,'Confirm with a passkey').click();
+  }
+  expect((await confirmed).ok()).toBe(true);
+  await expect(editor.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
+  await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
+  await expect(editor.getByLabel('Redirect URI 1',{exact:true})).toHaveValue(rp+'/auth/'+method+'/callback');
+  await expect(editor.getByLabel('Launch URL (optional)',{exact:true})).toHaveValue(rp+'/auth/login');
+  await button(editor,'Add application').click();
+  const credentials=dialog(page,'Client credentials');
+  await expect(credentials.getByLabel('Client secret',{exact:true})).toBeVisible();
+  await button(credentials,'Done').click();
+  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
 }
 
-async function pauseDeliveryReview(page,path,submit,label) {
-  let posts=0;
-  const onRequest=request=>{
-    if(request.method()==='POST' && new URL(request.url()).pathname===path) posts++;
-  };
-  page.on('request',onRequest);
-  await page.route('**'+path.replace(/\/invite$/,'/delivery-status'),route=>
-    route.fulfill({status:503,json:{error:'server_error'}}),{times:1});
-  const posted=page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===path);
-  await page.getByRole('button',{name:submit}).click();
-  const receipt=await (await posted).json();
-  const dialog=page.getByRole('dialog');
-  await expect(dialog.getByRole('button',{name:'Retry access check'})).toBeVisible();
-  await expect(dialog.getByLabel(label)).toHaveCount(0);
-  return {dialog,receipt,finish:()=>{
-    page.off('request',onRequest);
-    expect(posts).toBe(1);
-  }};
-}
+export async function exerciseDelegation({operator,browser,operatorEmail,consolePassword,ageRecords,shot,observe}) {
+  const peer=await browser.newPage();
+  const member=await browser.newPage();
+  const adminPages=[];
+  const ensureObserved=page=>{observe?.(page);return page;};
+  peer.setDefaultTimeout(12_000);
+  ensureObserved(peer);
+  member.setDefaultTimeout(12_000);
+  ensureObserved(member);
 
-async function join(page, url, password) {
-  await page.goto(url);
-  await page.getByLabel('New password',{exact:true}).fill(password);
-  await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Accept administrator invitation'}).click();
-  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-}
-
-function sessionTimes(email) {
-  const pg=process.env.PG_BIN??Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
-  const sql="SELECT authenticated_at::text || '/' || expires_at::text FROM console_sessions "+
-    "WHERE user_id=(SELECT id FROM console_users WHERE email=:'email') ORDER BY digest";
-  const output=Bun.spawnSync([pg+'/psql',process.env.DATABASE_URL,'-At','-v','ON_ERROR_STOP=1','-v','email='+email],{stdin:Buffer.from(sql)});
-  expect(output.exitCode).toBe(0);
-  return output.stdout.toString().trim().split(String.fromCharCode(10));
-}
-
-async function checkExpiredDelivery({page,browser,email,password,ageRecords,holdConsoleResponse}) {
-  for(const modalAlreadyVisible of [false,true]) {
-    const stale=await browser.newPage();
-    await stale.goto(new URL('/console',page.url()).href);
-    await stale.getByLabel('Email').fill(email);
-    await stale.getByLabel('Password',{exact:true}).fill(password);
-    await stale.getByRole('button',{name:'Sign in',exact:true}).click();
-    await stale.getByRole('button',{name:'Personal',exact:true}).click();
-    await expect(stale.locator('.page-header')).toContainText('Personal');
-    const session=(await stale.context().cookies()).find(cookie=>cookie.name==='__Host-signstead-console');
-    const digest=createHash('sha256').update(session.value).digest('hex');
-    let pending;
-    if (modalAlreadyVisible) {
-      await stale.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
-      pending=await holdConsoleResponse(stale,'','GET',true);
-      await stale.locator('.page-header').getByRole('button',{name:'Register application',exact:true}).click();
-      await stale.getByLabel('Website name').fill('Stale delivery fixture');
-      await stale.getByLabel('Exact HTTPS callback URL').fill('https://website.signstead.test/auth/callback');
-      await stale.getByLabel('Website login URL').fill('https://website.signstead.test/auth/login');
-      await stale.getByRole('checkbox',{name:/Trust this first-party/}).check();
-      await stale.getByRole('button',{name:'Register website',exact:true}).click();
-      await expect(stale.getByRole('dialog')).toBeVisible();
-    } else {
-      await stale.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
-      pending=await holdConsoleResponse(stale,'/invite','POST');
-      await stale.getByRole('button',{name:'Invite members',exact:true}).click();
-      await stale.getByLabel('Member email addresses',{exact:true}).fill('late-delivery@example.test');
-      await stale.getByRole('button',{name:'Generate invitation links'}).click();
+  try {
+    await instanceNavigation(operator).getByRole('button',{name:'Projects',exact:true}).click();
+    await expect(instanceNavigation(operator).getByRole('button')).toHaveText([
+      'Projects','Administrators','Instance events','Account security',
+    ]);
+    await shot?.(operator,'instance-projects-en',{sidebar:true});
+    if (shot) {
+      await chooseLanguage(operator,'简体中文');
+      await shot(operator,'instance-projects-zh',{sidebar:true});
+      await chooseLanguage(operator,'English');
     }
-    await pending.seen;
-    ageRecords("UPDATE console_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=decode('"+digest+"','hex')");
-    await pending.release();
-    await expect(stale.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible({timeout:15000});
-    await expect(stale.getByRole('dialog')).toHaveCount(0);
-    await stale.context().close();
-  }
-}
+    await button(operator,'New project').click();
+    const create=dialog(operator,'Create project');
+    await create.getByLabel('Project name',{exact:true}).fill(projectName);
+    await create.getByLabel('Login domain',{exact:true}).fill(new URL(secondary).hostname);
+    const initial=create.getByRole('checkbox',{name:'Issue initial project admin invitation upon activation'});
+    await expect(initial).toBeChecked();
+    await expect(create.getByLabel('Administrator email',{exact:true})).toHaveValue(operatorEmail);
+    await create.getByRole('checkbox',{name:/I control this domain/}).check();
+    await shot?.(operator,'instance-create-project');
+    await create.getByLabel('Administrator email',{exact:true}).fill(firstAdmin);
+    await button(create,'Create project').click();
+    const delivery=dialog(operator,'Project administrator invitation');
+    const activation=delivery.getByRole('link',{name:'Open activation link',exact:true});
+    await expect(activation).toBeVisible({timeout:30_000});
+    const invitation=await delivery.getByLabel('Invitation link',{exact:true}).inputValue();
+    expect(await activation.getAttribute('href')).toBe(invitation);
+    expect(new URL(invitation).origin).toBe(secondary);
+    await shot?.(operator,'instance-initial-admin-delivery');
+    const next=operator.waitForEvent('popup');
+    await activation.click();
+    const owner=ensureObserved(await next);
+    adminPages.push(owner);
+    owner.setDefaultTimeout(12_000);
+    await expect(owner.getByText('Project admin',{exact:true})).toBeVisible();
+    await shot?.(owner,'project-admin-invite');
+    await operator.bringToFront();
+    await button(delivery,'Done').click();
+    await expect(operator.getByText('No active project administrator',{exact:true})).toBeVisible();
+    await shot?.(operator,'instance-project-no-admin',{target:operator.getByText('No active project administrator',{exact:true})});
+    await owner.bringToFront();
+    await owner.getByLabel('New password',{exact:true}).fill(projectPassword);
+    await owner.getByLabel('Confirm password',{exact:true}).fill(projectPassword);
+    await button(owner,'Accept invitation').click();
+    await expect(owner).toHaveURL(secondary+'/admin');
+    await expect(owner.getByRole('heading',{name:projectName,exact:true})).toBeVisible();
+    await shot?.(owner,'project-overview',{sidebar:true});
+    await owner.getByRole('link',{name:/My apps/}).click();
+    await expect(owner).toHaveURL(secondary+'/account');
+    await expect(owner.getByRole('link',{name:'Manage project',exact:true})).toBeVisible();
+    await shot?.(owner,'project-account-admin');
+    await owner.getByRole('link',{name:'Manage project',exact:true}).click();
+    await expect(owner).toHaveURL(secondary+'/admin');
 
-async function checkInstanceDelivery({page,browser,email,password}) {
-  const stale=await (await browser.newContext()).newPage();
-  const other=await stale.context().newPage();
-  const home=new URL('/console',page.url()).href;
-  async function signIn(tab) {
-    await tab.getByLabel('Email').fill(email);
-    await tab.getByLabel('Password',{exact:true}).fill(password);
-    await tab.getByRole('button',{name:'Sign in',exact:true}).click();
-    await expect(tab.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  }
-  const issue=async(address, scoped=true)=>{
-    await stale.getByLabel('Administrator email').fill(address);
-    if (scoped) await stale.getByRole('checkbox',{name:/^Personal /}).check();
-    await stale.getByRole('button',{name:'Create administrator invitation'}).click();
-  };
-  const dialog=stale.getByRole('dialog');
-  const label='Administrator invitation link';
-  const status=base+'/administrators/delivery-status';
-  try {
-    await stale.goto(home);
-    await signIn(stale);
-    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
-    await other.goto(home);
-    const old=await holdConsoleCall(stale,status);
-    const sawNoOldValue=await observeCredential(stale,label);
-    await issue('foreground-instance@example.test');
-    const previous=await old.captured;
-    expect(previous.status).toBe(200);
-    await other.getByRole('button',{name:'Sign out',exact:true}).click();
-    await signIn(other);
-    const latest=await holdConsoleCall(stale,status);
-    await stale.evaluate(()=>window.dispatchEvent(new FocusEvent('blur')));
-    await simulatedFocus(stale);
-    const now=await latest.captured;
-    expect(now.status).toBe(200);
-    expect(now.body.current_session_id).not.toBe(previous.body.current_session_id);
-    await old.release();
-    await expect(dialog.getByLabel(label)).toHaveCount(0);
-    await sawNoOldValue();
-    await latest.release();
-    await expect(dialog).toHaveCount(0);
-    await expect(stale.getByRole('button',{name:/^Projects(?: |$)/})).toBeEnabled();
+    await operator.bringToFront();
+    await button(operator,'Refresh domain status').click();
+    await expect(operator.getByText('No active project administrator',{exact:true})).toHaveCount(0);
+    await expect(operator.getByRole('link',{name:'Open project admin',exact:true})).toHaveAttribute('href',secondary+'/admin');
+    await expect(operator.getByRole('heading',{name:'Access & application summary',exact:true})).toBeVisible();
+    await shot?.(operator,'instance-project-infrastructure',{
+      target:operator.getByRole('heading',{name:'Project administrators & emergency access',exact:true}),
+    });
 
-    await stale.reload();
-    await expect(stale.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
-    const post=await holdConsoleCall(stale,base+'/administrators/invite','POST');
-    await issue('discard-failed-instance@example.test',false);
-    expect((await post.captured).status).toBe(400);
-    await stale.getByRole('button',{name:'Discard delivery'}).click();
-    await stale.getByRole('button',{name:/^Projects(?: |$)/}).click();
-    await stale.getByRole('button',{name:'Administrators',exact:true}).click();
-    const pendingInvite=await holdConsoleCall(stale,base+'/administrators/invite','POST');
-    await issue('next-instance-delivery@example.test');
-    const currentValue=(await pendingInvite.captured).body.url;
-    const sawNoPendingValue=await observeCredential(stale,label);
-    await hideUnfocusedWindow(stale);
-    await simulatedVisibility(stale,false);
-    const backgroundCheck=await holdConsoleCall(stale,status);
-    await pendingInvite.release();
-    expect((await backgroundCheck.captured).status).toBe(200);
-    await backgroundCheck.release();
-    await sawNoPendingValue();
-    await focusAndVerifyDelivery(stale,status,label,currentValue,sawNoPendingValue);
-    await post.release();
-    await expect(dialog.getByLabel(label)).toHaveValue(currentValue);
-    await dialog.getByRole('button',{name:'Done'}).click();
-    await expect(stale.getByRole('button',{name:/^Projects(?: |$)/})).toBeEnabled();
-  } finally { await stale.context().close(); }
-}
+    await owner.bringToFront();
+    await projectNavigation(owner).getByRole('button',{name:'Members & invites',exact:true}).click();
+    const self=row(owner,firstAdmin);
+    await expect(self.getByText('Admin',{exact:true})).toBeVisible();
+    await expect(self.getByText('You',{exact:true})).toBeVisible();
+    await expect(self.getByText(/This is the only active project administrator/)).toBeVisible();
+    await expect(button(self,'Change to member')).toBeDisabled();
+    await expect(button(self,'Disable member')).toBeDisabled();
+    await button(owner,'Invite members').click();
+    const inviteForm=dialog(owner,'Invite members');
+    await inviteForm.getByLabel('Member email addresses',{exact:true}).fill(memberEmail);
+    await expect(inviteForm.getByLabel('Role',{exact:true})).toHaveValue('member');
+    await shot?.(owner,'project-invite-members');
+    await button(inviteForm,'Generate invitation links').click();
+    const memberDelivery=owner.getByRole('dialog');
+    const memberLink=await memberDelivery.getByLabel('Invitation link',{exact:true}).inputValue();
+    await button(memberDelivery,'Done').click();
+    await claimProjectInvitation(member,memberLink,projectPassword);
+    await expect(member.getByRole('link',{name:'Manage project',exact:true})).toHaveCount(0);
+    await shot?.(member,'project-account-member');
+    await member.goto(secondary+'/admin');
+    await expect(member).toHaveURL(secondary+'/account');
+    expect((await apiRequest(member,workspace)).status).toBe(403);
+    expect((await apiRequest(member,projectAdminApi+'/groups',{name:'Blocked change'})).status).toBe(403);
+    await owner.bringToFront();
+    await owner.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await expect(row(owner,memberEmail).getByText('Member',{exact:true})).toBeVisible();
+    await shot?.(owner,'project-members');
+    await changeRole(owner,memberEmail,'Make admin',shot);
+    await expect(button(self,'Change to member')).toBeEnabled();
 
-export async function exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse}) {
-  await checkExpiredDelivery({page,browser,email,password:consolePassword,ageRecords,holdConsoleResponse});
-  await checkInstanceDelivery({page,browser,email,password:consolePassword});
-  const password='private delegated administrator password';
-  const peerEmail='instance-peer@example.test';
-  const projects=(await request(page,base+'/projects')).body.projects;
-  const personal=projects.find(p=>p.name==='Personal').id;
-  const second=projects.find(p=>p.name==='Second').id;
-  await page.getByRole('button',{name:'Administrators',exact:true}).click();
+    await loginProjectAdmin(member,secondary,memberEmail,projectPassword);
+    await projectNavigation(member).getByRole('button',{name:'Members & invites',exact:true}).click();
+    await expect(button(row(member,firstAdmin),'Disable member')).toBeEnabled();
+    const {url:coadminLink}=await checkedRequest(owner,projectAdminApi+'/invite',{email:extraAdmin,role:'admin'});
+    await claimProjectInvitation(peer,coadminLink,projectPassword,{admin:true});
+    await projectNavigation(peer).getByRole('button',{name:'Members & invites',exact:true}).click();
+    await changeRole(peer,memberEmail,'Change to member');
+    await member.bringToFront();
+    await member.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await expect(member.getByText('Project admin access changed',{exact:true})).toBeVisible();
 
-  await page.getByLabel('Administrator email').fill('group-only@example.test');
-  await page.getByRole('checkbox',{name:/^Personal /}).check();
-  await page.context().clearCookies({name:'__Host-signstead-csrf'});
-  await page.getByRole('button',{name:'Create administrator invitation'}).click();
-  await expect(page.getByRole('alert')).toContainText('Review the change and submit again');
-  const stillPending=(await request(page,base+'/administrators')).body.invites;
-  expect(stillPending.some(item=>item.email==='group-only@example.test')).toBe(false);
-  await expect(page.getByRole('checkbox',{name:/^Personal /})).toBeChecked();
+    await owner.bringToFront();
+    await owner.getByRole('link',{name:'Account security',exact:true}).click();
+    const cdp=await owner.context().newCDPSession(owner);
+    await cdp.send('WebAuthn.enable');
+    await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{
+      protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,
+      hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true,
+    }});
+    await owner.getByLabel('New passkey name',{exact:true}).fill('Northstar security key');
+    await button(owner,'Add passkey').click();
+    await expect(owner.getByText('Northstar security key',{exact:true})).toBeVisible();
+    await owner.goto(secondary+'/admin');
+    await stepUp(owner,ageRecords,'password',shot);
+    await stepUp(owner,ageRecords,'passkey');
+    await owner.locator('.language-menu-trigger').click();
+    await shot?.(owner,'project-language-menu');
+    await owner.keyboard.press('Escape');
+    await owner.goto(secondary+'/account');
+    await button(owner,'Sign out').click();
+    await expect(owner).toHaveURL(secondary+'/login');
 
-  const delegated=await browser.newPage();
-  // Same address as the existing business member. The console password is independent.
-  const adminDelivery=await pauseDeliveryReview(page,base+'/administrators/invite',
-    'Create administrator invitation','Administrator invitation link');
-  await adminDelivery.dialog.getByRole('button',{name:'Retry access check'}).click();
-  const inviteLink=adminDelivery.dialog.getByLabel('Administrator invitation link');
-  await expect(inviteLink).toHaveValue(adminDelivery.receipt.url);
-  await adminDelivery.dialog.getByRole('button',{name:'Done'}).click();
-  adminDelivery.finish();
-  await join(delegated,adminDelivery.receipt.url,password);
-  const directory=async admin=>(await request(admin,base+'/administrators')).body;
-  const owner=(await directory(page)).users.find(u=>u.email===email);
-  const delegate=(await directory(page)).users.find(u=>u.email==='group-only@example.test');
-  expect(delegate.instance_admin).toBe(false);
-  expect(delegate.projects).toEqual([personal]);
-  expect(sessionTimes(delegate.email)).toHaveLength(1);
-  expect((await request(delegated,base+'/login',{email:delegate.email,password:memberPassword})).status).toBe(401);
-  await expect(delegated.getByRole('button',{name:'Personal',exact:true})).toBeVisible();
-  await expect(delegated.getByRole('button',{name:'Second',exact:true})).toHaveCount(0);
-  await expect(delegated.getByRole('button',{name:'Administrators',exact:true})).toHaveCount(0);
-  expect((await request(delegated,base+'/administrators')).status).toBe(403);
-  expect((await request(delegated,base+'/administrators/invite',{email:'blocked@example.test',instance_admin:true})).status).toBe(403);
-  expect((await request(delegated,base+'/projects',{name:'Blocked',host:projects.find(p=>p.id===personal).host})).status).toBe(403);
-  expect((await request(delegated,base+'/projects/'+second)).status).toBe(404);
-  for (const operation of ['activate','retire']) {
-    expect((await request(delegated,base+'/projects/'+personal+'/'+operation,{probe:'fixture'})).status).toBe(403);
-  }
+    await operator.bringToFront();
+    await openInstanceProject(operator,projectName);
+    const emergency=row(operator,firstAdmin);
+    await button(emergency,'Emergency password recovery').click();
+    await button(dialog(operator,'Emergency password recovery'),'Generate recovery link').click();
+    const recovery=dialog(operator,'Emergency password recovery');
+    const recoveryUrl=await recovery.getByLabel('Recovery link',{exact:true}).inputValue();
+    expect(new URL(recoveryUrl).origin+new URL(recoveryUrl).pathname).toBe(secondary+'/recover');
+    await button(recovery,'Done').click();
+    await owner.goto(recoveryUrl);
+    await owner.getByLabel('New password',{exact:true}).fill(recoveredPassword);
+    await owner.getByLabel('Confirm new password',{exact:true}).fill(recoveredPassword);
+    await button(owner,'Reset password').click();
+    await expect(owner).toHaveURL(secondary+'/account');
+    await owner.getByRole('link',{name:'Manage project',exact:true}).click();
+    await expect(owner).toHaveURL(secondary+'/admin');
+    await projectNavigation(owner).getByRole('button',{name:'Members & invites',exact:true}).click();
+    const returnToAccount=owner.waitForRequest(request=>request.isNavigationRequest() && request.url()===secondary+'/account');
+    await changeRole(owner,firstAdmin,'Change to member');
+    await returnToAccount;
+    await expect(owner).toHaveURL(secondary+'/login');
+    await owner.getByLabel('Email',{exact:true}).fill(firstAdmin);
+    await owner.getByLabel('Password',{exact:true}).fill(recoveredPassword);
+    await button(owner,'Sign in').click();
+    await expect(owner).toHaveURL(secondary+'/account');
+    await expect(owner.getByRole('link',{name:'Manage project',exact:true})).toHaveCount(0);
 
-  const extra=await invitation(page,delegate.email,['Personal','Second']);
-  const fresh=await (await browser.newContext()).newPage();
-  await fresh.goto(extra);
-  await fresh.getByLabel('Email').fill(delegate.email);
-  await fresh.getByLabel('Password',{exact:true}).fill(password);
-  await fresh.context().clearCookies({name:'__Host-signstead-csrf'});
-  await fresh.getByRole('button',{name:'Sign in',exact:true}).click();
-  await fresh.getByLabel('Current password',{exact:true}).fill(password);
-  await fresh.getByRole('button',{name:'Confirm password'}).click();
-  await expect(fresh.getByRole('button',{name:'Accept administrator invitation'})).toBeVisible();
-  ageRecords("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE user_id=(SELECT id FROM console_users WHERE email='group-only@example.test')");
-  await fresh.getByRole('button',{name:'Accept administrator invitation'}).click();
-  await fresh.getByLabel('Current password',{exact:true}).fill(password);
-  await fresh.getByRole('button',{name:'Confirm password'}).click();
-  await expect(fresh.getByRole('button',{name:'Accept administrator invitation'})).toBeVisible();
-  const previous=sessionTimes(delegate.email);
-  expect(previous).toHaveLength(2);
-  await fresh.getByRole('button',{name:'Accept administrator invitation'}).click();
-  await expect(fresh.getByRole('button',{name:'Second',exact:true})).toBeVisible();
-  expect(sessionTimes(delegate.email)).toEqual(previous);
-  expect((await directory(page)).users.find(u=>u.id===delegate.id).projects.sort()).toEqual([personal,second].sort());
-  const reused=await browser.newPage();
-  await reused.goto(extra);
-  await expect(reused.getByRole('alert')).toContainText('already used');
-  await reused.context().close();
+    await instanceNavigation(operator).getByRole('button',{name:'Administrators',exact:true}).click();
+    await expect(operator.getByRole('heading',{name:'Administrators',exact:true})).toBeVisible();
+    await expect(operator.getByText(firstAdmin,{exact:true})).toHaveCount(0);
+    await expect(operator.getByText(extraAdmin,{exact:true})).toHaveCount(0);
+    await expect(operator.getByRole('checkbox')).toHaveCount(0);
+    await operator.getByLabel('Administrator email',{exact:true}).fill(instancePeer);
+    await button(operator,'Generate invitation links').click();
+    const instanceInvite=dialog(operator,'Administrator invitation');
+    const peerLink=await instanceInvite.getByLabel('Invitation link',{exact:true}).inputValue();
+    await button(instanceInvite,'Done').click();
+    await peer.goto(peerLink);
+    await expect(peer.getByText('Instance administrator',{exact:true})).toBeVisible();
+    await peer.getByLabel('New password',{exact:true}).fill(consolePassword);
+    await peer.getByLabel('Confirm password',{exact:true}).fill(consolePassword);
+    await button(peer,'Accept administrator invitation').click();
+    await expect(peer).toHaveURL(admin+'/console');
+    await operator.bringToFront();
+    await button(instanceNavigation(operator),'Projects').click();
+    await button(instanceNavigation(operator),'Administrators').click();
+    const instanceRow=row(operator,instancePeer);
+    await button(instanceRow,'Disable administrator').click();
+    await expect(button(instanceRow,'Enable administrator')).toBeVisible();
+    await button(instanceRow,'Enable administrator').click();
+    await expect(button(instanceRow,'Disable administrator')).toBeVisible();
+    await shot?.(operator,'instance-administrators');
 
-  await fresh.getByRole('button',{name:'Second',exact:true}).click();
-  await fresh.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
-  await fresh.getByLabel('Create a group',{exact:true}).fill('Delegated operations');
-  await fresh.getByRole('button',{name:'Create group',exact:true}).click();
-  await expect(fresh.getByRole('heading',{name:'Delegated operations'})).toBeVisible();
-  const businessInvite=await request(fresh,base+'/projects/'+second+'/invite',{email:'invited-by-delegate@example.test'});
-  expect(businessInvite.status).toBe(200);
-  expect(new URL(businessInvite.body.url).host).toBe(projects.find(p=>p.id===second).host);
-  await fresh.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Audit log/}).click();
-  await expect(fresh.getByText('group.created',{exact:true}).first()).toBeVisible();
-
-  await fresh.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
-  const group=(await request(fresh,base+'/projects/'+second)).body.groups.find(item=>item.name==='Delegated operations');
-  expect((await request(fresh,base+'/projects/'+second+'/groups/'+group.id+'/delete',{})).status).toBe(204);
-  const deletedGroup=fresh.getByRole('region',{name:'Delegated operations'});
-  await deletedGroup.locator('summary').filter({hasText:'Rename'}).click();
-  await deletedGroup.getByRole('button',{name:'Rename group'}).click();
-  await expect(fresh.getByRole('alert')).toContainText('This item is unavailable');
-  await expect(fresh.locator('.page-header')).toContainText('Second');
-
-  await fresh.getByRole('combobox',{name:'Switch project'}).selectOption(personal);
-  await fresh.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
-  await delegated.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await delegated.getByRole('button',{name:'Personal',exact:true}).click();
-  await delegated.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
-  const oldListing=await fresh.context().newPage();
-  await oldListing.goto(new URL('/console',page.url()).href);
-  await expect(oldListing.getByRole('button',{name:'Personal',exact:true})).toBeVisible();
-
-  const pending=await invitation(page,delegate.email,['Personal','Second']);
-  const deliveryTab=await fresh.context().newPage();
-  await deliveryTab.goto(new URL('/console',page.url()).href);
-  await deliveryTab.getByRole('button',{name:'Personal',exact:true}).click();
-  await deliveryTab.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
-  await deliveryTab.getByRole('button',{name:'Invite members',exact:true}).click();
-  await deliveryTab.getByLabel('Member email addresses',{exact:true}).fill('retained-delivery@example.test');
-  await deliveryTab.route('**'+base+'/projects/'+personal,route=>
-    route.fulfill({status:503,json:{error:'server_error'}}),{times:1});
-  const retained=await pauseDeliveryReview(deliveryTab,base+'/projects/'+personal+'/invite',
-    'Generate invitation links','Invitation link');
-  await retained.dialog.getByRole('button',{name:'Retry access check'}).click();
-  await expect(retained.dialog.getByLabel('Invitation link')).toHaveValue(retained.receipt.links[0].url);
-  const statusPath=base+'/projects/'+personal+'/delivery-status';
-  await hideUnfocusedWindow(deliveryTab);
-  await expect(retained.dialog.getByLabel('Invitation link')).toHaveCount(0);
-  const sawNoRetainedValue=await observeCredential(deliveryTab,'Invitation link');
-  const backgroundPoll=await holdConsoleCall(deliveryTab,statusPath);
-  await simulatedVisibility(deliveryTab,false);
-  expect((await backgroundPoll.captured).status).toBe(200);
-  await backgroundPoll.release();
-  await sawNoRetainedValue();
-  await focusAndVerifyDelivery(deliveryTab,statusPath,'Invitation link',retained.receipt.links[0].url,sawNoRetainedValue);
-  await retained.dialog.getByRole('button',{name:'Done'}).click();
-  retained.finish();
-  await deliveryTab.getByRole('button',{name:'Invite members',exact:true}).click();
-  await deliveryTab.getByLabel('Member email addresses',{exact:true}).fill('revoked-delivery@example.test');
-  const invitationPath=base+'/projects/'+personal+'/invite';
-  const posted=deliveryTab.waitForResponse(r=>new URL(r.url()).pathname===invitationPath && r.request().method()==='POST');
-  await deliveryTab.getByRole('button',{name:'Generate invitation links'}).click();
-  expect((await posted).status()).toBe(200);
-  const dialog=deliveryTab.getByRole('dialog');
-  await expect(dialog.getByLabel('Invitation link')).toBeVisible();
-  const oldPoll=await holdConsoleCall(deliveryTab,statusPath);
-  expect((await oldPoll.captured).status).toBe(200);
-  await hideUnfocusedWindow(deliveryTab);
-  await expect(dialog.getByLabel('Invitation link')).toHaveCount(0);
-  const neverRevealed=await observeCredential(deliveryTab,'Invitation link');
-  const row=page.getByRole('listitem')
-    .filter({has:page.getByText(delegate.email,{exact:true})})
-    .filter({has:page.getByRole('button',{name:'Disable account',exact:true})});
-  const personalAccess=row.getByText(/^Personal \(/);
-  await personalAccess.locator('..').getByRole('button',{name:'Revoke project access'}).click();
-  await expect(personalAccess).toHaveCount(0);
-  const latest=await holdConsoleCall(deliveryTab,statusPath);
-  const deniedDetails=await holdConsoleCall(deliveryTab,base+'/projects/'+personal);
-  await simulatedVisibility(deliveryTab,false);
-  expect((await latest.captured).status).toBe(404);
-  expect((await deniedDetails.captured).status).toBe(404);
-  await oldPoll.release();
-  await expect(dialog.getByLabel('Invitation link')).toHaveCount(0);
-  await neverRevealed();
-  // The current details denial clears the dialog before the status GET returns.
-  await deniedDetails.release();
-  await expect(dialog).toHaveCount(0);
-  await expect(deliveryTab.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
-  await latest.release();
-  await neverRevealed();
-  await deliveryTab.close();
-  expect((await request(delegated,base+'/projects/'+personal)).status).toBe(404);
-  expect((await request(delegated,base+'/projects/'+personal+'/groups',{name:'Outside scope'})).status).toBe(404);
-  expect((await request(delegated,base+'/projects/'+second)).status).toBe(200);
-  expect((await request(delegated,base+'/projects/'+second+'/groups',{name:'After scope change'})).status).toBe(204);
-  await fresh.getByLabel('Create a group',{exact:true}).fill('Revoked project group');
-  await fresh.getByRole('button',{name:'Create group',exact:true}).click();
-  await expect(fresh.getByRole('button',{name:'Second',exact:true})).toBeVisible();
-  await expect(fresh.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
-  await fresh.getByRole('button',{name:'Second',exact:true}).click();
-  await expect(fresh.getByRole('combobox',{name:'Switch project'}).locator('option')).toHaveText(['Second']);
-  await fresh.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
-  await fresh.getByLabel('Create a group',{exact:true}).fill('Scope refresh operations');
-  await fresh.getByRole('button',{name:'Create group',exact:true}).click();
-  await expect(fresh.getByRole('heading',{name:'Scope refresh operations'})).toBeVisible();
-
-  const staleScope=await holdConsoleResponse(delegated,null,'GET');
-  await delegated.getByRole('button',{name:'Invite members',exact:true}).click();
-  await delegated.getByLabel('Member email addresses',{exact:true}).fill('revoked-project-link@example.test');
-  await delegated.getByRole('button',{name:'Generate invitation links'}).click();
-  await staleScope.seen;
-  try {
-    await delegated.getByRole('dialog',{name:'Invite members',exact:true})
-      .getByRole('button',{name:'Cancel',exact:true}).click();
-    await delegated.getByRole('combobox',{name:'Switch project'}).selectOption(second);
-    await expect(delegated.locator('.page-header')).toContainText('Second');
+    const {projects}=await checkedRequest(operator,instanceProjects);
+    expect(projects.find(item=>item.name===projectName).active_admin_count).toBe(1);
+    const {users}=await checkedRequest(operator,'/api/console/administrators');
+    expect(users.map(user=>user.email).sort()).toEqual([operatorEmail,instancePeer].sort());
   } finally {
-    await staleScope.release();
+    await Promise.all([peer.context().close(),member.context().close(),...adminPages.map(page=>page.close())]);
   }
-  await expect(delegated.getByRole('combobox',{name:'Switch project'}).locator('option')).toHaveText(['Second']);
-  await expect(delegated.getByRole('dialog')).toHaveCount(0);
-  await expect(delegated.getByRole('alert')).toHaveCount(0);
-
-  const revoked=await browser.newPage();
-  await revoked.goto(pending);
-  await expect(revoked.getByRole('alert')).toContainText('revoked');
-  await revoked.context().close();
-
-  const disabledScope=await holdConsoleResponse(oldListing,null,'GET',true);
-  await oldListing.getByRole('button',{name:'Personal',exact:true}).click();
-  await disabledScope.seen;
-  try {
-    expect((await request(page,...rolePath(delegate.id,{operation:'disable'}))).status).toBe(204);
-  } finally {
-    await disabledScope.release();
-  }
-  await expect(oldListing.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible();
-  await expect(oldListing.getByRole('alert')).toContainText('Your session expired');
-  expect((await request(page,...rolePath(delegate.id,{operation:'enable'}))).status).toBe(204);
-
-  const manual=await invitation(page,'revoked-admin@example.test',['Second']);
-  await page.locator('li').filter({hasText:'revoked-admin@example.test'}).getByRole('button',{name:'Revoke invitation'}).click();
-  const expired=await invitation(page,'expired-admin@example.test',['Second']);
-  ageRecords("UPDATE console_invites SET expires_at=clock_timestamp()-interval '1 minute' WHERE email='expired-admin@example.test'");
-  for(const url of [manual,expired]) {
-    const denied=await browser.newPage();
-    await denied.goto(url);
-    await expect(denied.getByRole('alert')).toContainText('expired');
-    await denied.context().close();
-  }
-
-  const peer=await (await browser.newContext()).newPage();
-  await join(peer,await invitation(page,peerEmail,[],true),password);
-  await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toBeVisible();
-  const peerID=(await directory(page)).users.find(u=>u.email===peerEmail).id;
-  async function acceptExisting(url) {
-    await peer.goto(url);
-    await peer.getByLabel('Current password',{exact:true}).fill(password);
-    await peer.getByRole('button',{name:'Confirm password'}).click();
-    await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
-    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  }
-  await acceptExisting(await invitation(page,peerEmail,['Second']));
-  await peer.getByRole('button',{name:'Administrators',exact:true}).click();
-  await peer.locator('li').filter({has:peer.getByText(peerEmail,{exact:true})})
-    .getByRole('button',{name:'Remove instance access'}).click();
-  await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  await expect(peer.getByRole('heading',{name:'Console accounts'})).toHaveCount(0);
-  await expect(peer.getByRole('button',{name:'Second',exact:true})).toBeVisible();
-  await expect(peer.getByRole('button',{name:'Personal',exact:true})).toHaveCount(0);
-  await expect(peer.getByRole('alert')).toHaveCount(0);
-  await acceptExisting(await invitation(page,peerEmail,[],true));
-  const peerDirectory=await peer.context().newPage();
-  await peerDirectory.goto(new URL('/console',page.url()).href);
-  await peerDirectory.getByRole('button',{name:'Administrators',exact:true}).click();
-  await expect(peerDirectory.getByRole('heading',{name:'Console accounts'})).toBeVisible();
-  expect((await request(page,...rolePath(peerID,{operation:'remove_instance'}))).status).toBe(204);
-  await peer.getByRole('button',{name:'Administrators',exact:true}).click();
-  await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toHaveCount(0);
-  await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  await peerDirectory.getByLabel('Administrator email').fill('after-demotion@example.test');
-  await peerDirectory.getByRole('radio',{name:/^Instance administrator/}).check();
-  await peerDirectory.getByRole('button',{name:'Create administrator invitation'}).click();
-  await expect(peerDirectory.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  await expect(peerDirectory.getByRole('heading',{name:'Console accounts'})).toHaveCount(0);
-  await expect(peerDirectory.getByRole('button',{name:'Create administrator invitation'})).toHaveCount(0);
-  await expect(peerDirectory.getByRole('button',{name:'Second',exact:true})).toBeVisible();
-  await acceptExisting(await invitation(page,peerEmail,[],true));
-  const pendingByOwner=await invitation(page,'issued-by-group-only@example.test',['Second']);
-  await peer.getByRole('button',{name:'Administrators',exact:true}).click();
-  const pendingByPeer=await invitation(peer,'issued-by-peer@example.test',['Second']);
-  const attempts=await Promise.all([
-    request(page,...rolePath(owner.id,{operation:'disable'})),
-    request(peer,...rolePath(peerID,{operation:'disable'})),
-  ]);
-  expect(attempts.map(result=>result.status).sort()).toEqual([204,409]);
-  expect(attempts.find(result=>result.status===409).body.error).toBe('last_instance_admin');
-  const ownerDisabled=attempts[0].status===204;
-  const survivor=ownerDisabled?peer:page;
-  const locked=ownerDisabled?page:peer;
-  expect((await request(locked,base+'/projects')).status).toBe(401);
-  expect((await directory(survivor)).users.filter(u=>u.instance_admin&&!u.disabled)).toHaveLength(1);
-  expect((await request(survivor,...rolePath(ownerDisabled?peerID:owner.id,{operation:'remove_instance'}))).body.error)
-    .toBe('last_instance_admin');
-  const orphan=await browser.newPage();
-  await orphan.goto(ownerDisabled?pendingByOwner:pendingByPeer);
-  await expect(orphan.getByRole('alert')).toContainText('revoked');
-  await orphan.context().close();
-
-  const oldSession=(await page.context().cookies()).find(cookie=>cookie.name==='__Host-signstead-console');
-  const recover=Bun.spawnSync(['script','-qec','../target/debug/signstead recovery reset-console '+email,'/dev/null']);
-  expect(recover.exitCode).toBe(0);
-  const recovery=recover.stdout.toString().trim();
-  expect((await request(page,base+'/projects')).status).toBe(401);
-  await page.goto(recovery);
-  await expect(page.getByText(email)).toBeVisible();
-  await page.getByLabel('New password',{exact:true}).fill('recovered private administrator password');
-  await page.getByLabel('Confirm password',{exact:true}).fill('recovered private administrator password');
-  await page.getByRole('button',{name:'Reset password'}).click();
-  await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  expect((await directory(page)).users.find(u=>u.email===email).id).toBe(owner.id);
-  const old=await browser.newContext();
-  if(oldSession) await old.addCookies([oldSession]);
-  const oldPage=await old.newPage();
-  await oldPage.goto(new URL('/console',recovery).href);
-  await expect(oldPage.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible();
-  await oldPage.goto(recovery);
-  await expect(oldPage.getByRole('alert')).toContainText('already used');
-  await old.close();
-
-  for(const tab of [delegated,fresh,peer]) await tab.context().close();
-  await page.getByRole('button',{name:'Personal',exact:true}).click();
-  await expect(page.locator('.page-header')).toContainText('Personal');
 }

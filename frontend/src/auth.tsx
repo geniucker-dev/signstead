@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { I18nProvider, useI18n } from './i18n/context';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { McpConnections, McpConsent, type McpConnection } from './mcp';
-import { AccountSecurity, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { AccountSecurity, ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { usePendingAuthorization } from './pending-authorization';
 import {
   api,
@@ -14,15 +15,16 @@ import {
   init,
   MemberIdentityHeader,
   MemberProfileFields,
-  message,
+
   PasswordField,
   StatusBadge,
   Topbar,
-  useLanguage,
+
   useLinkToken,
 } from './shared';
 
 const base = '/api/project';
+const ProjectAdmin = lazy(() => import('./project_admin'));
 const invite = location.pathname === '/invite';
 const recovery = location.pathname === '/recover';
 const securityPage = location.pathname === '/account/security';
@@ -30,6 +32,7 @@ const account = location.pathname === '/account' || securityPage;
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
+const nextAdmin = !transaction && params.get('next') === '/admin';
 const authorizationPath =
   location.pathname === '/login' && transaction && !problem
     ? base + '/authorization?transaction=' + encodeURIComponent(transaction)
@@ -37,14 +40,16 @@ const authorizationPath =
 
 type Authorization = { email?: string; client: string } & (
   | { status: 'login' | 'denied' }
-  | { status: 'ready'; review: string }
+  | { status: 'ready' | 'consent_required'; review: string; scopes: string[] }
 );
 type Profile = { display_name: string | null; username: string | null; revision: string };
 type Account = {
   id: string;
   email: string;
+  role: 'member' | 'admin';
+  current_session_id: string;
   profile: Profile;
-  apps: { id: string; name: string; login_uri: string }[];
+  apps: { id: string; name: string; launch_url: string }[];
   connections: McpConnection[];
 };
 
@@ -63,13 +68,14 @@ function safeHost(uri: string): string {
 }
 
 function Auth() {
-  const { lang, setLang, t, zh } = useLanguage();
+  const { formatError, formatRich, t } = useI18n();
   const token = useLinkToken();
   const [project, setProject] = useState('');
   const [pageReady, setReady] = useState(false);
   const [pageError, setError] = useState<unknown>();
   const [revokedPasskeys, setRevokedPasskeys] = useState(false);
   const [existingInviteMember, setExistingInviteMember] = useState(false);
+  const [inviteRole, setInviteRole] = useState<'member' | 'admin'>('member');
   const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
   const pending = usePendingAuthorization<Authorization>(authorizationPath);
@@ -80,6 +86,7 @@ function Auth() {
   const [member, setMember] = useState<Account>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [profileChanged, setProfileChanged] = useState<unknown>();
   const [profileSaved, setProfileSaved] = useState<{ account: string; revision: string }>();
@@ -137,7 +144,7 @@ function Auth() {
     await readMember();
   }
 
-  async function disconnectMember(accountId: string, id: string) {
+  async function disconnectMember(accountId: string, connection: McpConnection) {
     if (disconnectLock.current) return;
     disconnectLock.current = true;
     setDisconnecting(true);
@@ -145,14 +152,17 @@ function Auth() {
     setError(undefined);
     const version = ++memberVersion.current;
     try {
-      await api(base + '/mcp/connections', { id, account_id: accountId });
+      const endpoint = connection.kind === 'website' ? '/authorization/disconnect' : '/mcp/connections';
+      await api(base + endpoint, { id: connection.id, account_id: accountId });
       if (version === memberVersion.current) await readMember(accountId);
     } catch (err) {
       if (version !== memberVersion.current) return;
-      if (err instanceof ApiError && err.message === 'mcp_account_changed') {
+      if (err instanceof ApiError && ['mcp_account_changed', 'authorization_account_changed'].includes(err.message)) {
         setAccountChanged(true);
         setMember(undefined);
         await readMember(accountId);
+      } else if (err instanceof ApiError && err.message === 'recent_login_required') {
+        setConfirmDisconnect(true);
       } else if (err instanceof ApiError && err.status === 401) {
         setMember(undefined);
         location.replace('/login');
@@ -190,13 +200,14 @@ function Auth() {
           const {
             email: invitedEmail,
             groups,
-            existing,
-          } = await api<{ email: string; groups: string[]; existing: boolean }>(base + '/invite', {
+            existing, role,
+          } = await api<{ email: string; groups: string[]; existing: boolean; role: 'member' | 'admin' }>(base + '/invite', {
             token,
           });
           if (!current) return;
           setEmail(invitedEmail);
           setInviteGroups(groups);
+          setInviteRole(role);
           setExistingInviteMember(existing);
         }
         if (recovery) {
@@ -221,8 +232,8 @@ function Auth() {
     };
   }, [token]);
 
-  const complete = (result?: { review: string }) => {
-    if (!authorizationPath || !transaction) location.assign('/account');
+  const complete = (result?: { review?: string; location?: string }) => {
+    if (!authorizationPath || !transaction) location.assign(nextAdmin && result?.location !== '/account' ? '/admin' : '/account');
     else if (result?.review) {
       location.assign(
         '/oauth/continue?' + new URLSearchParams({ transaction, review: result.review }),
@@ -247,29 +258,31 @@ function Auth() {
 
     return (
       <>
-        <Topbar projectName={projectName || undefined} lang={lang} onLangChange={setLang} />
+        <Topbar projectName={projectName || undefined} rightSlot={member?.role === 'admin' && (
+          <a className="btn btn-primary btn-sm" href="/admin">{t('manageProject')}</a>
+        )} />
         <main className="portal-stage">
           {Boolean(error) && (
             <Callout tone="danger" role="alert">
-              {message(error, zh)}
+              {formatError(error)}
             </Callout>
           )}
 
           {!ready && !error && (
             <div className="callout callout-info" role="status">
               <span className="spinner" aria-hidden="true" />
-              <div className="callout-body">{t('Loading…', '加载中…')}</div>
+              <div className="callout-body">{t('loading')}</div>
             </div>
           )}
 
           {member && securityPage && (
             <>
               <div>
-                <a href="/account" className="btn btn-ghost btn-sm">
-                  ← {t('Back to your account', '返回账号')}
+                <a href={member.role === 'admin' && params.get('from') === 'admin' ? '/admin' : '/account'} className="btn btn-ghost btn-sm">
+                  ← {t(member.role === 'admin' && params.get('from') === 'admin' ? 'manageProject' : 'backToYourAccount')}
                 </a>
               </div>
-              <AccountSecurity base={base} zh={zh} />
+              <AccountSecurity base={base} />
             </>
           )}
 
@@ -280,7 +293,6 @@ function Auth() {
                 email={member.email}
                 displayName={member.profile.display_name}
                 username={member.profile.username}
-                zh={zh}
                 securityHref="/account/security"
                 onSignOut={() => void handleSignOut()}
                 signingOut={signingOut}
@@ -290,12 +302,9 @@ function Auth() {
               <section className="card">
                 <div className="card-header">
                   <div className="card-header-copy">
-                    <h2>{t('Your applications', '你的应用')}</h2>
+                    <h2>{t('yourApplications')}</h2>
                     <p className="card-description">
-                      {t(
-                        'Websites assigned to your account on this project.',
-                        '此项目中已分配给你账号的网站应用。',
-                      )}
+                      {t('launchApplicationsAssignedToYourAccount')}
                     </p>
                   </div>
                 </div>
@@ -303,7 +312,7 @@ function Auth() {
                   {member.apps.length > 0 ? (
                     <div className="app-grid">
                       {member.apps.map(app => (
-                        <a className="app-tile" key={app.id} href={app.login_uri}>
+                        <a className="app-tile" key={app.id} href={app.launch_url}>
                           <span className="app-tile-icon" aria-hidden="true">
                             {appMonogram(app.name)}
                           </span>
@@ -315,7 +324,7 @@ function Auth() {
                               className="field-help mono truncate"
                               style={{ display: 'block', fontSize: 'var(--text-xs)' }}
                             >
-                              {safeHost(app.login_uri)}
+                              {safeHost(app.launch_url)}
                             </span>
                           </div>
                           <Icon name="external" size={16} />
@@ -325,11 +334,7 @@ function Auth() {
                   ) : (
                     <EmptyState
                       icon="apps"
-                      title={t('No applications assigned yet', '尚未分配应用')}
-                      description={t(
-                        'There are no websites assigned to your account yet.',
-                        '你的账号尚未获分配网站。',
-                      )}
+                      title={t('noApplicationShortcutsAvailable')}
                     />
                   )}
                 </div>
@@ -340,26 +345,23 @@ function Auth() {
                 <div className="card-header">
                   <div className="card-header-copy">
                     <div className="item-row-title">
-                      <h2>{t('Profile', '个人资料')}</h2>
+                      <h2>{t('profile')}</h2>
                       {profileState === 'unset' ? (
                         <StatusBadge tone="neutral" dot={false}>
-                          {t('Not set', '尚未设置')}
+                          {t('notSet')}
                         </StatusBadge>
                       ) : profileState === 'partial' ? (
                         <StatusBadge tone="info" dot={false}>
-                          {t('Partially set', '已部分设置')}
+                          {t('partiallySet')}
                         </StatusBadge>
                       ) : (
                         <StatusBadge tone="success" dot={false}>
-                          {t('Configured', '已设置')}
+                          {t('configured')}
                         </StatusBadge>
                       )}
                     </div>
                     <p className="card-description">
-                      {t(
-                        'Shared with websites that request your profile. Your sign-in identity is always your email address.',
-                        '仅在接入网站请求个人资料时共享。你的登录身份始终为邮箱地址。',
-                      )}
+                      {t('sharedProfileInformation')}
                     </p>
                   </div>
                 </div>
@@ -367,38 +369,33 @@ function Auth() {
                   {profileState === 'unset' && (
                     <Callout
                       tone="info"
-                      title={t('Profile details are optional', '个人资料为可选项')}
+                      title={t('profileDetailsAreOptional')}
                     >
-                      {t(
-                        'Neither your display name nor username is set yet. Both fields can stay empty or be edited independently whenever you want.',
-                        '显示名与用户名目前均未设置。两个字段可独立留空，也可随时按需填写。',
-                      )}
+                      {t('neitherYourDisplayNameNorUsernameIsSetYetBoth')}
                     </Callout>
                   )}
 
                   {Boolean(profileChanged) && (
                     <Callout tone="danger" role="alert">
-                      {message(profileChanged, zh)}
+                      {formatError(profileChanged)}
                     </Callout>
                   )}
 
                   {profileSaved?.account === member.id &&
                     profileSaved.revision === member.profile.revision && (
                       <Callout tone="success" role="status">
-                        {t('Profile saved.', '个人资料已保存。')}
+                        {t('profileSaved')}
                       </Callout>
                     )}
 
                   <Form
                     key={member.id + '/' + member.profile.revision}
-                    zh={zh}
-                    submit={t('Save profile', '保存个人资料')}
+                    submit={t('saveProfile')}
                     action={() => saveProfile(member)}
                   >
                     <MemberProfileFields
                       displayName={profileDisplayName}
                       username={profileUsername}
-                      zh={zh}
                       onDisplayNameChange={setProfileDisplayName}
                       onUsernameChange={setProfileUsername}
                     />
@@ -406,22 +403,30 @@ function Auth() {
                 </div>
               </section>
 
-              {/* 4. Connected MCP Tools — STRICTLY HIDDEN when connections.length === 0 */}
+              {confirmDisconnect && (
+                <section className="surface-inset">
+                  <strong>{t('confirmYourIdentityToDisconnectAnApplication')}</strong>
+                  <Form submit={t('confirmPassword')} action={async fields => {
+                    await api(base + '/reauthenticate', { password: fields.password });
+                    setConfirmDisconnect(false);
+                  }}>
+                    <PasswordField name="password" label={t('currentPassword')} autoComplete="current-password" />
+                  </Form>
+                  {hasPasskeySupport() && <ConfirmPasskey base={base} done={() => setConfirmDisconnect(false)} />}
+                </section>
+              )}
+
               {accountChanged && (
                 <Callout tone="warning" role="status">
-                  {t(
-                    'The signed-in account changed. Review its connections before making changes.',
-                    '登录账号已切换。请核对当前账号的连接后再操作。',
-                  )}
+                  {t('error.authorization_account_changed')}
                 </Callout>
               )}
               {member.connections.length > 0 && (
                 <McpConnections
                   key={member.id}
-                  zh={zh}
                   connections={member.connections}
                   disabled={disconnecting}
-                  disconnect={id => disconnectMember(member.id, id)}
+                  disconnect={connection => disconnectMember(member.id, connection)}
                 />
               )}
             </>
@@ -433,24 +438,26 @@ function Auth() {
 
   // ======================== AUTH STAGE (/login, /invite, /recover) ========================
   const authHeading = failed
-    ? t('Website sign-in unavailable', '无法登录网站')
+    ? t('applicationSignInUnavailable')
     : denied
-      ? t('Website access required', '需要网站访问权限')
+      ? t('applicationAccessRequired')
       : invite
         ? projectName
-          ? t(`Join ${projectName}`, `加入 ${projectName}`)
-          : t('Join this project', '加入此项目')
+          ? t('joinProject', { project: projectName })
+          : t('joinThisProject')
         : recovery
-          ? t('Reset your password', '重设密码')
-          : authorization?.status === 'ready'
-            ? t(`Continue to ${authorization.client}`, `继续前往 ${authorization.client}`)
+          ? t('resetYourPassword')
+          : authorization?.status === 'consent_required'
+            ? t('authorizeApplication', { application: authorization.client })
+            : authorization?.status === 'ready'
+            ? t('continueToApplication', { application: authorization.client })
             : authorization?.status === 'login'
-              ? t(`Sign in to ${authorization.client}`, `登录以访问 ${authorization.client}`)
-              : t('Sign in', '登录');
+              ? t('signInToApplication', { application: authorization.client })
+              : t('signIn');
 
   return (
     <>
-      <Topbar projectName={projectName || undefined} lang={lang} onLangChange={setLang} />
+      <Topbar projectName={projectName || undefined} />
       <main className="auth-stage">
         <section className="auth-card">
           <div className="auth-header">
@@ -463,37 +470,28 @@ function Auth() {
             <h1>{authHeading}</h1>
             {authorization?.status === 'login' && !failed && (
               <p className="card-description">
-                {t(
-                  `Sign in with your ${projectName || 'project'} account to continue to ${authorization.client}.`,
-                  `使用你在 ${projectName || '本项目'} 的账号登录，以继续访问 ${authorization.client}。`,
-                )}
+                {projectName ? t('signInWithYourProjectAccountToContinueToApplication2', { project: projectName, application: authorization.client }) : t('signInWithYourProjectAccountToContinueToApplication', { application: authorization.client })}
               </p>
             )}
           </div>
 
           {Boolean(error) && (
             <Callout tone="danger" role="alert">
-              {message(error, zh)}
+              {formatError(error)}
             </Callout>
           )}
 
           {problem && (
             <Callout tone="danger" role="alert">
               {problem === 'invalid-request'
-                ? t(
-                    'This website sign-in request is invalid. Return to the website and start again.',
-                    '此网站登录请求无效，请返回网站重新发起登录。',
-                  )
-                : t(
-                    'This website sign-in request expired or was already used. Start again from the website.',
-                    '此网站登录请求已过期或已使用，请从网站重新发起登录。',
-                  )}
+                ? t('thisApplicationSignInRequestIsInvalidReturnToThe')
+                : t('thisApplicationSignInRequestExpiredOrWasAlreadyUsed')}
             </Callout>
           )}
 
           {failed && (
             <a className="btn btn-secondary btn-full" href="/account">
-              {t('Go to your account', '前往账号页')}
+              {t('goToYourAccount')}
             </a>
           )}
 
@@ -502,8 +500,8 @@ function Auth() {
               <span className="spinner" aria-hidden="true" />
               <div className="callout-body">
                 {authorizationPath
-                  ? t('Checking sign-in…', '正在核验登录状态…')
-                  : t('Loading…', '加载中…')}
+                  ? t('checkingSignIn')
+                  : t('loading')}
               </div>
             </div>
           )}
@@ -511,7 +509,7 @@ function Auth() {
           {Boolean(pending.error) && !pending.failed && (
             <button type="button" className="btn btn-secondary btn-full" onClick={pending.refresh}>
               <Icon name="refresh" size={16} />
-              {t('Retry sign-in check', '重新核验登录状态')}
+              {t('retrySignInCheck')}
             </button>
           )}
 
@@ -521,12 +519,12 @@ function Auth() {
               <div className="surface-inset">
                 <div className="kv-grid">
                   <div className="kv-item">
-                    <span className="kv-label">{t('Invited email', '受邀邮箱')}</span>
+                    <span className="kv-label">{t('invitedEmail')}</span>
                     <strong className="kv-value">{email}</strong>
                   </div>
                   {inviteGroups.length > 0 && (
                     <div className="kv-item">
-                      <span className="kv-label">{t('Initial groups', '初始用户组')}</span>
+                      <span className="kv-label">{t('initialGroups')}</span>
                       <div className="tag-list">
                         {inviteGroups.map(g => (
                           <span className="tag" key={g}>
@@ -539,19 +537,23 @@ function Auth() {
                 </div>
               </div>
 
+              {inviteRole === 'admin' && (
+                <div className="form-stack">
+                  <div className="item-row-title">
+                    <StatusBadge tone="info" dot={false}>{t('projectAdminRole')}</StatusBadge>
+                  </div>
+                  <p className="field-help">{t('projectAdminInviteExplanation')}</p>
+                </div>
+              )}
               {existingInviteMember && (
-                <Callout tone="info" title={t('Use your existing account', '使用已有项目账号')}>
-                  {t(
-                    'Confirm your current password to accept with your existing project account.',
-                    '请确认当前密码，使用已有的项目账号接受此邀请。',
-                  )}
+                <Callout tone="info" title={t('useYourExistingAccount')}>
+                  {t('confirmYourCurrentPasswordToAcceptWithYourExistingProject')}
                 </Callout>
               )}
 
               <Form
-                zh={zh}
                 fullWidth
-                submit={t('Accept invitation', '接受邀请')}
+                submit={t('acceptInvitation')}
                 action={async fields => {
                   if (!existingInviteMember && fields.password !== fields.confirm_password) {
                     throw new ApiError(400, 'password_mismatch');
@@ -561,38 +563,33 @@ function Auth() {
                     token,
                     existing: existingInviteMember,
                   });
-                  location.assign('/account');
+                  location.assign(inviteRole === 'admin' ? '/admin' : '/account');
                 }}
               >
                 <PasswordField
                   name="password"
                   label={
                     existingInviteMember
-                      ? t('Current password', '当前密码')
-                      : t('New password', '新密码')
+                      ? t('currentPassword')
+                      : t('newPassword')
                   }
                   autoComplete={existingInviteMember ? 'current-password' : 'new-password'}
                   minLength={existingInviteMember ? undefined : 12}
                   showMinLengthHint={!existingInviteMember}
-                  zh={zh}
                 />
                 {!existingInviteMember && (
                   <PasswordField
                     name="confirm_password"
-                    label={t('Confirm password', '确认密码')}
+                    label={t('confirmPassword')}
                     autoComplete="new-password"
                     minLength={12}
-                    zh={zh}
                   />
                 )}
               </Form>
 
               {!existingInviteMember && (
                 <p className="field-help" style={{ textAlign: 'center' }}>
-                  {t(
-                    'You will sign in with your email address. You can optionally add a display name or username in your account afterward.',
-                    '之后请使用此邮箱登录；加入后可在账号页按需设置显示名或用户名。',
-                  )}
+                  {t('youWillSignInWithYourEmailAddressYouCan')}
                 </p>
               )}
             </>
@@ -603,7 +600,7 @@ function Auth() {
             <>
               <div className="surface-inset">
                 <div className="kv-item">
-                  <span className="kv-label">{t('Account', '恢复账号')}</span>
+                  <span className="kv-label">{t('account')}</span>
                   <strong className="kv-value">{email}</strong>
                 </div>
               </div>
@@ -612,25 +609,18 @@ function Auth() {
                 tone={revokedPasskeys ? 'warning' : 'info'}
                 title={
                   revokedPasskeys
-                    ? t('Passkeys and sessions were revoked', '原有会话与通行密钥已吊销')
-                    : t('Passkeys remain registered', '已登记的通行密钥仍保留')
+                    ? t('passkeysAndSessionsWereRevoked')
+                    : t('passkeysRemainRegistered')
                 }
               >
                 {revokedPasskeys
-                  ? t(
-                      'Existing sessions and passkeys are revoked. You can add a new passkey after resetting your password.',
-                      '原有会话和通行密钥已吊销。重设密码后可添加新通行密钥。',
-                    )
-                  : t(
-                      'Resetting your password signs out existing sessions and keeps registered passkeys.',
-                      '重设密码会退出现有会话，并保留已登记的通行密钥。',
-                    )}
+                  ? t('existingSessionsAndPasskeysAreRevokedYouCanAddA')
+                  : t('resettingYourPasswordSignsOutExistingSessionsAndKeepsRegistered')}
               </Callout>
 
               <Form
-                zh={zh}
                 fullWidth
-                submit={t('Reset password', '重设密码')}
+                submit={t('resetPassword')}
                 action={async fields => {
                   if (fields.password !== fields.confirm_password) {
                     throw new ApiError(400, 'password_mismatch');
@@ -641,18 +631,16 @@ function Auth() {
               >
                 <PasswordField
                   name="password"
-                  label={t('New password', '新密码')}
+                  label={t('newPassword')}
                   autoComplete="new-password"
                   minLength={12}
                   showMinLengthHint
-                  zh={zh}
                 />
                 <PasswordField
                   name="confirm_password"
-                  label={t('Confirm new password', '确认新密码')}
+                  label={t('confirmNewPassword')}
                   autoComplete="new-password"
                   minLength={12}
-                  zh={zh}
                 />
               </Form>
             </>
@@ -667,7 +655,6 @@ function Auth() {
               <>
                 <PasskeyLogin
                   base={base}
-                  zh={zh}
                   disabled={pending.blocked}
                   canSubmit={pending.canSubmit}
                   done={complete}
@@ -675,19 +662,18 @@ function Auth() {
                 />
                 {hasPasskeySupport() && (
                   <div className="or-divider">
-                    <span>{t('or sign in with password', '或使用邮箱和密码登录')}</span>
+                    <span>{t('orSignInWithPassword')}</span>
                   </div>
                 )}
                 <Form
-                  zh={zh}
                   fullWidth
                   disabled={pending.blocked}
-                  submit={t('Sign in', '登录')}
+                  submit={t('signIn')}
                   action={async fields => {
                     if (!pending.canSubmit()) return;
-                    const result = await api<{ review: string } | undefined>(
+                    const result = await api<{ review?: string; location?: string } | undefined>(
                       base + '/login',
-                      authorizationPath ? { ...fields, website_transaction: transaction } : fields,
+                      authorizationPath ? { ...fields, website_transaction: transaction } : nextAdmin ? { ...fields, next: '/admin' } : fields,
                     );
                     complete(result);
                   }}
@@ -695,15 +681,14 @@ function Auth() {
                   <Field
                     name="email"
                     type="email"
-                    label={t('Email', '邮箱')}
+                    label={t('email')}
                     autocomplete="username"
                     placeholder="alex@example.org"
                   />
                   <PasswordField
                     name="password"
-                    label={t('Password', '密码')}
+                    label={t('password')}
                     autoComplete="current-password"
-                    zh={zh}
                   />
                 </Form>
               </>
@@ -716,13 +701,46 @@ function Auth() {
                 <Callout
                   tone="warning"
                   role="alert"
-                  title={t('Access not assigned', '未分配访问权限')}
+                  title={t('accessNotAssigned')}
                 >
-                  {t('The account', '账号')} <strong>{authorization.email}</strong>{' '}
-                  {t('does not have access to', '没有权限访问')}{' '}
-                  <strong>{authorization.client}</strong>
-                  {t('. Ask your project administrator for access.', '。请联系项目管理员开通权限。')}
+                  {formatRich('websiteAccessNotAssigned', {
+                    account: <strong>{authorization.email}</strong>,
+                    application: <strong>{authorization.client}</strong>,
+                  })}
                 </Callout>
+              )}
+
+              {authorization.status === 'consent_required' && (
+                <>
+                  <div className="surface-inset">
+                    <p>{t('signedInAccount')} · <strong>{authorization.email}</strong></p>
+                    <p>{t('requestedInformation')}</p>
+                    <ul className="scope-list">
+                      {authorization.scopes.map(scope => (
+                        <li className="scope-item" key={scope}>
+                          {scope === 'profile' ? t('profileNameAndUsername')
+                            : scope === 'email' ? t('emailAddress')
+                              : t('accountIdentifier')}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <Form fullWidth disabled={pending.blocked}
+                    submit={t('allow')}
+                    extraActions={<button className="btn btn-secondary btn-full" name="deny" value="yes" type="submit" disabled={pending.blocked}>{t('deny')}</button>}
+                    action={async fields => {
+                      if (!pending.canSubmit()) return;
+                      try {
+                        const { location: destination } = await api<{ location: string }>(base + '/authorization/decision', {
+                          transaction, review: authorization.review, decision: fields.deny ? 'deny' : 'approve',
+                        });
+                        location.assign(destination);
+                      } catch (err) {
+                        if (err instanceof ApiError && err.message === 'invalid_authorization') pending.fail(err);
+                        else throw err;
+                      }
+                    }} />
+                </>
               )}
 
               {authorization.status === 'ready' && (
@@ -730,11 +748,11 @@ function Auth() {
                   <div className="surface-inset">
                     <div className="kv-grid">
                       <div className="kv-item">
-                        <span className="kv-label">{t('Signed-in account', '登录账号')}</span>
+                        <span className="kv-label">{t('signedInAccount')}</span>
                         <strong className="kv-value">{authorization.email}</strong>
                       </div>
                       <div className="kv-item">
-                        <span className="kv-label">{t('Destination website', '目标网站')}</span>
+                        <span className="kv-label">{t('destinationApplication')}</span>
                         <strong className="kv-value">{authorization.client}</strong>
                       </div>
                     </div>
@@ -747,18 +765,17 @@ function Auth() {
                       if (pending.canSubmit()) complete(authorization);
                     }}
                   >
-                    {t('Continue to website', '继续前往网站')}
+                    {t('continueToApplication2')}
                   </button>
                 </>
               )}
 
               {authorization.status !== 'login' && (
                 <Form
-                  zh={zh}
                   variant="secondary"
                   fullWidth
                   disabled={pending.blocked}
-                  submit={t('Switch account', '切换账号')}
+                  submit={t('switchAccount')}
                   action={async () => {
                     if (!pending.canSubmit()) return;
                     await api(base + '/logout', {});
@@ -767,27 +784,28 @@ function Auth() {
                 />
               )}
 
-              <Form
-                zh={zh}
-                variant="ghost"
-                fullWidth
-                disabled={pending.blocked}
-                submit={t('Return to website', '返回网站')}
-                action={async () => {
-                  if (!pending.canSubmit()) return;
-                  try {
-                    const result = await api<{ location: string }>(
-                      base + '/authorization/cancel',
-                      { transaction },
-                    );
-                    location.assign(result.location);
-                  } catch (err) {
-                    if (err instanceof ApiError && err.message === 'invalid_authorization') {
-                      pending.fail(err);
-                    } else throw err;
-                  }
-                }}
-              />
+              {authorization.status !== 'consent_required' && (
+                <Form
+                  variant="ghost"
+                  fullWidth
+                  disabled={pending.blocked}
+                  submit={t('returnToApplication')}
+                  action={async () => {
+                    if (!pending.canSubmit()) return;
+                    try {
+                      const result = await api<{ location: string }>(
+                        base + '/authorization/cancel',
+                        { transaction },
+                      );
+                      location.assign(result.location);
+                    } catch (err) {
+                      if (err instanceof ApiError && err.message === 'invalid_authorization') {
+                        pending.fail(err);
+                      } else throw err;
+                    }
+                  }}
+                />
+              )}
             </div>
           )}
         </section>
@@ -796,6 +814,13 @@ function Auth() {
   );
 }
 
+function AdminLoading() {
+  const { t } = useI18n();
+  return <main className="portal-stage" role="status">{t('loading')}</main>;
+}
+
 createRoot(document.getElementById('root')!).render(
-  location.pathname === '/consent' ? <McpConsent /> : <Auth />,
+  <I18nProvider>{location.pathname === '/admin' ? (
+    <Suspense fallback={<AdminLoading />}><ProjectAdmin /></Suspense>
+  ) : location.pathname === '/consent' ? <McpConsent /> : <Auth />}</I18nProvider>,
 );

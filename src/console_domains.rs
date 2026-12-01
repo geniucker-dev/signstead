@@ -88,15 +88,16 @@ struct CreateBinding {
     request_id: Uuid,
     name: String,
     host: String,
+    first_admin: Option<project_handoff::FirstAdmin>,
 }
 
 async fn create_bound(
     State(app): State<App>,
     headers: HeaderMap,
     Json(input): Json<CreateBinding>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let (actor, _) = activation_actor(&mut tx, &headers, input.first_admin.is_some()).await?;
     let name = label(&input.name)?;
     let host = binding_host(&app, &input.host)?;
     let id = input.request_id;
@@ -128,14 +129,22 @@ async fn create_bound(
             return Err(Error::conflict("already_exists"));
         }
     }
-    tx.commit().await?;
-    Ok(Json(json!({"id":id})))
+    activation_response(
+        tx,
+        id,
+        actor,
+        input.first_admin,
+        inserted == 1,
+        StatusCode::OK,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
 struct ConfirmBinding {
     host: String,
     revision: Uuid,
+    first_admin: Option<project_handoff::FirstAdmin>,
 }
 
 async fn bind_existing(
@@ -143,9 +152,9 @@ async fn bind_existing(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(input): Json<ConfirmBinding>,
-) -> Result<StatusCode> {
+) -> Result<Response> {
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let (actor, _) = activation_actor(&mut tx, &headers, input.first_admin.is_some()).await?;
     let host = binding_host(&app, &input.host)?;
     namespace(&mut tx).await?;
     let version = kek::write_version(&mut tx, &app.0.keys).await?;
@@ -154,8 +163,15 @@ async fn bind_existing(
         && project.domain_operator_bound
         && project.host.as_deref() == Some(&host)
     {
-        tx.commit().await?;
-        return Ok(StatusCode::NO_CONTENT);
+        return activation_response(
+            tx,
+            id,
+            actor,
+            input.first_admin,
+            false,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
     }
     let expected = match project.state.as_str() {
         "draft" => &project.candidate_host,
@@ -168,14 +184,22 @@ async fn bind_existing(
     if project.domain_external && !project.domain_operator_bound {
         return Err(Error::bad("domain_ownership_required"));
     }
-    if project.state == "draft" {
+    let activated = project.state == "draft";
+    if activated {
         free_expired(&mut tx, &host).await?;
         activate_domain(&app, &mut tx, actor, id, version, &host, Binding::Operator).await?;
     } else {
         resume_domain(&mut tx, actor, id, &host, Binding::Operator).await?;
     }
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    activation_response(
+        tx,
+        id,
+        actor,
+        input.first_admin,
+        activated,
+        StatusCode::NO_CONTENT,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -221,7 +245,7 @@ pub async fn create(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         if reserved.is_some() {
             "domain.reserved_by_operator"
         } else {
@@ -243,8 +267,7 @@ async fn propose(
     let name = label(&input.name)?;
     let candidate = candidate(&app, input.host.as_deref())?;
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = actor(&mut tx, &headers, false).await?;
-    require_project(&mut tx, actor, id).await?;
+    let (actor, _) = instance_actor(&mut tx, &headers, false).await?;
     namespace(&mut tx).await?;
     let project = locked_project(&mut tx, id).await?;
     if project.state != "draft" {
@@ -272,7 +295,7 @@ async fn propose(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.proposed",
         candidate.as_deref().unwrap_or(name),
     )
@@ -380,7 +403,7 @@ async fn reserve(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         if external {
             "domain.accepted_for_txt_verification"
         } else {
@@ -426,7 +449,7 @@ async fn release(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.reservation_released",
         host,
     )
@@ -493,7 +516,14 @@ async fn verify(
     if updated != 1 {
         return Err(Error::bad("domain_check_expired"));
     }
-    audit(&mut tx, Some(id), Some(actor), "domain.txt_verified", &host).await?;
+    audit(
+        &mut tx,
+        Some(id),
+        AuditActor::Instance(actor),
+        "domain.txt_verified",
+        &host,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -501,6 +531,12 @@ async fn verify(
 #[derive(Deserialize)]
 struct Proof {
     probe: String,
+}
+
+#[derive(Deserialize)]
+struct Activate {
+    probe: String,
+    first_admin: Option<project_handoff::FirstAdmin>,
 }
 
 fn check_probe<'a>(app: &App, project: &'a Project, proof: &str) -> Result<&'a str> {
@@ -529,23 +565,62 @@ async fn activate(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(input): Json<Proof>,
-) -> Result<StatusCode> {
+    Json(input): Json<Activate>,
+) -> Result<Response> {
     let mut tx = app.0.db.begin().await?;
-    let (actor, _) = instance_actor(&mut tx, &headers, true).await?;
+    let (actor, _) = activation_actor(&mut tx, &headers, input.first_admin.is_some()).await?;
     let version = kek::write_version(&mut tx, &app.0.keys).await?;
     let project = locked_project(&mut tx, id).await?;
-    if project.state == "active" {
-        tx.commit().await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if project.state != "draft" {
+    let activated = project.state == "draft";
+    if activated {
+        let host = check_probe(&app, &project, &input.probe)?;
+        activate_domain(&app, &mut tx, actor, id, version, host, Binding::Probe).await?;
+    } else if project.state != "active" {
         return Err(Error::bad("domain_frozen"));
     }
-    let host = check_probe(&app, &project, &input.probe)?;
-    activate_domain(&app, &mut tx, actor, id, version, host, Binding::Probe).await?;
+    activation_response(
+        tx,
+        id,
+        actor,
+        input.first_admin,
+        activated,
+        StatusCode::NO_CONTENT,
+    )
+    .await
+}
+
+async fn activation_actor(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    delivers: bool,
+) -> Result<(Uuid, String)> {
+    if delivers {
+        let (user, email, _) = delivery_actor(tx, headers).await?;
+        Ok((user, email))
+    } else {
+        instance_actor(tx, headers, true).await
+    }
+}
+
+async fn activation_response(
+    mut tx: Tx<'_>,
+    id: Uuid,
+    actor: Uuid,
+    first: Option<project_handoff::FirstAdmin>,
+    activated: bool,
+    empty: StatusCode,
+) -> Result<Response> {
+    let response = if first.is_some() {
+        let project = locked_project(&mut tx, id).await?;
+        let link = project_handoff::first_admin(&mut tx, &project, actor, first, activated).await?;
+        Json(json!({"id":id,"first_admin_invite":link})).into_response()
+    } else if empty == StatusCode::NO_CONTENT {
+        empty.into_response()
+    } else {
+        Json(json!({"id":id})).into_response()
+    };
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(response)
 }
 
 #[derive(Clone, Copy)]
@@ -595,7 +670,7 @@ async fn activate_domain(
     audit(
         tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         match binding {
             Binding::Operator => "domain.activated_by_instance_admin",
             Binding::Probe => "domain.activated_after_operator_probe",
@@ -607,13 +682,13 @@ async fn activate_domain(
 
 async fn revoke_runtime(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     for statement in [
+        "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
         "DELETE FROM mcp_requests WHERE project_id=$1",
         "DELETE FROM mcp_grants WHERE project_id=$1",
         "DELETE FROM passkey_ceremonies WHERE scope=$1",
         "DELETE FROM project_recoveries WHERE project_id=$1",
         "DELETE FROM project_sessions WHERE project_id=$1",
         "DELETE FROM authorizations WHERE project_id=$1",
-        "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
     ] {
         sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }
@@ -647,7 +722,7 @@ async fn pause(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.paused",
         project.host.as_deref().ok_or_else(Error::internal)?,
     )
@@ -688,7 +763,7 @@ async fn recheck(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.recheck_started",
         host,
     )
@@ -746,7 +821,7 @@ async fn resume_domain(
     audit(
         tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         match binding {
             Binding::Operator => "domain.resumed_by_instance_admin",
             Binding::Probe => "domain.resumed_after_operator_probe",
@@ -754,13 +829,6 @@ async fn resume_domain(
         host,
     )
     .await
-}
-
-async fn revoke_management_invites(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE console_invites SET revoked_at=clock_timestamp() WHERE consumed_at IS NULL
-        AND revoked_at IS NULL AND id IN (SELECT invite_id FROM console_invite_projects WHERE project_id=$1)")
-        .bind(id).execute(&mut **tx).await?;
-    Ok(())
 }
 
 async fn cancel_draft(
@@ -775,7 +843,6 @@ async fn cancel_draft(
     if project.state != "draft" {
         return Err(Error::conflict("project_state_changed"));
     }
-    revoke_management_invites(&mut tx, id).await?;
     sqlx::query("UPDATE audit_events SET project_id=NULL WHERE project_id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -812,7 +879,6 @@ async fn retire(
     if project.state != state {
         return Err(Error::conflict("project_state_changed"));
     }
-    revoke_management_invites(&mut tx, id).await?;
     revoke_runtime(&mut tx, id).await?;
     sqlx::query(
         "UPDATE projects SET domain_revision=gen_random_uuid(),state='retired',probe='',domain_expires_at=NULL,
@@ -827,7 +893,7 @@ async fn retire(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.retired",
         project.host.as_deref().ok_or_else(Error::internal)?,
     )

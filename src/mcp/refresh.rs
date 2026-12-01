@@ -100,7 +100,7 @@ pub(super) async fn rotate(
     audit(
         &mut tx,
         Some(project),
-        Some(family.user_id),
+        AuditActor::project(project, family.user_id),
         "mcp.token_refreshed",
         &family.grant_id.to_string(),
     )
@@ -121,7 +121,14 @@ async fn remove(
         .bind(grant)
         .execute(&mut **tx)
         .await?;
-    audit(tx, Some(project), Some(user), action, &grant.to_string()).await
+    audit(
+        tx,
+        Some(project),
+        AuditActor::project(project, user),
+        action,
+        &grant.to_string(),
+    )
+    .await
 }
 
 pub(super) async fn revoke(

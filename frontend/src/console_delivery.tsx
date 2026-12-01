@@ -1,3 +1,4 @@
+import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError, Callout, Delivery, Icon } from './shared';
 
@@ -16,7 +17,7 @@ export function ReviewedDelivery({
   requiresActive = false,
   title,
   children,
-  zh,
+
   close,
   lose,
 }: {
@@ -27,14 +28,15 @@ export function ReviewedDelivery({
   requiresActive?: boolean;
   title: string;
   children: ReactNode;
-  zh: boolean;
+
   close: () => void;
   lose: (error: unknown) => void;
 }) {
+  const { t } = useI18n();
   const [phase, setPhase] = useState<'checking' | 'ready' | 'unavailable'>('checking');
   const [retry, setRetry] = useState(0);
   const away = useRef(!windowIsFocused());
-  const t = (en: string, cn: string) => (zh ? cn : en);
+
 
   useEffect(() => {
     let generation = 0;
@@ -108,17 +110,14 @@ export function ReviewedDelivery({
   if (!issued) {
     return (
       <Delivery
-        title={t('Issuing credential…', '正在签发凭据…')}
+        title={t('issuingCredential')}
         close={close}
-        closeLabel={t('Discard delivery', '放弃交付')}
+        closeLabel={t('discardDelivery')}
       >
         <div className="callout callout-info" role="status">
           <span className="spinner" aria-hidden="true" />
           <div className="callout-body">
-            {t(
-              'Waiting for the issuance response… Keep this window focused.',
-              '正在等待签发结果… 请保持当前窗口处于焦点状态。',
-            )}
+            {t('waitingForTheIssuanceResponseKeepThisWindowFocused')}
           </div>
         </div>
       </Delivery>
@@ -129,32 +128,23 @@ export function ReviewedDelivery({
 
   return (
     <Delivery
-      title={ready ? title : t('Issued, awaiting verification', '已签发，等待核对')}
+      title={ready ? title : t('issuedAwaitingVerification')}
       description={
         ready
-          ? t(
-              'Shown once. Copy and deliver privately before closing.',
-              '仅显示一次。关闭前请复制并私下发送。',
-            )
-          : t(
-              'Verifying active focus and current administrator session before revealing secrets.',
-              '显示凭据前正在核对窗口焦点与当前管理员会话。',
-            )
+          ? t('shownOnceCopyAndDeliverPrivatelyBeforeClosing')
+          : t('verifyingActiveFocusAndCurrentAdministratorSessionBeforeRevealingSecrets')
       }
       close={close}
-      closeLabel={ready ? t('Done', '完成') : t('Discard delivery', '放弃交付')}
+      closeLabel={ready ? t('done') : t('discardDelivery')}
       primaryClose={ready}
     >
       {ready ? (
         <>
           <Callout
             tone="warning"
-            title={t('Copy now — shown once only', '请立即复制 — 仅显示一次')}
+            title={t('copyNowShownOnceOnly')}
           >
-            {t(
-              'Signstead does not send email or store plaintext credentials after you close this window.',
-              '关闭此窗口后无法再次查看明文密钥或链接；Signstead 不会自动发送邮件。',
-            )}
+            {t('signsteadDoesNotSendEmailOrStorePlaintextCredentialsAfter')}
           </Callout>
           {children}
         </>
@@ -163,13 +153,10 @@ export function ReviewedDelivery({
           <span className="spinner" aria-hidden="true" />
           <div className="callout-body">
             <strong className="callout-title">
-              {t('Checking your current access…', '正在核对当前权限…')}
+              {t('checkingYourCurrentAccess')}
             </strong>
             <div>
-              {t(
-                'Secrets stay hidden whenever this tab loses focus or switches session.',
-                '标签页失焦或会话切换时将自动隐藏凭据。',
-              )}
+              {t('secretsStayHiddenWheneverThisTabLosesFocusOrSwitches')}
             </div>
           </div>
         </div>
@@ -178,12 +165,9 @@ export function ReviewedDelivery({
           <Callout
             tone="warning"
             role="status"
-            title={t('Access could not be verified', '暂时无法核对当前权限')}
+            title={t('accessCouldNotBeVerified')}
           >
-            {t(
-              'The credential was issued. Your access could not be checked.',
-              '凭据已签发，暂时无法核对当前权限。',
-            )}
+            {t('theCredentialWasIssuedYourAccessCouldNotBeChecked')}
           </Callout>
           <div>
             <button
@@ -195,7 +179,7 @@ export function ReviewedDelivery({
               }}
             >
               <Icon name="refresh" size={16} />
-              {t('Retry access check', '重试权限核对')}
+              {t('retryAccessCheck')}
             </button>
           </div>
         </>

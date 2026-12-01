@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite,createResource,createMcpClient} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -13,40 +13,10 @@ const consoleApi='/api/console';
 const projectApi='/api/project';
 const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
 
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    let options;
-    if(body!==undefined){
-      const base=path.startsWith('/api/console')?'/api/console':'/api/project';
-      const {csrf}=await navigator.locks.request('signstead-csrf',async()=> (await fetch(base+'/csrf')).json());
-      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
-    }
-    const response=await fetch(path,options);
-    return {status:response.status,body:response.status===204?null:await response.json()};
-  },{path,body});
-}
-
-async function ok(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
-  return result.body;
-}
-
 function sql(statement) {
   const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-XqAt','-v','ON_ERROR_STOP=1','-c',statement]);
   expect(result.exitCode,result.stderr.toString()).toBe(0);
   return result.stdout.toString().trim();
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
 async function signIn(page,origin,recipient,password) {
@@ -68,8 +38,8 @@ async function enroll(page,name) {
   await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
-async function accept(operator,target,path,recipient) {
-  const {url}=await ok(operator,path+'/invite',{email:recipient});
+async function accept(operator,target,recipient) {
+  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
   await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
@@ -84,7 +54,7 @@ async function fillNew(page,password) {
   await page.getByLabel('Confirm new password',{exact:true}).fill(password);
 }
 
-async function exerciseProjectCsrf({page,browser,path,first}) {
+async function exerciseProjectCsrf({projectAdmin,browser,first}) {
   const context=await browser.newContext();
   const target=await context.newPage();
   const refreshed=target.getByRole('alert').filter({hasText:'This form was refreshed'});
@@ -131,12 +101,12 @@ async function exerciseProjectCsrf({page,browser,path,first}) {
     expect(statuses).toEqual([403,204]);
   }
   try {
-    const invitation=await ok(page,path+'/invite',{email:recipient});
+    const invitation=await ok(projectAdmin,projectAdminApi+'/invite',{email:recipient});
     await openWithStalePreview(invitation.url,'/invite');
     await retryExplicitly(oldPassword,'Accept invitation','/invite/accept');
     expect((await ok(target,projectApi+'/account')).email).toBe(recipient);
 
-    const recovery=await ok(page,path+'/recover',{user:first.id});
+    const recovery=await ok(projectAdmin,projectAdminApi+'/recover',{user:first.id});
     await openWithStalePreview(recovery.url,'/recover');
     await retryExplicitly(recoveryPassword,'Reset password','/recover/finish');
     expect((await ok(target,projectApi+'/account')).id).toBe(first.id);
@@ -175,8 +145,10 @@ test('personal session management and password changes preserve account and proj
   await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const path=await activate(page,'Security A',primary);
-  const pathB=await activate(page,'Security B',secondary);
+  const projectAdmin=await browser.newPage();
+  await createActiveProject(page,'Security A',primary,{email:'primary-admin@example.test',password:oldPassword,administrator:projectAdmin});
+  const secondaryAdmin=await browser.newPage();
+  await createActiveProject(page,'Security B',secondary,{email:'secondary-admin@example.test',password:oldPassword,administrator:secondaryAdmin});
   const member=await page.context().newPage();
   const secondaryMember=await page.context().newPage();
   const remote=await browser.newPage();
@@ -185,9 +157,9 @@ test('personal session management and password changes preserve account and proj
   const switchTab=await swapContext.newPage();
   for(const current of [member,secondaryMember,remote,swap,switchTab]) current.setDefaultTimeout(15_000);
   try {
-    const first=await accept(page,member,path,email);
-    const second=await accept(page,secondaryMember,pathB,email);
-    const other=await accept(page,swap,path,otherEmail);
+    const first=await accept(projectAdmin,member,email);
+    const second=await accept(secondaryAdmin,secondaryMember,email);
+    const other=await accept(projectAdmin,swap,otherEmail);
     await member.goto(primary+'/account/security');
     await enroll(member,'Project security key');
     await page.goto(admin+'/console/security');
@@ -229,9 +201,9 @@ test('personal session management and password changes preserve account and proj
     expect((await ok(swap,projectApi+'/account')).id).toBe(other.id);
     expect((await ok(secondaryMember,projectApi+'/account')).id).toBe(second.id);
 
-    const website=await ok(page,path+'/clients',{name:'Security test website',trusted:true,
+    const website=await createWebsite(projectAdmin,{name:'Security test website',trusted:true,
       login_uri:rp+'/auth/login',redirect_uri:rp+'/auth/callback'});
-    await ok(page,path+'/grant',{client_id:website.id,user_id:first.id,allow:true});
+    await ok(projectAdmin,projectAdminApi+'/grant',{client_id:website.id,user_id:first.id,allow:true});
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
       body:JSON.stringify({issuer:primary,client:website.id,secret:website.secret})})).status).toBe(200);
     await remote.goto(rp+'/auth/login');
@@ -263,11 +235,11 @@ test('personal session management and password changes preserve account and proj
     expect((await api(swap,projectApi+'/password',{...stale,password:projectPassword})).status).toBe(409);
     expect((await ok(swap,projectApi+'/account')).id).toBe(other.id);
 
-    const resource=await ok(page,path+'/mcp/resources',{name:'Security test resource',uri:resourceURI,
+    const resource=await createResource(projectAdmin,{name:'Security test resource',uri:resourceURI,
       scopes:[{scope:'sample.read',description:'Read a synthetic sample'}]});
-    const mcp=await ok(page,path+'/mcp/clients',{name:'Security test client',resource:resource.id,redirect_uri:clientCallback,
+    const mcp=await createMcpClient(projectAdmin,resource,{name:'Security test client',resource:resource.id,redirect_uri:clientCallback,
       scopes:['sample.read'],allow_offline:true});
-    await ok(page,path+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:first.id,allow:true});
+    await ok(projectAdmin,projectAdminApi+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:first.id,allow:true});
     expect((await fixtureFetch(rp+'/fixture/mcp/config',{method:'POST',headers:fixtureHeaders,body:JSON.stringify({
       issuer:primary,uri:resourceURI,owner:first.id,resourceID:resource.id,resourceSecret:resource.secret,clientID:mcp.id,
       clientSecret:mcp.secret,token_auth_method:'client_secret_basic',
@@ -284,7 +256,7 @@ test('personal session management and password changes preserve account and proj
     expect((await refreshMcp()).status).toBe(200);
     expect((await api(remote,rp+'/mcp-client/call')).status).toBe(200);
 
-    const recovery=await ok(page,path+'/recover',{user:first.id});
+    const recovery=await ok(projectAdmin,projectAdminApi+'/recover',{user:first.id});
     const mainProof=proof(await ok(member,projectApi+'/passkeys'));
     expect((await api(member,projectApi+'/password',{...mainProof,password:oldPassword})).body.error).toBe('password_unchanged');
     sql(`UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${mainProof.current_session_id}'`);
@@ -341,7 +313,7 @@ test('personal session management and password changes preserve account and proj
     expect((await ok(page,consoleApi+'/passkeys')).account.id).toBe(consoleOwner);
     expect(sql(`SELECT count(*) FROM audit_events WHERE action='account.password_changed'
       AND ((project_id IS NOT NULL AND actor_id='${first.id}') OR (project_id IS NULL AND actor_id='${consoleOwner}'))`)).toBe('2');
-    await exerciseProjectCsrf({page,browser,path,first});
+    await exerciseProjectCsrf({projectAdmin,browser,first});
   } finally {
     await remote.context().close();
     await swapContext.close();

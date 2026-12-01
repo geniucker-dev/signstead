@@ -90,11 +90,11 @@ Each project uses the exact login hostname you configure—for example, `id.exam
 
 ## 5. Invite yourself and sign in to your first website
 
-1. In **Members & invites**, enter your email address, generate and copy the invitation link (Signstead does not send email automatically), and open it on the project login host (`https://id.example1.com`) to accept.
-2. Under **Applications**, register your website with its exact HTTPS callback URL and same-origin login URL, and confirm trust for that first-party website.
+1. Keep **Issue initial project admin invitation upon activation** selected in the instance console. After activation, use **Open activation link** if the invitation is for you, or privately share the link with the intended administrator. Accept it on the project host and continue to `https://id.example1.com/admin`.
+2. Under **Applications**, choose **Add application → Web application (OIDC)** and enter the exact HTTPS redirect URIs. Add an optional **Launch URL** to show a shortcut in the member portal.
 3. Copy the client ID, the one-time client secret, and the project discovery URL (`https://id.example1.com/.well-known/openid-configuration`) into your website configuration, using authorization code flow with `S256` and `client_secret_basic`.
 4. Assign the website to your project member account.
 5. Start sign-in from your website's login endpoint and confirm you reach the protected page.
 6. Sign out of the website, then open the protected URL in a new private window to verify that direct access triggers sign-in or is rejected.
 
-To return to the console, open `https://admin.example.org`. Members can open `https://id.example1.com` to view their account and assigned websites.
+Use `https://admin.example.org` for instance operations and `https://id.example1.com/admin` for project administration. Members can open `https://id.example1.com` to view their account, launch assigned applications with a Launch URL, and manage saved authorizations.

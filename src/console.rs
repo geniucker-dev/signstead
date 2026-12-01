@@ -7,9 +7,6 @@ mod admins;
 pub(crate) use admins::invalidate_sessions;
 pub use admins::{authority_lock, issue_recovery};
 
-#[path = "console_groups.rs"]
-mod groups;
-
 use crate::*;
 use axum::{
     extract::{Path, Request},
@@ -24,8 +21,6 @@ pub(crate) const PROJECTS: &str = "SELECT id,name,host,state,issuer,probe,candid
 
 pub fn router() -> Router<App> {
     Router::new()
-        .merge(groups::router())
-        .merge(mcp::admin::router())
         .merge(admins::router())
         .merge(domains::router())
         .route(
@@ -52,23 +47,14 @@ pub fn router() -> Router<App> {
             "/api/console/administrators/delivery-status",
             get(instance_delivery_status),
         )
-        .route(
-            "/api/console/projects/{id}/recover",
-            post(project_recovery::issue),
-        )
-        .route("/api/console/projects/{id}/clients", post(client))
-        .route(
-            "/api/console/projects/{id}/secrets",
-            post(secret_rotation::change),
-        )
-        .route("/api/console/projects/{id}/grant", post(grant))
+        .merge(project_handoff::router())
 }
 
 pub async fn boundary(State(app): State<App>, req: Request, next: Next) -> Result<Response> {
     if authority(&req).as_deref() != Some(&app.0.admin) {
         return Err(Error::missing());
     }
-    if req.method() == axum::http::Method::POST {
+    if security::requires_browser_guard(req.method()) {
         security::guard(req.headers(), &format!("https://{}", app.0.admin))?;
     }
     Ok(next.run(req).await)
@@ -134,15 +120,20 @@ async fn claim(
         return Err(Error::bad("invalid_claim"));
     }
     let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO console_users (id,email,password_hash,instance_admin) VALUES ($1,$2,$3,true)",
+    sqlx::query("INSERT INTO console_users (id,email,password_hash) VALUES ($1,$2,$3)")
+        .bind(id)
+        .bind(email)
+        .bind(password)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        None,
+        AuditActor::Instance(id),
+        "console.claimed",
+        &id.to_string(),
     )
-    .bind(id)
-    .bind(email)
-    .bind(password)
-    .execute(&mut *tx)
     .await?;
-    audit(&mut tx, None, Some(id), "console.claimed", &id.to_string()).await?;
     issue_session(tx, &headers, id).await
 }
 
@@ -171,7 +162,14 @@ async fn login(
     if !current {
         return Err(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    audit(&mut tx, None, Some(id), "console.login", &id.to_string()).await?;
+    audit(
+        &mut tx,
+        None,
+        AuditActor::Instance(id),
+        "console.login",
+        &id.to_string(),
+    )
+    .await?;
     issue_session(tx, &headers, id).await
 }
 
@@ -260,34 +258,19 @@ pub(crate) async fn instance_actor(
     headers: &HeaderMap,
     recent: bool,
 ) -> Result<(Uuid, String)> {
-    let (id, email) = actor(tx, headers, recent).await?;
-    if !is_instance(tx, id).await? {
-        return Err(Error::forbidden());
-    }
-    Ok((id, email))
+    actor(tx, headers, recent).await
 }
 
-async fn is_instance(tx: &mut Tx<'_>, user: Uuid) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT instance_admin FROM console_users WHERE id=$1")
-            .bind(user)
-            .fetch_one(&mut **tx)
-            .await?,
-    )
+pub(crate) async fn delivery_actor(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+) -> Result<(Uuid, String, Uuid)> {
+    let session = actor_session(tx, headers, true).await?;
+    security::require_delivery_session(headers, session.2)?;
+    Ok(session)
 }
 
-pub(crate) async fn require_project(tx: &mut Tx<'_>, user: Uuid, project: Uuid) -> Result<()> {
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT instance_admin OR EXISTS(SELECT 1 FROM project_admins WHERE user_id=$1 AND project_id=$2)
-         FROM console_users WHERE id=$1",
-    ).bind(user).bind(project).fetch_one(&mut **tx).await?;
-    if !allowed {
-        return Err(Error::missing());
-    }
-    Ok(())
-}
-
-async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
+pub(crate) async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
     sqlx::query_as(&format!("{PROJECTS} WHERE id=$1 FOR UPDATE"))
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -297,26 +280,20 @@ async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project> {
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    let (user, email, session) = actor_session(&mut tx, &headers, false).await?;
-    let instance_admin = is_instance(&mut tx, user).await?;
-    let projects = sqlx::query_as::<_, Project>(&format!(
-        "{PROJECTS} WHERE $1 OR EXISTS(
-            SELECT 1 FROM project_admins a WHERE a.project_id=projects.id AND a.user_id=$2)
-            ORDER BY name,id"
+    let (_, email, session) = actor_session(&mut tx, &headers, false).await?;
+    let projects: Vec<Value> = sqlx::query_scalar(&format!(
+        "SELECT (to_jsonb(p) - 'probe') || jsonb_build_object('active_admin_count', n.count,
+            'needs_admin_bootstrap', p.state='active' AND n.count=0)
+         FROM ({PROJECTS}) p CROSS JOIN LATERAL ({}) n ORDER BY p.name,p.id",
+        project_admin::ADMIN_COUNT_BY_PROJECT,
     ))
-    .bind(instance_admin)
-    .bind(user)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut hosts: Vec<_> = if instance_admin {
-        app.0.reserved.iter().collect()
-    } else {
-        Vec::new()
-    };
+    let mut hosts: Vec<_> = app.0.reserved.iter().collect();
     hosts.sort();
     Ok(Json(
-        json!({"projects":projects,"hosts":hosts,"email":email,"current_session_id":session,"instance_admin":instance_admin}),
+        json!({"projects":projects,"hosts":hosts,"email":email,"current_session_id":session}),
     ))
 }
 
@@ -344,7 +321,7 @@ async fn delivery_scope(
     let mut tx = app.0.db.begin().await?;
     admins::authority_lock(&mut tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
-    let (actor, email, session): (Uuid, String, Uuid) = sqlx::query_as(&format!(
+    let (_, email, session): (Uuid, String, Uuid) = sqlx::query_as(&format!(
         "SELECT u.id,u.email,s.id FROM console_sessions s,console_users u WHERE {SESSION_VALID}"
     ))
     .bind(digest(&proof))
@@ -352,7 +329,6 @@ async fn delivery_scope(
     .await?
     .ok_or_else(Error::unauthorized)?;
     let state = if let Some(id) = project {
-        require_project(&mut tx, actor, id).await?;
         Some(
             sqlx::query_scalar::<_, String>("SELECT state FROM projects WHERE id=$1 FOR SHARE")
                 .bind(id)
@@ -361,9 +337,6 @@ async fn delivery_scope(
                 .ok_or_else(Error::missing)?,
         )
     } else {
-        if !is_instance(&mut tx, actor).await? {
-            return Err(Error::forbidden());
-        }
         None
     };
     tx.commit().await?;
@@ -378,61 +351,40 @@ async fn details(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    let (user, _) = actor(&mut tx, &headers, false).await?;
-    require_project(&mut tx, user, id).await?;
+    instance_actor(&mut tx, &headers, false).await?;
     let project: Project = sqlx::query_as(&format!("{PROJECTS} WHERE id=$1 FOR SHARE"))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(Error::missing)?;
-    let members = sqlx::query_scalar::<_, Value>(
+    let admins: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'email',email,'disabled',disabled_at IS NOT NULL)
-        FROM project_users WHERE project_id=$1 ORDER BY email",
+         FROM project_users WHERE project_id=$1 AND role='admin' ORDER BY email",
     )
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    let clients = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'name',name,
-        'secret_revision',COALESCE(secret_revision,id),'previous_secret_expires_at',CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_expires_at END,
-        'redirect_uri',redirect_uri,'login_uri',login_uri,'token_auth_method',token_auth_method,'allow_no_pkce',allow_no_pkce) FROM clients WHERE project_id=$1 ORDER BY name,id")
-        .bind(id).fetch_all(&mut *tx).await?;
-    let grants = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('client_id',client_id,'user_id',user_id)
-        FROM website_grants WHERE project_id=$1",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let groups = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('id',g.id,'name',g.name,'member_ids',ARRAY(
-            SELECT m.user_id FROM group_members m
-            WHERE m.project_id=g.project_id AND m.group_id=g.id ORDER BY m.user_id))
-         FROM project_groups g WHERE g.project_id=$1 ORDER BY lower(g.name),g.id",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let group_grants = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('client_id',client_id,'group_id',group_id)
-         FROM website_group_grants WHERE project_id=$1 ORDER BY client_id,group_id",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let access = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('client_id',client_id,'user_id',user_id,'group_id',group_id)
-         FROM website_access_sources WHERE project_id=$1 ORDER BY client_id,user_id,group_id",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let events = audit_log::recent(&mut tx, Some(id)).await?;
+    let pending = project_handoff::pending(&mut tx, id).await?;
+    let summary: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'application_count', (SELECT count(*) FROM applications WHERE project_id=$1),
+            'member_count', (SELECT count(*) FROM project_users WHERE project_id=$1),
+            'active_admin_count', (SELECT count(*) FROM project_users
+                WHERE project_id=$1 AND role='admin' AND disabled_at IS NULL),
+            'group_count', (SELECT count(*) FROM project_groups WHERE project_id=$1),
+            'applications', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',a.id,'name',a.name,'enabled',a.enabled,'capabilities',array_remove(ARRAY[
+                    CASE WHEN c.id IS NOT NULL THEN 'oidc' END,
+                    CASE WHEN r.id IS NOT NULL THEN 'resource' END],NULL)) ORDER BY a.name,a.id)
+                FROM applications a LEFT JOIN clients c ON (c.project_id,c.application_id)=(a.project_id,a.id)
+                LEFT JOIN mcp_resources r ON (r.project_id,r.application_id)=(a.project_id,a.id)
+                WHERE a.project_id=$1),'[]'::jsonb))",
+    ).bind(id).fetch_one(&mut *tx).await?;
     let domain_record = domains::dns_record(&app, &mut tx, id).await?;
-    let mcp = mcp::admin::configuration(&mut tx, id).await?;
-    let invites = member_management::invitations(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"project":project,"members":members,"invites":invites,"clients":clients,"grants":grants,"groups":groups,"group_grants":group_grants,"access":access,"events":events,"domain_record":domain_record,"mcp":mcp}),
+        json!({"project":project,"domain_record":domain_record,"admins":admins,
+        "pending_admin_invites":pending,"summary":summary}),
     ))
 }
 
@@ -442,167 +394,4 @@ pub(crate) fn label(raw: &str) -> Result<&str> {
         return Err(Error::bad("invalid_name"));
     }
     Ok(value)
-}
-
-pub(crate) async fn active_admin(
-    app: &App,
-    headers: &HeaderMap,
-    id: Uuid,
-    recent: bool,
-) -> Result<(Tx<'static>, Uuid, Project)> {
-    let mut tx = app.0.db.begin().await?;
-    let (actor, _) = actor(&mut tx, headers, recent).await?;
-    require_project(&mut tx, actor, id).await?;
-    let project = locked_project(&mut tx, id).await?;
-    if project.state != "active" {
-        return Err(Error::bad("project_not_active"));
-    }
-    Ok((tx, actor, project))
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum TokenAuthMethod {
-    #[default]
-    ClientSecretBasic,
-    ClientSecretPost,
-}
-impl TokenAuthMethod {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ClientSecretBasic => "client_secret_basic",
-            Self::ClientSecretPost => "client_secret_post",
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Client {
-    name: String,
-    redirect_uri: String,
-    login_uri: String,
-    trusted: bool,
-    #[serde(default)]
-    token_auth_method: TokenAuthMethod,
-    #[serde(default)]
-    allow_no_pkce: bool,
-}
-async fn client(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(input): Json<Client>,
-) -> Result<Json<Value>> {
-    let name = label(&input.name)?;
-    let redirect = security::website_url(&input.redirect_uri)?;
-    let login = security::navigation_https_url(&input.login_uri)?;
-    if !input.trusted
-        || (input.allow_no_pkce
-            && !matches!(input.token_auth_method, TokenAuthMethod::ClientSecretPost))
-        || redirect.origin() != login.origin()
-        || redirect.query_pairs().any(|(key, _)| {
-            matches!(
-                key.as_ref(),
-                "code" | "state" | "iss" | "error" | "error_description"
-            )
-        })
-    {
-        return Err(Error::bad("invalid_client"));
-    }
-    let (mut tx, actor, project) = active_admin(&app, &headers, id, true).await?;
-    let reserved = |host| {
-        host == Some(app.0.admin.as_str())
-            || app
-                .0
-                .reserved
-                .iter()
-                .any(|name| Some(name.as_str()) == host)
-    };
-    if reserved(redirect.host_str()) || redirect.host_str() == project.host.as_deref() {
-        return Err(Error::bad("invalid_client"));
-    }
-    let client = Uuid::new_v4();
-    let secret = token();
-    sqlx::query("INSERT INTO clients (project_id,id,name,redirect_uri,login_uri,secret_digest,token_auth_method,allow_no_pkce) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(id)
-        .bind(client)
-        .bind(name)
-        .bind(redirect.as_str())
-        .bind(login.as_str())
-        .bind(digest(&secret))
-        .bind(input.token_auth_method.as_str())
-        .bind(input.allow_no_pkce)
-        .execute(&mut *tx)
-        .await?;
-    audit(
-        &mut tx,
-        Some(id),
-        Some(actor),
-        "website.trusted_client_created",
-        &client.to_string(),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({"id":client,"secret":secret})))
-}
-
-#[derive(Deserialize)]
-struct Grant {
-    client_id: Uuid,
-    user_id: Uuid,
-    allow: bool,
-}
-async fn grant(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(input): Json<Grant>,
-) -> Result<StatusCode> {
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
-    let valid = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM clients c JOIN project_users u USING (project_id)
-        WHERE c.project_id=$1 AND c.id=$2 AND u.id=$3)",
-    )
-    .bind(id)
-    .bind(input.client_id)
-    .bind(input.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !valid {
-        return Err(Error::missing());
-    }
-    if input.allow {
-        sqlx::query("INSERT INTO website_grants VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(id)
-            .bind(input.client_id)
-            .bind(input.user_id)
-            .execute(&mut *tx)
-            .await?;
-    } else {
-        sqlx::query(
-            "DELETE FROM website_grants WHERE project_id=$1 AND client_id=$2 AND user_id=$3",
-        )
-        .bind(id)
-        .bind(input.client_id)
-        .bind(input.user_id)
-        .execute(&mut *tx)
-        .await?;
-        website_access::revoke_lost(&mut tx, id, Some(input.client_id), Some(input.user_id))
-            .await?;
-    }
-
-    audit(
-        &mut tx,
-        Some(id),
-        Some(actor),
-        if input.allow {
-            "website.assigned"
-        } else {
-            "website.unassigned"
-        },
-        &format!("{}/{}", input.client_id, input.user_id),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
 }

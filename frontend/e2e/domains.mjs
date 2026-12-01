@@ -1,7 +1,8 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {chooseLanguage} from './console-ui.mjs';
+import {apiRequest,checkedRequest,claimProjectInvitation,createDraft,loginProjectAdmin,openExternalCheck,projectAdminApi} from './console-ui.mjs';
 import { expect } from '@playwright/test';
-import {holdConsoleCall,observeCredential,simulatedFocus} from './console-races.mjs';
-import { createHash, randomBytes } from 'node:crypto';
+import {holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fixtureFetch, external, externalAlternate, rp, secondary } from './network.mjs';
 
 const base='/api/console';
@@ -11,14 +12,8 @@ const host=new URL(external).hostname;
 const otherHost=new URL(externalAlternate).hostname;
 const headers={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
 
-async function control(page, path, body) {
-  return page.evaluate(async ({path,body}) => {
-    const csrf=(await (await fetch('/api/console/csrf')).json()).csrf;
-    const res=await fetch(path,body===undefined?{}:{
-      method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)
-    });
-    return {status:res.status,body:res.status===204?null:await res.json()};
-  },{path:base+path,body});
+function control(page,path,body) {
+  return apiRequest(page,base+path,body);
 }
 async function reserve(page,path,host) {
   const state=(await control(page,path)).body.project;
@@ -31,44 +26,20 @@ async function publish(name,value) {
 }
 
 async function clientFields(page, name) {
-  await page.locator('.page-header').getByRole('button',{name:'Register application',exact:true}).click();
-  await page.getByLabel('Website name').fill(name);
-  await page.getByLabel('Exact HTTPS callback URL').fill(rp+'/auth/callback');
-  await page.getByLabel('Website login URL').fill(rp+'/auth/login?project=external');
-  await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
+  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await page.getByLabel('Application name').fill(name);
+  await page.getByLabel('Redirect URI 1',{exact:true}).fill(rp+'/auth/callback');
+  await page.getByLabel('Launch URL (optional)').fill(rp+'/auth/login?project=external');
 }
 
 async function openClientDelivery(page, name, holdConsoleResponse) {
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
   const response=await holdConsoleResponse(page,'','GET',true);
   await clientFields(page,name);
-  await page.getByRole('button',{name:'Register website',exact:true}).click();
+  await page.getByRole('dialog',{name:'Add application',exact:true}).getByRole('button',{name:'Add application',exact:true}).click();
   await expect(page.getByRole('dialog').getByLabel('Client secret')).toBeVisible();
   await response.seen;
   return response.release;
-}
-
-async function assertNoDeliveryKeepalive(page) {
-  const cookie=(await page.context().cookies()).find(item=>item.name==='__Host-signstead-console');
-  const digest=createHash('sha256').update(cookie.value).digest('hex');
-  const pg=process.env.PG_BIN??Bun.spawnSync(['pg_config','--bindir']).stdout.toString().trim();
-  const lastSeen=()=>{
-    const read=Bun.spawnSync([pg+'/psql',process.env.DATABASE_URL,'-At','-v','ON_ERROR_STOP=1','-c',
-      "SELECT last_seen FROM console_sessions WHERE digest=decode('"+digest+"','hex')"]);
-    expect(read.exitCode).toBe(0);
-    return read.stdout.toString().trim();
-  };
-  const previous=lastSeen();
-  expect(previous).not.toBe('');
-  await page.waitForResponse(response=>response.url().endsWith('/delivery-status')&&response.ok());
-  expect(lastSeen()).toBe(previous);
-}
-
-async function expectUnlocked(page) {
-  await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(page.getByRole('button',{name:/^Projects(?: |$)/})).toBeEnabled();
-  await expect(page.getByRole('button',{name:'Sign out',exact:true})).toBeEnabled();
-  await expect(page.getByRole('combobox',{name:'Switch project'})).toBeEnabled();
 }
 
 async function openOverview(page, name) {
@@ -79,6 +50,7 @@ async function openOverview(page, name) {
 
 async function checkDetailAuthentication(peer,path,value,email,password) {
   const other=await peer.context().newPage();
+  await simulatedVisibility(peer,true);
   async function signIn(tab) {
     await tab.getByLabel('Email').fill(email);
     await tab.getByLabel('Password',{exact:true}).fill(password);
@@ -89,15 +61,17 @@ async function checkDetailAuthentication(peer,path,value,email,password) {
     await other.goto(new URL('/console',peer.url()).href);
     await other.getByRole('button',{name:'Sign out',exact:true}).click();
     const old=await holdConsoleCall(peer,base+path);
+    const oldList=await holdConsoleCall(peer,base+'/projects');
     await peer.getByRole('button',{name:'Refresh domain status'}).click();
     expect((await old.captured).status).toBe(401);
+    expect((await oldList.captured).status).toBe(401);
     await signIn(other);
     const refreshed=peer.waitForResponse(r=>new URL(r.url()).pathname===base+'/projects');
     await peer.getByRole('button',{name:/^Projects(?: |$)/}).click();
     expect((await refreshed).status()).toBe(200);
     await peer.getByRole('button',{name:'Independent project',exact:true}).click();
     await expect(peer.getByLabel('TXT record value')).toHaveValue(value);
-    await old.release();
+    await Promise.all([old.release(),oldList.release()]);
     await expect(peer.getByLabel('TXT record value')).toHaveValue(value);
     await expect(peer.getByRole('heading',{name:'Sign in to Signstead'})).toHaveCount(0);
 
@@ -107,7 +81,10 @@ async function checkDetailAuthentication(peer,path,value,email,password) {
     await expect(peer.getByLabel('TXT record value')).toHaveCount(0);
     await signIn(peer);
     await openOverview(peer,'Independent project');
-  } finally { await other.close(); }
+  } finally {
+    await simulatedVisibility(peer,false);
+    await other.close();
+  }
 }
 
 export async function exerciseDomains({page,browser,other,expectedSecond,password,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse}) {
@@ -121,35 +98,25 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const path='/projects/'+project;
   expect(listing.projects.find(item=>item.id===project).host).toBeNull();
 
-  await page.getByRole('button',{name:'Administrators',exact:true}).click();
-  await page.getByLabel('Administrator email').fill('domain-proposer@example.test');
-  await page.getByRole('checkbox',{name:'Independent project',exact:true}).check();
-  await page.getByRole('button',{name:'Create administrator invitation'}).click();
-  const dialog=page.getByRole('dialog');
-  const link=await dialog.getByLabel('Administrator invitation link').inputValue();
-  await dialog.getByRole('button',{name:'Done'}).click();
-  const delegate=await browser.newPage();
-  await delegate.goto(link);
-  await expect(delegate.getByText('domain-proposer@example.test',{exact:true})).toBeVisible();
-  await expect(delegate.getByText('Independent project',{exact:true})).toBeVisible();
-  await delegate.getByLabel('New password',{exact:true}).fill(password);
-  await delegate.getByLabel('Confirm password',{exact:true}).fill(password);
-  await delegate.getByRole('button',{name:'Accept administrator invitation'}).click();
-  await delegate.getByRole('button',{name:'Independent project',exact:true}).click();
-  await delegate.getByLabel('Proposed login domain').fill(otherHost.toUpperCase());
-  await delegate.getByRole('button',{name:'Save draft proposal'}).click();
-  await expect(delegate.getByLabel('Proposed login domain')).toHaveValue(otherHost);
-  expect((await control(delegate,path+'/domain/reserve',{host:otherHost})).status).toBe(403);
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await page.getByRole('button',{name:'Independent project',exact:true}).click();
+  const observerEmail='domain-observer@example.test';
+  const {url:observerInvite}=await checkedRequest(page,base+'/administrators/invite',{email:observerEmail});
+  const observer=await browser.newPage();
+  observer.setDefaultTimeout(12_000);
+  await observer.goto(observerInvite);
+  await observer.getByLabel('New password',{exact:true}).fill(password);
+  await observer.getByLabel('Confirm password',{exact:true}).fill(password);
+  await observer.getByRole('button',{name:'Accept administrator invitation'}).click();
+  await openOverview(observer,'Independent project');
+  await control(observer,path+'/domain/proposal',{name:'Independent project',host:otherHost});
+  await openOverview(page,'Independent project');
   await expect(page.getByLabel('Login domain',{exact:true})).toHaveValue(otherHost);
-  await delegate.getByLabel('Proposed login domain').fill(host);
-  await delegate.getByRole('button',{name:'Save draft proposal'}).click();
-  await expect.poll(async ()=>(await control(delegate,path)).body.project.candidate_host).toBe(host);
-  await openExternalCheck(page);
-  await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
+  const staleProposal=(await control(page,path)).body.project;
+  await control(observer,path+'/domain/proposal',{name:'Independent project',host});
+  expect(await control(page,path+'/domain/reserve',{
+    host:otherHost,revision:staleProposal.domain_revision,operation:'start',
+  })).toMatchObject({status:409,body:{error:'domain_proposal_changed'}});
+  await page.getByRole('button',{name:'Refresh domain status'}).click();
   await expect(page.getByLabel('Login domain',{exact:true})).toHaveValue(host);
-  await expect(page.locator('main > [role="alert"]').filter({hasText:'candidate host changed'})).toBeVisible();
   await expect(page.getByLabel('TXT record value')).toHaveCount(0);
   const legacyReservation=await control(page,path+'/domain/reserve',{});
   expect(legacyReservation).toMatchObject({status:400,body:{error:'domain_host_required'}});
@@ -158,14 +125,14 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect((await fixtureFetch(external+probe)).status).toBe(404);
 
   const peerEmail='domain-instance-peer@example.test';
-  const peerLink=(await control(page,'/administrators/invite',{email:peerEmail,instance_admin:true})).body.url;
+  const peerLink=(await control(page,'/administrators/invite',{email:peerEmail})).body.url;
   const peer=await (await browser.newContext()).newPage();
+  peer.setDefaultTimeout(12_000);
   await peer.goto(peerLink);
   await peer.getByLabel('New password',{exact:true}).fill(password);
   await peer.getByLabel('Confirm password',{exact:true}).fill(password);
   await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
   await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const peerID=(await control(page,'/administrators')).body.users.find(user=>user.email===peerEmail).id;
   const competitor=(await control(page,'/projects',{name:'Competing draft',host})).body.id;
   const rival='/projects/'+competitor;
   const race=await Promise.all([
@@ -188,7 +155,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect((await reserve(page,rival,otherHost)).status).toBe(200);
   const changed=(await control(page,rival)).body.project;
   await peer.getByRole('button',{name:'Release domain reservation'}).click();
-  await expect(peer.locator('main > [role="alert"]').filter({hasText:'reservation or check changed'})).toBeVisible();
+  await expect(peer.getByRole('alert').filter({hasText:'reservation or check changed'})).toBeVisible();
   expect((await control(page,rival)).body.project).toMatchObject({host:otherHost,domain_revision:changed.domain_revision});
   expect((await control(page,rival+'/domain/release',{host:otherHost,revision:changed.domain_revision})).status).toBe(204);
   const renamed=(await control(peer,rival)).body.project;
@@ -205,71 +172,71 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
   const firstRecord=await page.getByLabel('TXT record value').inputValue();
   await peer.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
-  await expect(peer.locator('main > [role="alert"]').filter({hasText:'reservation or check changed'})).toBeVisible();
+  await expect(peer.getByRole('alert').filter({hasText:'reservation or check changed'})).toBeVisible();
   await expect(peer.getByLabel('TXT record value')).toHaveValue(firstRecord);
   expect(firstRecord).not.toBe(oldTxt);
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Audit log/}).click();
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
+  await page.getByRole('tab',{name:'Audit log',exact:true}).click();
+  await page.getByRole('tab',{name:'Infrastructure & handoff',exact:true}).click();
   await expect(page.getByLabel('TXT record value')).toHaveValue(firstRecord);
-  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
-  await expect(delegate.getByLabel('TXT record value')).toHaveValue(firstRecord);
-  await expect(delegate.getByText('_signstead.'+host,{exact:true})).toBeVisible();
-  await expect(delegate.getByText('TXT',{exact:true})).toBeVisible();
-  await expect(delegate.getByText(/point the login host/)).toBeVisible();
-  await expect(delegate.getByRole('button',{name:'Replace TXT challenge'})).toHaveCount(0);
-  await delegate.getByRole('button',{name:'中文',exact:true}).click();
-  await expect(delegate.getByLabel('TXT 记录值')).toHaveValue(firstRecord);
-  await expect(delegate.getByText(/按实例入口配置 A、AAAA 或 CNAME 解析/)).toBeVisible();
-  await delegate.getByRole('button',{name:'EN',exact:true}).click();
-  await delegate.context().grantPermissions(['clipboard-read','clipboard-write'],{origin:new URL(delegate.url()).origin});
-  await delegate.bringToFront();
-  await delegate.getByRole('button',{name:'Copy',exact:true}).click();
-  await expect(delegate.getByText('Copied',{exact:true})).toBeVisible();
-  expect(await delegate.evaluate(()=>navigator.clipboard.readText())).toBe(firstRecord);
-  await delegate.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Audit log/}).click();
+  await observer.getByRole('button',{name:'Refresh domain status'}).click();
+  await expect(observer.getByLabel('TXT record value')).toHaveValue(firstRecord);
+  await expect(observer.getByText('_signstead.'+host,{exact:true})).toBeVisible();
+  await expect(observer.getByText('TXT',{exact:true})).toBeVisible();
+  await expect(observer.getByText(/point the login host/)).toBeVisible();
+  await chooseLanguage(observer,'简体中文');
+  await expect(observer.getByLabel('TXT 记录值')).toHaveValue(firstRecord);
+  await expect(observer.getByText(/按实例入口配置 A、AAAA 或 CNAME 解析/)).toBeVisible();
+  await chooseLanguage(observer,'English');
+  await observer.context().grantPermissions(['clipboard-read','clipboard-write'],{origin:new URL(observer.url()).origin});
+  await observer.bringToFront();
+  await observer.getByRole('button',{name:'Copy',exact:true}).click();
+  await expect(observer.getByText('Copied',{exact:true})).toBeVisible();
+  expect(await observer.evaluate(()=>navigator.clipboard.readText())).toBe(firstRecord);
+  await observer.getByRole('tab',{name:'Audit log',exact:true}).click();
   await page.getByRole('button',{name:'Replace TXT challenge'}).click();
   await expect(page.getByLabel('TXT record value')).not.toHaveValue(firstRecord);
   const replaced=await page.getByLabel('TXT record value').inputValue();
   await peer.getByRole('button',{name:'Replace TXT challenge'}).click();
   await expect(peer.getByLabel('TXT record value')).toHaveValue(replaced);
-  await delegate.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
-  await expect(delegate.getByLabel('TXT record value')).toHaveValue(replaced);
-  await expect(delegate.getByText('Copied',{exact:true})).toHaveCount(0);
-  const delayed=await holdConsoleResponse(delegate,'','GET');
+  await observer.getByRole('tab',{name:'Infrastructure & handoff',exact:true}).click();
+  await observer.getByRole('button',{name:'Refresh domain status'}).click();
+  await expect(observer.getByLabel('TXT record value')).toHaveValue(replaced);
+  await expect(observer.getByText('Copied',{exact:true})).toHaveCount(0);
+  const delayed=await holdConsoleResponse(observer,'','GET');
   let latest;
-  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
+  await observer.getByRole('button',{name:'Refresh domain status'}).click();
   await delayed.seen;
   try {
-    await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
+    await expect(observer.getByLabel('TXT record value')).toHaveValue(replaced);
     await page.getByRole('button',{name:'Replace TXT challenge'}).click();
     await expect(page.getByLabel('TXT record value')).not.toHaveValue(replaced);
     latest=await page.getByLabel('TXT record value').inputValue();
     // Chromium headless does not emit focus when bringing a tab forward.
-    await delegate.bringToFront();
-    await delegate.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
-    await expect(delegate.getByLabel('TXT record value')).toHaveValue(latest);
+    await observer.bringToFront();
+    await observer.evaluate(()=>window.dispatchEvent(new FocusEvent('focus')));
+    await expect(observer.getByLabel('TXT record value')).toHaveValue(latest);
   } finally {
     await delayed.release();
   }
-  await expect(delegate.getByLabel('TXT record value')).toHaveValue(latest);
-  const dnsValue=await delegate.getByLabel('TXT record value').inputValue();
+  await expect(observer.getByLabel('TXT record value')).toHaveValue(latest);
+  const dnsValue=await observer.getByLabel('TXT record value').inputValue();
   await checkDetailAuthentication(peer,path,dnsValue,peerEmail,password);
-  await delegate.bringToFront();
-  await delegate.getByRole('button',{name:'Copy',exact:true}).click();
-  await expect(delegate.getByText('Copied',{exact:true})).toBeVisible();
-  expect(await delegate.evaluate(()=>navigator.clipboard.readText())).toBe(dnsValue);
-  const losingScope=await holdConsoleResponse(delegate,'','GET');
-  await delegate.getByRole('button',{name:'Refresh domain status'}).click();
+  await observer.bringToFront();
+  await observer.getByRole('button',{name:'Copy',exact:true}).click();
+  await expect(observer.getByText('Copied',{exact:true})).toBeVisible();
+  expect(await observer.evaluate(()=>navigator.clipboard.readText())).toBe(dnsValue);
+  const losingScope=await holdConsoleResponse(observer,'','GET');
+  await observer.getByRole('button',{name:'Refresh domain status'}).click();
   await losingScope.seen;
   try {
-    const principal=(await control(page,'/administrators')).body.users.find(user=>user.email==='domain-proposer@example.test');
-    expect((await control(page,'/administrators/'+principal.id+'/access',{operation:'remove_project',project_id:project})).status).toBe(204);
-    await delegate.getByRole('button',{name:'Refresh domain status'}).click();
-    await expect(delegate.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    const principal=(await control(page,'/administrators')).body.users.find(user=>user.email===observerEmail);
+    expect((await control(page,'/administrators/'+principal.id+'/access',{operation:'disable'})).status).toBe(204);
+    await observer.getByRole('button',{name:'Refresh domain status'}).click();
+    await expect(observer.getByRole('heading',{name:'Sign in to Signstead',exact:true})).toBeVisible();
   } finally {
     await losingScope.release();
   }
-  await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
+  await expect(observer.getByLabel('TXT record value')).toHaveCount(0);
   expect((await fixtureFetch(external+probe)).status).toBe(404);
   expect((await control(page,path+'/activate',{probe:'unverified'})).body.error).toBe('domain_ownership_required');
   await publish('_signstead.'+host,firstRecord);
@@ -290,6 +257,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect((await (await fixtureFetch(external+probe)).text())).toBe(proof);
   await peer.getByLabel('Confirm this change').check();
   await expect(peer.getByRole('button',{name:'Release draft',exact:true})).toBeVisible();
+  await page.getByRole('checkbox',{name:'Issue initial project admin invitation upon activation'}).uncheck();
   await page.getByLabel('Probe response').fill(proof);
   await page.getByRole('button',{name:'Confirm and activate'}).click();
   await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30000});
@@ -305,44 +273,50 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   },base+path+'/retire');
   expect(emptyRetire).toBe(415);
   await peer.getByRole('button',{name:'Release draft',exact:true}).click();
-  await expect(peer.locator('main > [role="alert"]').filter({hasText:'project status changed'})).toBeVisible();
+  await expect(peer.getByRole('alert').filter({hasText:'project status changed'})).toBeVisible();
   await expect(peer.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible();
   await expect(peer.getByLabel('Confirm this change')).not.toBeChecked();
   const active=(await control(page,path)).body;
   expect(active.project.state).toBe('active');
-  expect(active.events.some(event=>event.action==='domain.retired')).toBe(false);
-  await expect(delegate.getByRole('button',{name:'Independent project',exact:true})).toHaveCount(0);
-  await expect(delegate.getByLabel('TXT record value')).toHaveCount(0);
-  await delegate.context().close();
+  expect((await control(page,path+'/audit?action=domain.retired')).body.events).toHaveLength(0);
+  await expect(observer.getByRole('button',{name:'Independent project',exact:true})).toHaveCount(0);
+  await expect(observer.getByLabel('TXT record value')).toHaveCount(0);
+  await observer.context().close();
 
   const scratch=(await control(page,'/projects',{name:'Disappearing draft'})).body.id;
   await openOverview(peer,'Disappearing draft');
   await peer.getByLabel('Confirm this change').check();
   expect((await control(page,'/projects/'+scratch+'/draft/cancel',{})).status).toBe(204);
   await peer.getByRole('button',{name:'Release draft',exact:true}).click();
+  await expect(peer.getByRole('alert')).toBeVisible();
+  await peer.getByRole('button',{name:'Projects',exact:true}).click();
   await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   await expect(peer.getByRole('button',{name:'Disappearing draft',exact:true})).toHaveCount(0);
 
-  const delegatePeer=(await control(page,'/administrators/invite',{email:peerEmail,instance_admin:false,project_ids:[project]})).body.url;
-  await peer.goto(delegatePeer);
-  await peer.getByLabel('Current password',{exact:true}).fill(password);
-  await peer.getByRole('button',{name:'Confirm password'}).click();
-  await peer.getByRole('button',{name:'Accept administrator invitation'}).click();
-  await peer.getByRole('button',{name:'Independent project',exact:true}).click();
-  await expect(peer.getByRole('button',{name:'Permanently retire project'})).toBeVisible();
-  expect((await control(page,'/administrators/'+peerID+'/access',{operation:'remove_instance'})).status).toBe(204);
-  await peer.getByLabel('Confirm this change').check();
-  await peer.getByRole('button',{name:'Permanently retire project'}).click();
-  await expect(peer.getByRole('button',{name:'Permanently retire project'})).toHaveCount(0);
-  await expect(peer.getByRole('button',{name:'Administrators',exact:true})).toHaveCount(0);
-  await expect(peer.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible();
+  const projectAdmin=await browser.newPage();
+  projectAdmin.setDefaultTimeout(12_000);
+  const adminEmail='external-admin@example.test';
+  await expect(page.getByText('No active project administrator',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Issue first project admin invitation',exact:true}).click();
+  const issue=page.getByRole('dialog',{name:'Invite project administrator',exact:true});
+  await issue.getByLabel('Administrator email',{exact:true}).fill(adminEmail);
+  await issue.getByRole('button',{name:'Generate invitation links',exact:true}).click();
+  const handoff=page.getByRole('dialog',{name:'Project administrator invitation'});
+  const firstAdminLink=await handoff.getByLabel('Invitation link',{exact:true}).inputValue();
+  await handoff.getByRole('button',{name:'Done',exact:true}).click();
+  await claimProjectInvitation(projectAdmin,firstAdminLink,password,{admin:true});
+  await page.getByRole('button',{name:'Refresh domain status',exact:true}).click();
+  await expect(page.getByText('No active project administrator',{exact:true})).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'Open project admin',exact:true})).toHaveAttribute('href',external+'/admin');
+  expect(await projectAdmin.evaluate(async ()=>(await fetch('/api/console/projects')).status)).toBe(404);
 
   const member=await browser.newPage();
-  await accept(member,await invite(page),password);
+  await accept(member,await invite(projectAdmin),password);
   const login=rp+'/auth/login?project=external';
-  const client=await register(page,external,login,{name:'Independent website'});
-  await page.getByRole('button',{name:'Assign website',exact:true}).click();
-  await expect(page.getByRole('button',{name:'Remove access',exact:true})).toBeVisible();
+  const client=await register(projectAdmin,external,login,{name:'Independent website'});
+  await projectAdmin.getByRole('combobox',{name:'Member',exact:true}).selectOption({label:'owner@example.test'});
+  await projectAdmin.getByRole('button',{name:'Assign website',exact:true}).click();
+  await expect(projectAdmin.getByRole('button',{name:'Remove access',exact:true})).toBeVisible();
   await member.goto(login);
   await expect(member).toHaveURL(rp+'/');
   expect(await member.evaluate(async () =>
@@ -353,7 +327,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const oldTokens=(await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(external),{headers})).json());
   expect((await userinfo(external,oldTokens.access)).status).toBe(200);
   const oldCookie=(await member.context().cookies(external)).find(cookie=>cookie.name==='__Host-signstead-project');
-  const oldInvite=(await control(page,path+'/invite',{email:'pending-external@example.test'})).body.url;
+  const oldInvite=(await apiRequest(projectAdmin,projectAdminApi+'/invite',{email:'pending-external@example.test'})).body.url;
   const verifier=randomBytes(32).toString('base64url');
   const request=new URLSearchParams({
     client_id:client.client,redirect_uri:rp+'/auth/callback',response_type:'code',
@@ -371,37 +345,24 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect(txn).toBeTruthy();
 
   expect((await fixtureFetch(rp+'/fixture/restart',{method:'POST',headers})).status).toBe(200);
-  const issuing=await peer.context().newPage();
-  await issuing.goto(new URL('/console',peer.url()).href);
-  await openOverview(issuing,'Independent project');
-  await issuing.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
-  const latePost=await holdConsoleCall(issuing,base+path+'/clients','POST');
-  const neverDelivered=await observeCredential(issuing,'Client secret');
-  await clientFields(issuing,'Late pause delivery');
-  await issuing.getByRole('button',{name:'Register website',exact:true}).click();
+  await projectAdmin.bringToFront();
+  await projectAdmin.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
+  const latePost=await holdConsoleCall(projectAdmin,projectAdminApi+'/applications','POST');
+  const neverDelivered=await observeCredential(projectAdmin,'Client secret');
+  await clientFields(projectAdmin,'Late pause delivery');
+  await projectAdmin.getByRole('dialog',{name:'Add application',exact:true}).getByRole('button',{name:'Add application',exact:true}).click();
   expect((await latePost.captured).status).toBe(200);
-  await expect(issuing.getByRole('button',{name:'Discard delivery'})).toBeVisible();
-  const releasePause=await openClientDelivery(peer,'Concurrent pause delivery',holdConsoleResponse);
+  await expect(projectAdmin.getByRole('button',{name:'Discard delivery'})).toBeVisible();
   try {
-    await assertNoDeliveryKeepalive(peer);
-    await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
     await page.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
     await page.getByRole('button',{name:'Pause login domain'}).click();
     await expect(page.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
   } finally {
-    await releasePause();
+    await latePost.release();
   }
-  await expectUnlocked(peer);
-  await simulatedFocus(issuing);
-  await expect(issuing.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
-  const registration=issuing.getByRole('dialog',{name:'Register an application',exact:true});
-  await expect(issuing.getByRole('dialog')).toHaveCount(1);
-  await expect(registration).toBeVisible();
-  await latePost.release();
-  await registration.getByRole('button',{name:'Cancel',exact:true}).click();
-  await expectUnlocked(issuing);
+  await expect(projectAdmin.getByLabel('Client secret')).toHaveCount(0);
   await neverDelivered();
-  await expect(page.getByText('Websites to notify',{exact:true})).toBeVisible();
+  await expect(page.getByText('Applications to notify',{exact:true})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(external+'/login')).status).toBe(404);
   expect((await fixtureFetch(external+probe)).status).toBe(404);
@@ -422,11 +383,6 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await page.getByLabel('Probe response').fill(resumeProof);
   await page.getByRole('button',{name:'Confirm and resume'}).click();
   await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible();
-  await openOverview(issuing,'Independent project');
-  await expect(issuing.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible();
-  await expectUnlocked(issuing);
-  await neverDelivered();
-  await issuing.close();
   expect((await (await fixtureFetch(external+'/oauth/jwks')).json()).keys[0].kid).toBe(publishedKey);
   expect((await userinfo(external,oldTokens.access)).status).toBe(401);
   expect((await tokenExchange(external,client,oldCode,verifier)).status).toBe(400);
@@ -442,8 +398,8 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   expect(JSON.parse(await member.locator('body').innerText())).toEqual(identity);
   await member.context().close();
 
-  await openOverview(peer,'Independent project');
-  const releaseRetire=await openClientDelivery(peer,'Concurrent retire delivery',holdConsoleResponse);
+  await loginProjectAdmin(projectAdmin,external,adminEmail,password);
+  const releaseRetire=await openClientDelivery(projectAdmin,'Concurrent retire delivery',holdConsoleResponse);
   try {
     await page.getByLabel('Confirm this change').check();
     await page.getByRole('button',{name:'Permanently retire project'}).click();
@@ -451,7 +407,9 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   } finally {
     await releaseRetire();
   }
-  await expectUnlocked(peer);
+  await simulatedFocus(projectAdmin);
+  await expect(projectAdmin.getByLabel('Client secret')).toHaveCount(0);
+  await projectAdmin.context().close();
   expect((await reserve(page,rival,host)).status).toBe(409);
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
   expect((await fixtureFetch(secondary+discovery)).status).toBe(200);

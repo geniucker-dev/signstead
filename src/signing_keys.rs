@@ -237,7 +237,14 @@ async fn rotate(
         _ => return Err(Error::conflict("invalid_signing_key_state")),
     };
     if let Some(action) = action {
-        audit(&mut tx, Some(project), None, action, &kid.to_string()).await?;
+        audit(
+            &mut tx,
+            Some(project),
+            AuditActor::System,
+            action,
+            &kid.to_string(),
+        )
+        .await?;
     }
     let result = status(&mut tx, project).await?;
     tx.commit().await?;

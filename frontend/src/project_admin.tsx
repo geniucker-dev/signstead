@@ -1,0 +1,1576 @@
+import { useEffect, useRef, useState } from 'react';
+import { useI18n } from './i18n/context';
+import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
+import * as Label from '@radix-ui/react-label';
+import { AuditPanel } from './audit';
+import { SecretRotation, type SecretChange } from './secret_rotation';
+import { ResourceCard } from './mcp_resource';
+import { ApplicationEditor, ApplicationHeader, ClientEndpoints, RemoveApplication, type Application, type ApplicationRegister } from './applications';
+import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
+import {
+  AccountAvatar,
+  api,
+  ApiError,
+  type BadgeTone,
+  Callout,
+  CopyValueField,
+  EmptyState,
+  Field,
+  Form,
+  Icon,
+  type IconName,
+  init,
+
+  ModalDialog,
+  SegmentedControl,
+  SelectField,
+  StatusBadge,
+  Topbar,
+
+} from './shared';
+
+type Project = { id: string; name: string; host: string; issuer: string; state: 'active' | 'draft' | 'suspended' | 'retired' };
+type Role = 'member' | 'admin';
+type Member = { id: string; email: string; role: Role; disabled: boolean };
+type InviteStatus = 'pending' | 'accepted' | 'expired' | 'revoked' | 'replaced';
+type Invitation = { id: string; email: string; status: InviteStatus; role: Role; purpose: string; groups: string[]; expires_at: string };
+type InviteLink = { email: string; url: string; expires_at: string };
+type Grant = { client_id: string; user_id: string };
+type Group = { id: string; name: string; member_ids: string[] };
+type GroupGrant = { client_id: string; group_id: string };
+type AccessSource = Grant & { group_id: string | null };
+type Details = DeliverySession & {
+  current_account_id: string;
+  applications: Application[];
+  project: Project;
+  members: Member[];
+  invites: Invitation[];
+  grants: Grant[];
+  groups: Group[];
+  group_grants: GroupGrant[];
+  access: AccessSource[];
+  events: { actor: string | null; action: string; target: string; at: string }[];
+};
+type Credential =
+  | { links: InviteLink[] }
+  | { url: string; recovery?: boolean; revoke_passkeys?: boolean }
+  | {
+      id: string;
+      credential_id?: string;
+      secret: string;
+      kind?: 'website' | 'mcp-resource' | 'mcp-client';
+      token_endpoint_auth_method?: string;
+      previous_secret_expires_at?: string;
+    };
+type PendingDelivery = {
+  attempt: DeliveryAttempt;
+  session: DeliverySession;
+  project: Project;
+  target: string;
+  credential?: Credential;
+  groups?: string[];
+};
+type Section = 'overview' | 'members' | 'groups' | 'applications' | 'audit';
+
+const base = '/api/project';
+const path = base + '/admin';
+
+function stateTone(state: Project['state']): BadgeTone {
+  switch (state) {
+    case 'active':
+      return 'success';
+    case 'draft':
+    case 'suspended':
+      return 'warning';
+    case 'retired':
+      return 'neutral';
+  }
+}
+
+function inviteTone(status: InviteStatus): BadgeTone {
+  switch (status) {
+    case 'accepted':
+      return 'success';
+    case 'pending':
+      return 'warning';
+    case 'revoked':
+      return 'danger';
+    case 'expired':
+    case 'replaced':
+      return 'neutral';
+  }
+}
+
+export default function ProjectAdmin() {
+  const { t, formatDateTime, formatError, formatPlural } = useI18n();
+  const [details, setDetails] = useState<Details>();
+  const [error, setError] = useState<unknown>();
+  const [accessLost, setAccessLost] = useState(false);
+  const [section, setSection] = useState<Section>('overview');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [reauthenticate, setReauthenticate] = useState(false);
+  const [reauthenticated, setReauthenticated] = useState(false);
+  const [delivery, setDelivery] = useState<PendingDelivery>();
+  const deliveryInProgress = useRef<DeliveryAttempt | undefined>(undefined);
+  const deliverySequence = useRef(0);
+  const workspaceVersion = useRef(0);
+  const loadedSession = useRef<string | undefined>(undefined);
+  const [roleTarget, setRoleTarget] = useState<Member>();
+  const [inviteFormVersion, setInviteFormVersion] = useState(0);
+  const inviteRequest = useRef<{ fingerprint: string; id: string } | undefined>(undefined);
+  const [recoveryFormVersions, setRecoveryFormVersions] = useState<Record<string, number>>({});
+  const [groupFormVersion, setGroupFormVersion] = useState(0);
+  const [membersTab, setMembersTab] = useState<'members' | 'invites'>('members');
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [inviteDays, setInviteDays] = useState<'1' | '3' | '7' | '14' | '30'>('7');
+  const [memberAction, setMemberAction] = useState<{ id: string; kind: 'recover' | 'status' } | null>(
+    null,
+  );
+  const [inviteResendId, setInviteResendId] = useState<string | null>(null);
+  const [appDialog, setAppDialog] = useState<{ kind: 'add' } | { kind: 'edit' | 'delete'; application: Application }>();
+  const [resourceDialogOpen, setResourceDialogOpen] = useState(false);
+  const [applicationFilter, setApplicationFilter] = useState<'all' | Application['type']>('all');
+
+
+  const project = details?.project;
+  const listing = details;
+  const credential = delivery?.credential;
+  const activeAdminCount = details?.members.filter(member => member.role === 'admin' && !member.disabled).length;
+  const hasResourceApplications = details?.applications.some(application => application.type === 'resource');
+  const visibleApplications = details?.applications.filter(application => applicationFilter === 'all' || application.type === applicationFilter) ?? [];
+  const stateLabel = (state: Project['state']) => t(state === 'active' ? 'active2' : state === 'draft' ? 'draft' : state === 'suspended' ? 'paused' : 'retired');
+
+  function loseAccess() {
+    workspaceVersion.current++;
+    deliveryInProgress.current?.close();
+    setDetails(undefined);
+    setAccessLost(true);
+  }
+
+  async function load(notice?: ApiError) {
+    const version = ++workspaceVersion.current;
+    const isCurrent = () => version === workspaceVersion.current;
+    try {
+      const result = await api<Details>(path + '/workspace', undefined, { isCurrent });
+      if (!isCurrent()) return;
+      if (loadedSession.current && loadedSession.current !== result.current_session_id) {
+        loseAccess();
+        return;
+      }
+      loadedSession.current = result.current_session_id;
+      setDetails(result);
+      setError(notice);
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (err instanceof ApiError && [401, 403].includes(err.status)) {
+        if (loadedSession.current) loseAccess();
+        else location.replace(err.status === 401 ? '/login?next=/admin' : '/account');
+      } else setError(err);
+    }
+  }
+
+  useEffect(() => {
+    const auth = (event: Event) => {
+      const { base: scope, code } = (event as CustomEvent<{ base: string; code: string }>).detail;
+      if (scope !== base) return;
+      if (code === 'recent_login_required') {
+        setReauthenticate(true);
+        setReauthenticated(false);
+      } else if (loadedSession.current) loseAccess();
+    };
+    const refresh = () => { if (loadedSession.current && !document.hidden) void load(); };
+    window.addEventListener('signstead-auth', auth);
+    window.addEventListener('focus', refresh);
+    void init(base + '/csrf').then(() => load()).catch(setError);
+    return () => {
+      workspaceVersion.current++;
+      window.removeEventListener('signstead-auth', auth);
+      window.removeEventListener('focus', refresh);
+    };
+  }, []);
+
+  function closeDelivery() {
+    deliveryInProgress.current = undefined;
+    setDelivery(undefined);
+  }
+
+  function loseDelivery(err: unknown) {
+    closeDelivery();
+    setError(err);
+    void load();
+  }
+
+  async function changeProject<T = void>(action: string, body: unknown, method?: 'PATCH' | 'DELETE'): Promise<T> {
+    try {
+      const result = await api<T>(path + action, body, { method, deliverySession: details?.current_session_id });
+      setReauthenticated(false);
+      return result;
+    } finally {
+      // A self-demotion invalidates this session and navigates to the account page.
+      if (!(action === '/member/role' && (body as { id: string }).id === details?.current_account_id)) {
+        void load();
+      }
+    }
+  }
+
+  async function prepareDelivery(
+    proj: Project, target: string,
+    action: '/invite' | '/invite/resend' | '/recover' | '/secrets' | `/applications${string}`,
+    body: unknown, groups?: string[],
+  ) {
+    if (!details || deliveryInProgress.current) return;
+    const isCurrent = () => deliveryInProgress.current?.id === attempt.id;
+    const attempt: DeliveryAttempt = {
+      id: ++deliverySequence.current, isCurrent,
+      close: () => { if (isCurrent()) closeDelivery(); },
+    };
+    deliveryInProgress.current = attempt;
+    const session = { email: details.email, current_session_id: details.current_session_id };
+    const pending = { project: proj, target, groups, session, attempt };
+    setDelivery(pending);
+    try {
+      let cred = await api<Credential>(path + action, body, {
+        deliverySession: session.current_session_id, isCurrent,
+      });
+      if (!isCurrent()) return;
+      if ('secret' in cred && cred.credential_id) cred = { ...cred, id: cred.credential_id };
+      setDelivery({ ...pending, credential: cred });
+      setReauthenticated(false);
+      if (action === '/invite') {
+        inviteRequest.current = undefined;
+        setInviteFormVersion(version => version + 1);
+        setInviteModalOpen(false);
+      } else if (action === '/invite/resend') {
+        setInviteResendId(null);
+      } else if (action === '/recover') {
+        const key = proj.id + '/' + target;
+        setRecoveryFormVersions(versions => ({ ...versions, [key]: (versions[key] ?? 0) + 1 }));
+        setMemberAction(null);
+      }
+      void load();
+    } catch (err) {
+      if (!isCurrent()) return;
+      closeDelivery();
+      if (err instanceof ApiError && ['invite_status_changed', 'secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
+        void load(err);
+      }
+      throw err;
+    }
+  }
+
+  function registerApplication(project: Project): ApplicationRegister {
+    return (name, action, body) => body.client_type === 'native_public'
+      ? changeProject(action, body)
+      : prepareDelivery(project, name, action, body);
+  }
+
+  function changeSecret(proj: Project, target: string, body: SecretChange) {
+    return body.operation === 'revoke_previous'
+      ? changeProject('/secrets', body)
+      : prepareDelivery(proj, target, '/secrets', body);
+  }
+
+  function finishReauth() {
+    setReauthenticate(false);
+    setReauthenticated(true);
+  }
+
+  function renderModalReauth() {
+    return <>
+      {reauthenticate && <StepUpReauthCard base={base} sessionId={details?.current_session_id} inlineInModal onDone={finishReauth} />}
+      {reauthenticated && <ReauthenticatedNotice />}
+    </>;
+  }
+
+  const modalOpen = Boolean(inviteModalOpen || roleTarget || appDialog || resourceDialogOpen);
+  const navigation: { key: Section; label: string; icon: IconName }[] = [
+    { key: 'overview', label: t('overview'), icon: 'folder' },
+    { key: 'applications', label: t('applications'), icon: 'apps' },
+    { key: 'members', label: t('membersInvites'), icon: 'users' },
+    { key: 'groups', label: t('groups'), icon: 'layers' },
+    { key: 'audit', label: t('auditLog'), icon: 'audit' },
+  ];
+
+  if (accessLost || !details || !project) {
+    return <>
+      <Topbar homeHref="/account" />
+      <main className="portal-stage">
+        {accessLost ? (
+          <Callout tone="warning" title={t('projectAdminAccessChanged')}>
+            <p>{t('projectAdminAccessChangedHelp')}</p>
+            <a className="btn btn-secondary btn-sm" href="/account">{t('myApps')}</a>
+          </Callout>
+        ) : error ? <Callout tone="danger" role="alert">{formatError(error)}</Callout>
+          : <p role="status">{t('loading')}</p>}
+      </main>
+    </>;
+  }
+
+  return (
+    <>
+      <Topbar projectName={project.name} homeHref="/account" email={details.email}
+        mobileMenuOpen={menuOpen} onToggleMobileMenu={() => setMenuOpen(!menuOpen)} />
+      <div className="workspace">
+        {menuOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => setMenuOpen(false)} />}
+        <aside className={`sidebar${menuOpen ? ' is-open' : ''}`}>
+          <nav className="sidebar-nav" aria-label={t('projectAdminRole')}>
+            <div className="nav-section">
+              <a className="nav-item" href="/account">← {t('backToMyApps')}</a>
+              {navigation.map(item => (
+                <button key={item.key} type="button" className="nav-item" aria-current={section === item.key ? 'page' : undefined}
+                  onClick={() => { setSection(item.key); setMenuOpen(false); setReauthenticated(false); }}>
+                  <Icon name={item.icon} /> <span>{item.label}</span>
+                </button>
+              ))}
+              <a className="nav-item" href="/account/security?from=admin"><Icon name="lock" /> <span>{t('accountSecurity')}</span></a>
+            </div>
+          </nav>
+        </aside>
+        <main className="workspace-main">
+          {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
+          {!modalOpen && reauthenticate && <StepUpReauthCard base={base} sessionId={details?.current_session_id} onDone={finishReauth} onDismiss={() => setReauthenticate(false)} />}
+          {!modalOpen && reauthenticated && <ReauthenticatedNotice />}
+          {section === 'overview' && <>
+            <header className="page-header"><div className="page-header-copy"><h1>{project.name}</h1></div></header>
+            <div className="stat-grid">
+              {[
+                [t('applications'), details.applications.length],
+                [t('members'), details.members.length],
+                [t('projectAdminDirectory'), activeAdminCount],
+                [t('groups'), details.groups.length],
+              ].map(([label, count]) => <div className="stat-card" key={label}><span className="stat-label">{label}</span><strong className="stat-value">{count}</strong></div>)}
+            </div>
+            <section className="card"><div className="card-body">
+              <CopyValueField label={t('issuerURL')} value={project.issuer} />
+              <CopyValueField label={t('oidcDiscoveryURL2')} value={project.issuer + '/.well-known/openid-configuration'} />
+              <details className="surface-inset">
+                <summary>{t('renameProject')}</summary>
+                <Form submit={t('saveChanges')} action={fields => changeProject('/rename', { name: fields.name })}>
+                  <Field name="name" label={t('projectName')} initial={project.name} />
+                </Form>
+              </details>
+            </div></section>
+          </>}
+          {/* ---------- MEMBERS & INVITES ---------- */}
+          {section === 'members' && (
+            <>
+              <div className="page-header">
+                <div className="page-header-copy">
+                  <span className="page-eyebrow">
+                    <span>{project.name}</span>
+                    <span>·</span>
+                    <StatusBadge tone={stateTone(project.state)}>
+                      {stateLabel(project.state)}
+                    </StatusBadge>
+                  </span>
+                  <h1>{t('membersInvites')}</h1>
+                  <p className="page-subtitle">
+                    {t('manageProjectAccountsGeneratePrivateSingleUseInvitationLinksAnd')}
+                  </p>
+                </div>
+                {project.state === 'active' && (
+                  <div className="page-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setInviteModalOpen(true)}
+                    >
+                      <Icon name="plus" size={16} />
+                      {t('inviteMembers')}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {project.state !== 'active' && (
+                <Callout tone="warning">
+                  {t('projectSignInIsCurrentlyInactiveActivateTheProjectTo')}
+                </Callout>
+              )}
+
+              <div className="tabs-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={membersTab === 'members'}
+                  onClick={() => setMembersTab('members')}
+                >
+                  {t('members')}
+                  <span className="tab-count">{details.members.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className="tab-btn"
+                  aria-selected={membersTab === 'invites'}
+                  onClick={() => setMembersTab('invites')}
+                >
+                  {t('invitationHistory')}
+                  <span className="tab-count">{details.invites.length}</span>
+                </button>
+              </div>
+
+              {membersTab === 'members' ? (
+                <section className="card">
+                  {details.members.length > 0 ? (
+                    <ul className="item-list">
+                      {details.members.map(member => {
+                        const self = member.id === details.current_account_id;
+                        const lastAdmin = member.role === 'admin' && !member.disabled && activeAdminCount === 1;
+                        const memberGroups = details.groups.filter(g =>
+                          g.member_ids.includes(member.id),
+                        );
+                        const isRecovering =
+                          memberAction?.id === member.id && memberAction.kind === 'recover';
+                        const isStatusEditing =
+                          memberAction?.id === member.id && memberAction.kind === 'status';
+                        return (
+                          <li
+                            className="item-row"
+                            key={member.id}
+                            style={{ alignItems: 'flex-start' }}
+                          >
+                            <div className="item-row-main">
+                              <div className="item-row-title">
+                                <AccountAvatar />
+                                <span>{member.email}</span>
+                                <StatusBadge tone={member.role === 'admin' ? 'info' : 'neutral'} dot={false}>{t(member.role === 'admin' ? 'adminRole' : 'memberRole')}</StatusBadge>
+                                {self && <span className="tag">{t('youLabel')}</span>}
+                                {member.disabled ? (
+                                  <StatusBadge tone="danger">
+                                    {t('disabled2')}
+                                  </StatusBadge>
+                                ) : (
+                                  <StatusBadge tone="success">
+                                    {t('active2')}
+                                  </StatusBadge>
+                                )}
+                              </div>
+                              {lastAdmin && <p className="field-help">{t('lastProjectAdminHelp')}</p>}
+                              {memberGroups.length > 0 && (
+                                <div className="tag-list">
+                                  {memberGroups.map(group => (
+                                    <span className="tag" key={group.id}>
+                                      {group.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {project.state === 'active' && (
+                              <div className="btn-group">
+                                <button type="button" className="btn btn-secondary btn-sm" disabled={lastAdmin}
+                                  onClick={() => setRoleTarget(member)}>
+                                  {t(member.role === 'admin' ? 'changeToMember' : 'makeAdmin')}
+                                </button>
+                                {!self && !member.disabled && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    aria-expanded={isRecovering}
+                                    onClick={() =>
+                                      setMemberAction(
+                                        isRecovering
+                                          ? null
+                                          : { id: member.id, kind: 'recover' },
+                                      )
+                                    }
+                                  >
+                                    {t('recoverAccount')}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${
+                                    member.disabled ? 'btn-secondary' : 'btn-danger-outline'
+                                  }`}
+                                  disabled={self || lastAdmin}
+                                  aria-expanded={isStatusEditing}
+                                  onClick={() =>
+                                    setMemberAction(
+                                      isStatusEditing
+                                        ? null
+                                        : { id: member.id, kind: 'status' },
+                                    )
+                                  }
+                                >
+                                  {member.disabled
+                                    ? t('enableMember')
+                                    : t('disableMember')}
+                                </button>
+                              </div>
+                            )}
+
+                            {project.state === 'active' && isRecovering && !member.disabled && (
+                              <div className="row-action-panel">
+                                <p className="field-help">
+                                  {t('verifyTheMemberSIdentityBeforeGeneratingA30Minute')}
+                                </p>
+                                <Form
+                                  key={
+                                    recoveryFormVersions[project.id + '/' + member.email] ?? 0
+                                  }
+                                  variant="secondary"
+                                  size="sm"
+                                  submit={t('createRecoveryLink')}
+                                  extraActions={
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      onClick={() => setMemberAction(null)}
+                                    >
+                                      {t('cancel')}
+                                    </button>
+                                  }
+                                  action={fields =>
+                                    prepareDelivery(project, member.email, '/recover', {
+                                      user: member.id,
+                                      revoke_passkeys: fields.revocation === 'on',
+                                    })
+                                  }
+                                >
+                                  <label className="check-row">
+                                    <input type="checkbox" name="revocation" />
+                                    <span>
+                                      {t('revokeExistingPasskeysAndSessionsNow')}
+                                    </span>
+                                  </label>
+                                </Form>
+                              </div>
+                            )}
+
+                            {project.state === 'active' && isStatusEditing && (
+                              <div className="row-action-panel">
+                                <p className="field-help">
+                                  {member.disabled
+                                    ? t('restoresSignInAndExistingAssignmentsTheMemberMustSign')
+                                    : t('endsSignsteadSessionsPendingRequestsTiedToThisMemberAnd')}
+                                </p>
+                                <Form
+                                  key={String(member.disabled)}
+                                  variant={member.disabled ? 'primary' : 'danger'}
+                                  size="sm"
+                                  submit={
+                                    member.disabled
+                                      ? t('enableMember')
+                                      : t('disableMember')
+                                  }
+                                  extraActions={
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      onClick={() => setMemberAction(null)}
+                                    >
+                                      {t('cancel')}
+                                    </button>
+                                  }
+                                  action={async () => {
+                                    await changeProject('/member/status', {
+                                      id: member.id,
+                                      disabled: !member.disabled,
+                                    });
+                                    setMemberAction(null);
+                                  }}
+                                >
+                                  <label className="check-row">
+                                    <input type="checkbox" required />
+                                    <span>
+                                      {t('confirmMembershipChange')}
+                                    </span>
+                                  </label>
+                                </Form>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <EmptyState
+                      icon="users"
+                      title={t('noMembersYet')}
+                      description={t('inviteYourselfOrTeammatesToStartSigningInOnThis')}
+                      action={
+                        project.state === 'active' ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => setInviteModalOpen(true)}
+                          >
+                            <Icon name="plus" size={16} />
+                            {t('inviteYourFirstMember')}
+                          </button>
+                        ) : undefined
+                      }
+                    />
+                  )}
+                </section>
+              ) : (
+                <section className="card">
+                  {details.invites.length > 0 ? (
+                    <ul className="item-list">
+                      {details.invites.map(invite => {
+                        const statusLabels: Record<InviteStatus, string> = {
+                          pending: t('pending'),
+                          accepted: t('accepted'),
+                          expired: t('expired'),
+                          revoked: t('revoked'),
+                          replaced: t('replacedOrClosed'),
+                        };
+                        const canResend =
+                          project.state === 'active' &&
+                          !['bootstrap', 'emergency'].includes(invite.purpose) &&
+                          ['pending', 'expired', 'revoked'].includes(invite.status) &&
+                          !details.members.some(
+                            member => member.email === invite.email && member.disabled,
+                          );
+                        const isResending = inviteResendId === invite.id;
+                        return (
+                          <li
+                            className="item-row"
+                            key={invite.id}
+                            aria-label={invite.email + ' ' + statusLabels[invite.status]}
+                            style={{ alignItems: 'flex-start' }}
+                          >
+                            <div className="item-row-main">
+                              <div className="item-row-title">
+                                <span>{invite.email}</span>
+                                <StatusBadge tone={invite.role === 'admin' ? 'info' : 'neutral'} dot={false}>{t(invite.role === 'admin' ? 'adminRole' : 'memberRole')}</StatusBadge>
+                                <StatusBadge tone={inviteTone(invite.status)}>
+                                  {statusLabels[invite.status]}
+                                </StatusBadge>
+                              </div>
+                              <div className="item-row-meta">
+                                <span>
+                                  {t('expires')}{' '}
+                                  <time dateTime={invite.expires_at}>
+                                    {formatDateTime(invite.expires_at)}
+                                  </time>
+                                </span>
+                                {invite.groups.map(g => (
+                                  <span className="tag" key={g}>
+                                    {g}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            {project.state === 'active' && (
+                              <div className="btn-group">
+                                {invite.status === 'pending' && !['bootstrap', 'emergency'].includes(invite.purpose) && (
+                                  <Form
+                                    variant="danger-outline"
+                                    size="sm"
+                                    className="form-inline-action"
+                                    submit={t('revokeInvitation')}
+                                    action={() =>
+                                      changeProject('/invite/revoke', { id: invite.id })
+                                    }
+                                  />
+                                )}
+                                {canResend && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    aria-expanded={isResending}
+                                    onClick={() =>
+                                      setInviteResendId(isResending ? null : invite.id)
+                                    }
+                                  >
+                                    {t('replaceResend')}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {canResend && isResending && (
+                              <div className="row-action-panel">
+                                <Form
+                                  key={invite.status}
+                                  variant="secondary"
+                                  size="sm"
+                                  submit={t('resendInvitation')}
+                                  extraActions={
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      onClick={() => setInviteResendId(null)}
+                                    >
+                                      {t('cancel')}
+                                    </button>
+                                  }
+                                  action={() =>
+                                    prepareDelivery(
+                                      project,
+                                      invite.email,
+                                      '/invite/resend',
+                                      { id: invite.id, expected_status: invite.status },
+                                      invite.groups,
+                                    )
+                                  }
+                                >
+                                  <label className="check-row">
+                                    <input required type="checkbox" />
+                                    <span>{t('replaceTheOldLink')}</span>
+                                  </label>
+                                </Form>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <EmptyState
+                      icon="users"
+                      title={t('noInvitationsYet')}
+                      description={t('invitationLinksYouCreateWillAppearHereWithTheirLive')}
+                    />
+                  )}
+                </section>
+              )}
+
+              {/* Invite Members ModalDialog */}
+              <ModalDialog
+                open={inviteModalOpen}
+                onClose={() => setInviteModalOpen(false)}
+                title={t('inviteMembers')}
+                description={t('signsteadGeneratesPrivateSingleUseLinksForYouToCopy')}
+              >
+                <div className="form-stack">
+                  {renderModalReauth()}
+                  <Form
+                    key={inviteFormVersion}
+                    submit={t('generateInvitationLinks')}
+                  extraActions={
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setInviteModalOpen(false)}
+                    >
+                      {t('cancel')}
+                    </button>
+                  }
+                  action={fields => {
+                    const groups = details.groups.filter(
+                      group => fields['group-' + group.id] === 'on',
+                    );
+                    const emails = fields.email
+                      .split(/[\n,]/)
+                      .map(email => email.trim().toLowerCase())
+                      .filter(Boolean);
+                    const request = {
+                      emails,
+                      group_ids: groups.map(group => group.id),
+                      days: Number(fields.days),
+                      role: fields.role,
+                    };
+                    const fingerprint = JSON.stringify([project.id, request]);
+                    if (inviteRequest.current?.fingerprint !== fingerprint) {
+                      inviteRequest.current = { fingerprint, id: crypto.randomUUID() };
+                    }
+                    return prepareDelivery(
+                      project,
+                      emails.length === 1 ? emails[0] : t('multipleRecipients'),
+                      '/invite',
+                      { ...request, request_id: inviteRequest.current.id },
+                      groups.map(group => group.name),
+                    );
+                  }}
+                >
+                  <div className="field field-full">
+                    <div className="field-label-row">
+                      <Label.Root className="field-label" htmlFor="invite-emails">
+                        {t('memberEmailAddresses')}
+                      </Label.Root>
+                      <span className="field-optional">
+                        {t('upTo50OnePerLineOrCommaSeparated')}
+                      </span>
+                    </div>
+                    <textarea
+                      id="invite-emails"
+                      name="email"
+                      className="textarea"
+                      rows={3}
+                      required
+                      maxLength={13000}
+                      placeholder={details.email}
+                      aria-describedby="member-email-help"
+                    />
+                    <p id="member-email-help" className="field-help">
+                      {t('enterUpTo50EmailsOnePerLineOrSeparated')}
+                    </p>
+                  </div>
+
+                  <SelectField name="role" label={t('roleLabel')} defaultValue="member">
+                    <option value="member">{t('memberRole')}</option>
+                    <option value="admin">{t('projectAdminRole')}</option>
+                  </SelectField>
+                  <SegmentedControl
+                    name="days"
+                    label={t('linkValidity')}
+                    value={inviteDays}
+                    onChange={setInviteDays}
+                    options={[
+                      { value: '1', label: t('duration1Day') },
+                      { value: '3', label: t('duration3Days') },
+                      { value: '7', label: t('duration7Days') },
+                      { value: '14', label: t('duration14Days') },
+                      { value: '30', label: t('duration30Days') },
+                    ]}
+                  />
+
+                  {details.groups.length > 0 && (
+                    <div className="field field-full">
+                      <span className="field-label">
+                        {t('initialGroups')}{' '}
+                        <span className="field-optional">({t('optional')})</span>
+                      </span>
+                      <div className="chip-row">
+                        {details.groups.map(group => (
+                          <label className="check-row check-pill" key={group.id}>
+                            <input type="checkbox" name={'group-' + group.id} />
+                            <span>{group.name}</span>
+                          </label>
+                        ))}
+                      </div>
+                      </div>
+                    )}
+                  </Form>
+                </div>
+              </ModalDialog>
+            </>
+          )}
+
+          {/* ---------- GROUPS ---------- */}
+          {section === 'groups' && (
+            <>
+              <div className="page-header">
+                <div className="page-header-copy">
+                  <span className="page-eyebrow">
+                    <span>{project.name}</span>
+                    <span>·</span>
+                    <StatusBadge tone={stateTone(project.state)}>
+                      {stateLabel(project.state)}
+                    </StatusBadge>
+                  </span>
+                  <h1>{t('groups')}</h1>
+                  <p className="page-subtitle">
+                    {t('organizeMembersIntoGroupsToGrantApplicationAccessCleanlyAt')}
+                  </p>
+                </div>
+              </div>
+
+              {project.state === 'active' && (
+                <section className="card">
+                  <div className="card-body">
+                    <Form
+                      key={groupFormVersion}
+                      submitIcon="plus"
+                      submit={t('createGroup')}
+                      action={async fields => {
+                        await changeProject('/groups', { name: fields['group-name'] });
+                        setGroupFormVersion(v => v + 1);
+                      }}
+                    >
+                      <Field
+                        name="group-name"
+                        label={t('createAGroup')}
+                        placeholder={t('eGEngineeringOperations')}
+                      />
+                    </Form>
+                  </div>
+                </section>
+              )}
+
+              {!details.groups.length ? (
+                <section className="card">
+                  <EmptyState
+                    icon="layers"
+                    title={t('noGroupsYet')}
+                    description={t('createAGroupAboveToAssignApplicationsToMultipleMembers')}
+                  />
+                </section>
+              ) : (
+                details.groups.map(group => {
+                  const groupPath = '/groups/' + group.id;
+                  const groupMembers = details.members.filter(m =>
+                    group.member_ids.includes(m.id),
+                  );
+                  const available = details.members.filter(
+                    m => !group.member_ids.includes(m.id),
+                  );
+                  const assignedApps = details.applications
+                    .filter(c => c.type === 'oidc' &&
+                      details.group_grants.some(
+                        gg => gg.group_id === group.id && gg.client_id === c.oidc.id,
+                      ),
+                    )
+                    .map(c => c.name);
+
+                  return (
+                    <section className="card" aria-label={group.name} key={group.id}>
+                      <div className="card-header">
+                        <div className="card-header-copy">
+                          <div className="item-row-title">
+                            <h2>{group.name}</h2>
+                            <StatusBadge tone="neutral" dot={false}>
+                              {formatPlural(group.member_ids.length, { one: 'groupMembersOne', other: 'groupMembersOther' })}
+                            </StatusBadge>
+                          </div>
+                          {assignedApps.length > 0 && (
+                            <p className="card-description">
+                              {t('assignedTo')} {assignedApps.join(', ')}
+                            </p>
+                          )}
+                        </div>
+                        {project.state === 'active' && (
+                          <details className="disclosure">
+                            <summary>
+                              <span>{t('rename')}</span>
+                              <Icon name="chevron-down" size={16} />
+                            </summary>
+                            <div className="disclosure-body">
+                              <Form
+                                variant="secondary"
+                                size="sm"
+                                submit={t('renameGroup')}
+                                action={fields =>
+                                  changeProject(groupPath + '/rename', {
+                                    name: fields['name-' + group.id],
+                                  })
+                                }
+                              >
+                                <Field
+                                  key={group.name}
+                                  name={'name-' + group.id}
+                                  label={t('groupName')}
+                                  initial={group.name}
+                                />
+                              </Form>
+                            </div>
+                          </details>
+                        )}
+                      </div>
+
+                      <div className="card-body">
+                        <div>
+                          <h3
+                            style={{
+                              fontSize: '0.875rem',
+                              color: 'var(--ink-muted)',
+                              marginBottom: '0.5rem',
+                            }}
+                          >
+                            {t('groupMembers')}
+                          </h3>
+                          {!groupMembers.length ? (
+                            <p className="field-help">
+                              {t('noMembersInThisGroup')}
+                            </p>
+                          ) : (
+                            <ul className="item-list item-list-bordered">
+                              {groupMembers.map(member => (
+                                <li className="item-row item-row-compact" key={member.id}>
+                                  <span>{member.email}</span>
+                                  {project.state === 'active' && (
+                                    <Form
+                                      variant="ghost"
+                                      size="sm"
+                                      className="form-inline-action"
+                                      submit={t('removeMember')}
+                                      action={() =>
+                                        changeProject(groupPath + '/membership', {
+                                          user_id: member.id,
+                                          allow: false,
+                                        })
+                                      }
+                                    />
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        {project.state === 'active' && available.length > 0 && (
+                          <Form
+                            variant="secondary"
+                            submitIcon="plus"
+                            submit={t('addMember')}
+                            action={fields =>
+                              changeProject(groupPath + '/membership', {
+                                ...fields,
+                                allow: true,
+                              })
+                            }
+                          >
+                            <SelectField
+                              id={'group-member-' + group.id}
+                              name="user_id"
+                              label={t('addMemberToGroup')}
+                            >
+                              {available.map(member => (
+                                <option value={member.id} key={member.id}>
+                                  {member.email}
+                                </option>
+                              ))}
+                            </SelectField>
+                          </Form>
+                        )}
+
+                        {project.state === 'active' && (
+                          <details className="disclosure disclosure-danger">
+                            <summary>
+                              <span>{t('deleteGroup')}</span>
+                              <Icon name="chevron-down" size={16} />
+                            </summary>
+                            <div className="disclosure-body">
+                              <Form
+                                variant="danger"
+                                size="sm"
+                                submit={t('deleteGroup')}
+                                action={() => changeProject(groupPath + '/delete', {})}
+                              >
+                                <label className="check-row">
+                                  <input type="checkbox" required />
+                                  <span>
+                                    {t('deleteThisGroupRemoveItsWebsiteAssignmentsAndCancelPending')}
+                                  </span>
+                                </label>
+                              </Form>
+                            </div>
+                          </details>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })
+              )}
+            </>
+          )}
+
+          {section === 'applications' && (
+            <div className="form-stack">
+              <div className="page-header">
+                <div className="page-header-copy">
+                  <h1>{t('applications')}</h1>
+                </div>
+                {project.state === 'active' && (
+                  <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
+                    <Icon name="plus" size={16} /> {t('addApplication')}
+                  </button>
+                )}
+              </div>
+              {project.state !== 'active' && (
+                <Callout tone="warning">
+                  {t('projectSignInIsUnavailableSavedAssignmentsAreShownBelow')}
+                </Callout>
+              )}
+              {hasResourceApplications && (
+                <SegmentedControl label={t('applicationType')}
+                  value={applicationFilter} onChange={setApplicationFilter}
+                  options={[
+                    { value: 'all', label: t('all') },
+                    { value: 'oidc', label: t('webOIDC') },
+                    { value: 'resource', label: t('apiMCP') },
+                  ]} />
+              )}
+              {visibleApplications.length === 0 && (
+                <section className="card">
+                  <EmptyState icon="apps" title={t('noApplicationsToDisplay')} />
+                </section>
+              )}
+              {visibleApplications.map(application => {
+                const active = project.state === 'active';
+                const endpoint = `/applications/${application.id}`;
+                const actions = active && (
+                  <div className="btn-group">
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAppDialog({ kind: 'edit', application })}>
+                      {t('edit')}
+                    </button>
+                    <Form size="sm" variant={application.enabled ? 'danger-outline' : 'secondary'}
+                      className="form-inline-action"
+                      submit={application.enabled ? t('disable') : t('enable')}
+                      action={() => changeProject(endpoint, { revision: application.revision, enabled: !application.enabled }, 'PATCH')} />
+                  </div>
+                );
+                const remove = active && (
+                  <div className="application-danger">
+                    <button type="button" className="btn btn-danger-outline btn-sm"
+                      onClick={() => setAppDialog({ kind: 'delete', application })}>
+                      {t('deleteApplication')}
+                    </button>
+                  </div>
+                );
+                if (application.type === 'resource') {
+                  return (
+                    <ResourceCard key={application.id} application={application} issuer={project.issuer}
+                      members={details.members} groups={details.groups} active={active}
+                      actions={actions} remove={remove} modalReauth={renderModalReauth()}
+                      onModalOpenChange={setResourceDialogOpen} change={changeProject}
+                      changeSecret={(name, body) => changeSecret(project, name, body)}
+                      register={registerApplication(project)} />
+                  );
+                }
+                const client = application.oidc;
+                const directGrants = details.grants.filter(g => g.client_id === client.id);
+                const groupGrants = details.group_grants.filter(g => g.client_id === client.id);
+                const unassignedGroups = details.groups.filter(group => !groupGrants.some(grant => grant.group_id === group.id));
+                const unassignedMembers = details.members.filter(member => !directGrants.some(grant => grant.user_id === member.id));
+                return (
+                  <section className="card" key={application.id}>
+                    <ApplicationHeader application={application} actions={actions} />
+                    <div className="card-body">
+                      <ClientEndpoints id={client.id} issuer={project.issuer} redirectUris={client.redirect_uris} />
+                      <div className="tag-list">
+                        <StatusBadge tone="info" dot={false}>{client.token_auth_method}</StatusBadge>
+                        <StatusBadge tone={client.allow_no_pkce ? 'warning' : 'neutral'} dot={false}>
+                          {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}
+                        </StatusBadge>
+                        <StatusBadge tone="neutral" dot={false}>
+                          {client.consent_mode === 'explicit' ? t('askForConsent') : t('skipConsentFirstParty')}
+                        </StatusBadge>
+                      </div>
+                      {client.client_type === 'confidential_web' && (
+                        <SecretRotation object={client} kind="website" active={active}
+                          change={(name, body) => changeSecret(project, name, body)} />
+                      )}
+                      <div className="form-grid-2">
+                        {/* Group Assignments */}
+                        <div className="surface-inset">
+                          <h3 style={{ fontSize: '0.9rem' }}>
+                            {t('groupAssignments')}
+                          </h3>
+                          {groupGrants.length === 0 ? (
+                            <p className="field-help">
+                              {t('noGroupsAssigned')}
+                            </p>
+                          ) : (
+                            <ul className="item-list item-list-bordered">
+                              {groupGrants.map(grant => (
+                                <li
+                                  className="item-row item-row-compact"
+                                  key={grant.group_id}
+                                >
+                                  <span>
+                                    {
+                                      details.groups.find(g => g.id === grant.group_id)
+                                        ?.name
+                                    }
+                                  </span>
+                                  {project.state === 'active' && (
+                                    <Form
+                                      variant="ghost"
+                                      size="sm"
+                                      className="form-inline-action"
+                                      submit={t('removeGroupAccess')}
+                                      action={() =>
+                                        changeProject(
+                                          '/groups/' + grant.group_id + '/grant',
+                                          { client_id: client.id, allow: false },
+                                        )
+                                      }
+                                    />
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          {project.state === 'active' && unassignedGroups.length > 0 && (
+                            <Form
+                              variant="secondary"
+                              size="sm"
+                              submit={t('assignGroup')}
+                              action={fields =>
+                                changeProject('/groups/' + fields.group_id + '/grant', {
+                                  client_id: client.id,
+                                  allow: true,
+                                })
+                              }
+                            >
+                              <SelectField
+                                id={'website-group-' + client.id}
+                                name="group_id"
+                                label={t('group')}
+                                compact
+                              >
+                                {unassignedGroups.map(group => (
+                                  <option key={group.id} value={group.id}>
+                                    {group.name}
+                                  </option>
+                                ))}
+                              </SelectField>
+                            </Form>
+                          )}
+                        </div>
+
+                        {/* Direct Member Access */}
+                        <div className="surface-inset">
+                          <h3 style={{ fontSize: '0.9rem' }}>
+                            {t('directMemberAccess')}
+                          </h3>
+                          {directGrants.length === 0 ? (
+                            <p className="field-help">
+                              {t('noDirectMemberGrants')}
+                            </p>
+                          ) : (
+                            <ul className="item-list item-list-bordered">
+                              {directGrants.map(grant => (
+                                <li
+                                  className="item-row item-row-compact"
+                                  key={grant.user_id}
+                                >
+                                  <span style={{ fontSize: 'var(--text-sm)' }}>
+                                    {
+                                      details.members.find(m => m.id === grant.user_id)
+                                        ?.email
+                                    }
+                                  </span>
+                                  {project.state === 'active' && (
+                                    <Form
+                                      variant="ghost"
+                                      size="sm"
+                                      className="form-inline-action"
+                                      submit={t('removeAccess')}
+                                      action={() =>
+                                        changeProject('/grant', { ...grant, allow: false })
+                                      }
+                                    />
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          {project.state === 'active' && unassignedMembers.length > 0 && (
+                            <Form
+                              variant="secondary"
+                              size="sm"
+                              submit={t('assignWebsite')}
+                              action={fields =>
+                                changeProject('/grant', {
+                                  ...fields,
+                                  client_id: client.id,
+                                  allow: true,
+                                })
+                              }
+                            >
+                              <SelectField
+                                id={'member-' + client.id}
+                                name="user_id"
+                                label={t('member')}
+                                compact
+                              >
+                                {unassignedMembers.map(member => (
+                                  <option key={member.id} value={member.id}>
+                                    {member.email}
+                                  </option>
+                                ))}
+                              </SelectField>
+                            </Form>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Effective Configured Access */}
+                      {(details.groups.length > 0 ||
+                        details.access.some(s => s.client_id === client.id)) && (
+                        <div>
+                          <h3
+                            style={{
+                              fontSize: '0.875rem',
+                              color: 'var(--ink-muted)',
+                              marginBottom: '0.5rem',
+                            }}
+                          >
+                            {t('effectiveConfiguredAccess')}
+                          </h3>
+                          <div className="tag-list">
+                            {details.members.map(member => {
+                              const sources = details.access.filter(
+                                s => s.client_id === client.id && s.user_id === member.id,
+                              );
+                              if (!sources.length) return null;
+                              const sourceText = sources
+                                .map(s =>
+                                  s.group_id
+                                    ? t('group') +
+                                      ' ' +
+                                      details.groups.find(g => g.id === s.group_id)?.name
+                                    : t('direct'),
+                                )
+                                .join(' · ');
+                              return (
+                                <span
+                                  key={member.id}
+                                  className={`tag${member.disabled ? ' tag-danger' : ''}`}
+                                >
+                                  {member.email} · {sourceText}
+                                  {member.disabled
+                                    ? ` · ${t('unavailableMemberDisabled')}`
+                                    : ''}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {application.connections.length > 0 && (
+                        <div className="surface-inset">
+                          <h3>{t('savedAuthorizations')}</h3>
+                          <ul className="item-list">
+                            {application.connections.map(connection => (
+                              <li className="item-row" key={connection.user_id}>
+                                <div className="item-row-main">
+                                  <strong>{connection.member}</strong>
+                                  <p>{connection.scopes.join(' · ')}</p>
+                                </div>
+                                {active && <Form size="sm" variant="danger-outline" submit={t('disconnect')}
+                                  action={() => changeProject(endpoint + '/disconnect', { id: connection.user_id })} />}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {remove}
+                    </div>
+                  </section>
+                );
+              })}
+              {appDialog?.kind === 'delete' ? (
+                <RemoveApplication name={appDialog.application.name}
+                  close={() => setAppDialog(undefined)} reauth={renderModalReauth()}
+                  remove={() => changeProject('/applications/' + appDialog.application.id, { revision: appDialog.application.revision }, 'DELETE')} />
+              ) : appDialog && (
+                <ApplicationEditor application={appDialog.kind === 'edit' ? appDialog.application : undefined}
+                  close={() => setAppDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
+                  register={registerApplication(project)} />
+              )}
+            </div>
+          )}
+
+          {/* ---------- AUDIT LOG ---------- */}
+          {section === 'audit' && (
+            <>
+              <div className="page-header">
+                <div className="page-header-copy">
+                  <span className="page-eyebrow">
+                    <span>{project.name}</span>
+                    <span>·</span>
+                    <StatusBadge tone={stateTone(project.state)}>
+                      {stateLabel(project.state)}
+                    </StatusBadge>
+                  </span>
+                  <h1>{t('auditLog')}</h1>
+                  <p className="page-subtitle">
+                    {t('filterSecuritySensitiveProjectEventsByPrefixOutcomeUTCRange')}
+                  </p>
+                </div>
+              </div>
+              <AuditPanel key={project.id} path={path + '/audit'} />
+            </>
+          )}
+
+        </main>
+      </div>
+      <ModalDialog open={Boolean(roleTarget)} onClose={() => setRoleTarget(undefined)}
+        title={t(roleTarget?.role === 'admin' ? 'changeToMember' : 'makeAdmin')}>
+        {roleTarget && <>
+          {renderModalReauth()}
+          <p>{roleTarget.email}</p>
+          {roleTarget.id === details.current_account_id && <Callout tone="warning">{t('selfDemotionWarning')}</Callout>}
+          <Form
+            submit={t(roleTarget.role === 'admin' ? 'changeToMember' : 'makeAdmin')}
+            extraActions={
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setRoleTarget(undefined)}
+              >
+                {t('cancel')}
+              </button>
+            }
+            action={async () => {
+              await changeProject('/member/role', {
+                id: roleTarget.id, role: roleTarget.role === 'admin' ? 'member' : 'admin', expected_role: roleTarget.role,
+              });
+              setRoleTarget(undefined);
+              if (roleTarget.id === details.current_account_id) location.assign('/account');
+            }}
+          />
+        </>}
+      </ModalDialog>
+      {/* ======================== REVIEWED ONE-TIME DELIVERY MODAL ======================== */}
+      {listing &&
+        delivery?.session.current_session_id === listing.current_session_id &&
+        project?.state === 'active' &&
+        project.id === delivery.project.id && (
+          <ReviewedDelivery
+            key={delivery.attempt.id}
+            path={path + '/delivery-status'}
+            session={delivery.session}
+            attempt={delivery.attempt}
+            issued={Boolean(credential)}
+            requiresActive
+            title={
+              !credential
+                ? ''
+                : 'links' in credential
+                  ? t('memberInvitation')
+                  : 'url' in credential
+                    ? credential.recovery
+                      ? t('memberPasswordRecovery')
+                      : t('memberInvitation')
+                    : credential.kind === 'mcp-resource'
+                      ? t('resourceIntrospectionCredentials')
+                      : credential.kind === 'mcp-client'
+                        ? t('mcpClientCredentials')
+                        : t('clientCredentials')
+            }
+            close={delivery.attempt.close}
+            lose={loseDelivery}
+          >
+            {credential && (
+              <>
+                <div className="surface-inset">
+                  <div className="kv-grid">
+                    <div className="kv-item">
+                      <span className="kv-label">{t('project')}</span>
+                      <strong className="kv-value">{delivery.project.name}</strong>
+                    </div>
+                    <div className="kv-item">
+                      <span className="kv-label">{t('loginDomain')}</span>
+                      <span className="kv-value mono" style={{ fontSize: '0.84rem' }}>
+                        {delivery.project.host}
+                      </span>
+                    </div>
+                    <div
+                      className="kv-item"
+                      style={
+                        'url' in credential || 'links' in credential
+                          ? { gridColumn: '1 / -1' }
+                          : undefined
+                      }
+                    >
+                      <span className="kv-label">
+                        {'url' in credential || 'links' in credential
+                          ? t('recipient')
+                          : credential.kind && credential.kind !== 'website'
+                            ? t('registration')
+                            : t('website')}
+                      </span>
+                      <strong className="kv-value">{delivery.target}</strong>
+                    </div>
+                    {'url' in credential && credential.recovery && (
+                      <div className="kv-item">
+                        <span className="kv-label">{t('recoveryMode')}</span>
+                        <span className="kv-value">
+                          {credential.revoke_passkeys
+                            ? t('existingPasskeysAndSessionsWereRevokedImmediately')
+                            : t('existingPasskeysWereKeptSessionsWillEndWhenThePassword')}
+                        </span>
+                      </div>
+                    )}
+                    {delivery.groups && delivery.groups.length > 0 && (
+                      <div className="kv-item">
+                        <span className="kv-label">{t('initialGroups')}</span>
+                        <div className="tag-list">
+                          {delivery.groups.map(g => (
+                            <span className="tag" key={g}>
+                              {g}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {'id' in credential && (
+                      <div className="kv-item">
+                        <span className="kv-label">
+                          {credential.kind === 'mcp-resource'
+                            ? t('resourceID')
+                            : t('clientID')}
+                        </span>
+                        <code className="kv-value">{credential.id}</code>
+                      </div>
+                    )}
+                    {'id' in credential && credential.token_endpoint_auth_method && (
+                      <div className="kv-item">
+                        <span className="kv-label">
+                          {t('tokenAuthenticationMethod')}
+                        </span>
+                        <code
+                          className="kv-value"
+                          data-token-authentication={credential.token_endpoint_auth_method}
+                        >
+                          {credential.token_endpoint_auth_method}
+                        </code>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {'links' in credential ? (
+                  <div className="form-stack">
+                    <p className="field-help">
+                      {t('sendEachSingleUseLinkPrivatelyToItsIntendedRecipient')}
+                    </p>
+                    {credential.links.map(link => (
+                      <CopyValueField
+                        key={link.email}
+                        label={
+                          credential.links.length === 1
+                            ? t('invitationLink')
+                            : `${t('invitationLinkFor')} ${link.email}`
+                        }
+                        value={link.url}
+                        help={`${t('expires')} ${formatDateTime(link.expires_at)}`}
+                      />
+                    ))}
+                  </div>
+                ) : 'url' in credential ? (
+                  <CopyValueField
+                    label={
+                      credential.recovery
+                        ? t('recoveryLink')
+                        : t('invitationLink')
+                    }
+                    value={credential.url}
+                    help={
+                      credential.recovery
+                        ? t('sendThisSingleUseLinkPrivatelyItExpiresIn30')
+                        : t('sendThisSingleUseLinkPrivatelyItExpiresInSeven')
+                    }
+                  />
+                ) : (
+                  <>
+                    {credential.previous_secret_expires_at && (
+                      <Callout tone="info">
+                        {t('previousSecretExpires')}{' '}
+                        <time dateTime={credential.previous_secret_expires_at}>
+                          {formatDateTime(credential.previous_secret_expires_at, { dateStyle: 'medium', timeStyle: 'long' },
+                          )}
+                        </time>
+                      </Callout>
+                    )}
+                    <CopyValueField
+                      label={
+                        credential.kind === 'mcp-resource'
+                          ? t('resourceSecret')
+                          : credential.kind === 'mcp-client'
+                            ? t('mcpClientSecret')
+                            : t('clientSecret')
+                      }
+                      value={credential.secret}
+                      help={t('copyThisSecretNowItIsShownOnce')}
+                    />
+                  </>
+                )}
+              </>
+            )}
+          </ReviewedDelivery>
+        )}
+    </>
+  );
+}

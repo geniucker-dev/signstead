@@ -1,6 +1,9 @@
+import {liveShots} from './live-shots.mjs';
+import {exerciseDelegation} from './delegation.mjs';
+import {apiRequest,claimProjectInvitation,checkedRequest,openInstanceProject} from './console-ui.mjs';
 import {expect,test} from '@playwright/test';
 import {randomUUID} from 'node:crypto';
-import {admin,external,externalAlternate,primary,rp,fixtureFetch} from './network.mjs';
+import {admin,external,externalAlternate,primary,secondary,rp,fixtureFetch} from './network.mjs';
 
 const operatorEmail='domain-operator@example.test';
 const password='Synthetic operator binding password';
@@ -25,7 +28,10 @@ async function confirmation(page,path) {
 }
 
 test('instance operators can bind their own login domains without proving independent ones',async({page,browser})=>{
-  test.setTimeout(90_000);
+  test.setTimeout(230_000);
+  page.setDefaultTimeout(15_000);
+  const captures=liveShots(process.env.SIGNSTEAD_TEST_LIVE_SHOTS);
+  captures.observe(page);
   await page.goto(admin+'/console/claim');
   await expect(page.getByRole('heading',{name:'Create your administrator account'})).toBeVisible();
   const token=new URLSearchParams(new URL(process.env.SIGNSTEAD_TEST_CLAIM).hash.slice(1)).get('token');
@@ -92,22 +98,7 @@ test('instance operators can bind their own login domains without proving indepe
 
   const draft='/projects/'+(await control(page,'/projects',{name:'Install draft',host:host(primary)})).body.id;
   const proposed=await confirmation(page,draft);
-  const link=(await control(page,'/administrators/invite',{
-    email:'domain-delegate@example.test',instance_admin:false,project_ids:[draft.split('/').at(-1)]
-  })).body.url;
-  const delegate=await browser.newPage();
-  try {
-    await delegate.goto(link);
-    await delegate.getByLabel('New password',{exact:true}).fill(password);
-    await delegate.getByLabel('Confirm password',{exact:true}).fill(password);
-    await delegate.getByRole('button',{name:'Accept administrator invitation'}).click();
-    await expect(delegate.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-    expect((await control(delegate,draft+'/domain/bind',proposed)).status).toBe(403);
-    expect((await control(delegate,'/projects/bind',create)).status).toBe(403);
-    expect((await control(delegate,draft+'/domain/proposal',{name:'Updated installation draft',host:host(primary)})).status).toBe(204);
-  } finally {
-    await delegate.context().close();
-  }
+  await control(page,draft+'/domain/proposal',{name:'Updated installation draft',host:host(primary)});
   expect((await control(page,draft+'/domain/bind',proposed)).status).toBe(409);
   expect((await control(page,draft+'/domain/bind',await confirmation(page,draft))).status).toBe(204);
   expect((await (await fixtureFetch(primary+discovery)).json()).issuer).toBe(primary);
@@ -175,20 +166,28 @@ test('instance operators can bind their own login domains without proving indepe
   expect((await control(page,'/projects/bind',create)).body.error).toBe('recent_login_required');
 
   await page.goto(admin+'/console');
-  await page.getByRole('button',{name:'Expiring external draft'}).click();
-  await page.getByRole('button',{name:/^Applications/}).click();
-  await page.getByRole('button',{name:'Register application'}).first().click();
-  const appDialog=page.getByRole('dialog',{name:'Register an application'});
-  await appDialog.getByLabel('Website name').fill('Step-up Modal App');
-  await appDialog.getByLabel('Exact HTTPS callback URL').fill('https://website.signstead.test/oidc/callback');
-  await appDialog.getByLabel('Website login URL').fill('https://website.signstead.test/login');
-  await appDialog.getByRole('checkbox').check();
-  await appDialog.getByRole('button',{name:'Register website',exact:true}).click();
-  await expect(appDialog.getByLabel('Current password')).toBeVisible();
-  await expect(appDialog.getByLabel('Website name')).toHaveValue('Step-up Modal App');
-  await appDialog.getByLabel('Current password').fill(password);
-  await appDialog.getByRole('button',{name:'Confirm password',exact:true}).click();
-  await expect(appDialog.getByText('Identity confirmed. Retry the change.')).toBeVisible();
-  await appDialog.getByRole('button',{name:'Register website',exact:true}).click();
-  await expect(page.getByRole('dialog',{name:'Client credentials'})).toBeVisible();
+  const missingAdmin=await apiRequest(page,'/api/console'+expired+'/admin-invites',{
+    email:'binding-admin@example.test',request_id:randomUUID(),
+  });
+  expect(missingAdmin.body.error).toBe('recent_login_required');
+  const {users}=await checkedRequest(page,'/api/console/administrators');
+  await checkedRequest(page,'/api/console/reauthenticate',{account_id:users[0].id,password});
+  await openInstanceProject(page,'Expiring external draft');
+  await expect(page.getByText('No active project administrator',{exact:true})).toBeVisible();
+  const {url}=await checkedRequest(page,'/api/console'+expired+'/admin-invites',{
+    email:'binding-admin@example.test',request_id:randomUUID(),
+  });
+  const delegate=await browser.newPage();
+  await claimProjectInvitation(delegate,url,password,{admin:true});
+  expect(await delegate.evaluate(async()=> (await fetch('/api/console/projects')).status)).toBe(404);
+  await page.getByRole('button',{name:'Refresh domain status',exact:true}).click();
+  await expect(page.getByRole('link',{name:'Open project admin',exact:true})).toHaveAttribute('href','https://'+expiredHost+'/admin');
+  const ageRecords=statement=>{
+    const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-XqAt','-v','ON_ERROR_STOP=1','-c',statement]);
+    expect(result.exitCode,result.stderr.toString()).toBe(0);
+  };
+  await exerciseDelegation({operator:page,browser,operatorEmail,consolePassword:password,ageRecords,
+    shot:captures.shot,observe:captures.observe});
+  captures.check();
+
 });

@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
@@ -24,28 +24,9 @@ delete restoreEnv.DATABASE_URL_FILE;
 const runtime=['bootstrap','console_sessions','console_recoveries','project_sessions','project_recoveries',
   'passkey_ceremonies','authorizations','authorization_codes','access_tokens','mcp_requests','mcp_grants',
   'mcp_codes','mcp_tokens','mcp_refresh_families','mcp_refresh_tokens'];
-const durable=['console_users','project_admins','projects','signing_keys','kek_policy','kek_versions','project_users',
+const durable=['console_users','projects','signing_keys','kek_policy','kek_versions','project_users',
   'passkeys','clients','website_grants','project_groups','group_members','website_group_grants','invite_groups',
-  'console_invite_projects','member_invite_batches','mcp_resources','mcp_clients','mcp_scopes','mcp_client_scopes','mcp_user_scopes','mcp_group_scopes'];
-
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    let options;
-    if(body!==undefined){
-      const prefix=path.startsWith('/api/console')?'/api/console':'/api/project';
-      const {csrf}=await (await fetch(prefix+'/csrf')).json();
-      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
-    }
-    const result=await fetch(path,options);
-    return {status:result.status,body:result.status===204?null:await result.json()};
-  },{path,body});
-}
-
-async function ok(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
-  return result.body;
-}
+  'member_invite_batches','mcp_resources','mcp_clients','mcp_scopes','mcp_client_scopes','mcp_user_scopes','mcp_group_scopes'];
 
 async function fixture(path,body) {
   return fixtureFetch(rp+path,{method:'POST',headers:fixtureHeaders,body:body===undefined?undefined:JSON.stringify(body)});
@@ -130,7 +111,8 @@ async function enroll(page,name) {
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',
     hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
-  await page.getByRole('link',{name:'Account security',exact:true}).click();
+  if (new URL(page.url()).origin===admin) await page.goto(admin+'/console/security');
+  else await page.getByRole('link',{name:'Account security',exact:true}).click();
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
   await expect(page.getByText(name,{exact:true})).toBeVisible();
@@ -180,46 +162,36 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   const adminRecovery=reset.out;
   await ok(page,'/api/console/login',{email:administrator,password});
   await page.goto(admin+'/console');
-  await createDraft(page,'Restore drill',new URL(primary).hostname);
-  await openExternalCheck(page);
-  const probe=await fixtureFetch(primary+'/.well-known/signstead-domain-verify');
-  await page.getByLabel('Probe response').fill(await probe.text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  const project=(await ok(page,consolePath)).projects[0];
-  const path=consolePath+'/'+project.id;
+  const projectAdmin=await browser.newPage();
+  await createActiveProject(page,'Restore drill',primary,{password,administrator:projectAdmin});
+  const path=projectAdminApi;
   const adminId=(await ok(page,'/api/console/administrators')).users[0].id;
-  await ok(page,path+'/groups',{name:'Restored members'});
-  const group=(await ok(page,path)).groups[0].id;
-  const memberLink=(await ok(page,path+'/invite',{email:memberEmail,groups:[group]})).url;
-  const pendingMember=(await ok(page,path+'/invite',{email:'pending-member@example.test',groups:[group]})).url;
-  await ok(page,path+'/invite',{email:'expired-member@example.test'});
-  const pendingAdmin=(await ok(page,'/api/console/administrators/invite',{
-    email:'pending-admin@example.test',instance_admin:false,project_ids:[project.id],
-  })).url;
-  await ok(page,'/api/console/administrators/invite',{
-    email:'expired-admin@example.test',instance_admin:false,project_ids:[project.id],
-  });
-  const acceptedAdmin=(await ok(page,'/api/console/administrators/invite',{
-    email:'delegated-admin@example.test',instance_admin:false,project_ids:[project.id],
-  })).url;
-  const website=await ok(page,path+'/clients',{name:'Restore test website',redirect_uri:callback,login_uri:websiteLogin,trusted:true});
-  const resource=await ok(page,path+'/mcp/resources',{name:'Restore sample resource',uri:resourceURI,
+  await ok(projectAdmin,path+'/groups',{name:'Restored members'});
+  const group=(await ok(projectAdmin,path+'/workspace')).groups[0].id;
+  const memberLink=(await ok(projectAdmin,path+'/invite',{email:memberEmail,group_ids:[group]})).url;
+  const pendingMember=(await ok(projectAdmin,path+'/invite',{email:'pending-member@example.test',group_ids:[group]})).url;
+  await ok(projectAdmin,path+'/invite',{email:'expired-member@example.test'});
+  const pendingAdmin=(await ok(page,'/api/console/administrators/invite',{email:'pending-admin@example.test'})).url;
+  await ok(page,'/api/console/administrators/invite',{email:'expired-admin@example.test'});
+  const acceptedAdmin=(await ok(projectAdmin,path+'/invite',{email:'second-project-admin@example.test',role:'admin'})).url;
+  const website=await createWebsite(projectAdmin,{name:'Restore test website',redirect_uri:callback,login_uri:websiteLogin,trusted:true});
+  const resource=await createResource(projectAdmin,{name:'Restore sample resource',uri:resourceURI,
     scopes:[{scope:'sample.read',description:'Read synthetic sample'}]});
-  const clientInput={resource:resource.id,redirect_uri:clientCallback,scopes:['sample.read'],allow_offline:true};
-  const client=await ok(page,path+'/mcp/clients',{...clientInput,name:'Restore sample client'});
-  const pendingClient=await ok(page,path+'/mcp/clients',{...clientInput,name:'Unredeemed sample client'});
+  const clientInput={redirect_uri:clientCallback,scopes:['sample.read'],allow_offline:true};
+  const client=await createMcpClient(projectAdmin,resource,{...clientInput,name:'Restore sample client'});
+  const pendingClient=await createMcpClient(projectAdmin,resource,{...clientInput,name:'Unredeemed sample client'});
 
   const member=await browser.newPage();
   const guest=await browser.newPage();
   member.setDefaultTimeout(12_000);
   guest.setDefaultTimeout(12_000);
   try {
-    await guest.goto(acceptedAdmin);
-    await guest.getByLabel('New password',{exact:true}).fill(password);
-    await guest.getByLabel('Confirm password',{exact:true}).fill(password);
-    await guest.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
-    await expect(guest.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await claimProjectInvitation(guest,acceptedAdmin,password,{admin:true});
+    const project=(await ok(page,consolePath)).projects[0];
+    expect(project.active_admin_count).toBe(2);
+    await guest.getByRole('link',{name:/My apps/}).click();
+    await guest.getByRole('button',{name:'Sign out',exact:true}).click();
+    await expect(guest).toHaveURL(primary+'/login');
     await member.goto(memberLink);
     await member.getByLabel('New password',{exact:true}).fill(password);
     await member.getByLabel('Confirm password',{exact:true}).fill(password);
@@ -227,10 +199,10 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
     await expect(member).toHaveURL(primary+'/account');
     const account=await ok(member,'/api/project/account');
     await enroll(member,'Member recovery device');
-    await ok(page,path+'/grant',{client_id:website.id,user_id:account.id,allow:true});
-    await ok(page,path+'/groups/'+group+'/grant',{client_id:website.id,allow:true});
-    await ok(page,path+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:account.id,allow:true});
-    const memberRecovery=(await ok(page,path+'/recover',{user:account.id})).url;
+    await ok(projectAdmin,path+'/grant',{client_id:website.id,user_id:account.id,allow:true});
+    await ok(projectAdmin,path+'/groups/'+group+'/grant',{client_id:website.id,allow:true});
+    await ok(projectAdmin,path+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:account.id,allow:true});
+    const memberRecovery=(await ok(projectAdmin,path+'/recover',{user:account.id})).url;
 
     for(const [target,endpoint,link] of [
       [page,'/api/console/admin-invite',pendingAdmin],[page,'/api/console/recovery/preview',adminRecovery],
@@ -347,6 +319,7 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
 
     expect((await fixture('/fixture/start-restored')).status).toBe(200);
     expect((await api(page,consolePath)).status).toBe(401);
+    expect((await api(projectAdmin,path+'/workspace')).status).toBe(401);
     await member.goto(primary+'/login');
     expect((await api(member,'/api/project/account')).status).toBe(401);
     expect((await api(member,'/api/project/passkeys/assert/finish',{id:ceremony.id,credential:assertion})).body.error).toBe('passkey_invalid');

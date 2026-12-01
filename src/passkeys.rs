@@ -100,6 +100,13 @@ impl Scope {
         security::cookie(headers, self.cookie_name()).map(|value| digest(&value))
     }
 
+    fn audit_actor(&self, user_id: Uuid) -> AuditActor {
+        match self {
+            Self::Console => AuditActor::Instance(user_id),
+            Self::Project(project) => AuditActor::project(project.id, user_id),
+        }
+    }
+
     async fn actor(
         &self,
         tx: &mut Tx<'_>,
@@ -400,7 +407,7 @@ async fn register_finish(
     audit(
         &mut tx,
         scope.project(),
-        Some(user),
+        scope.audit_actor(user),
         "passkey.registered",
         &id.to_string(),
     )
@@ -611,7 +618,7 @@ async fn assert_finish(
     audit(
         &mut tx,
         scope.project(),
-        Some(user),
+        scope.audit_actor(user),
         if reauthenticate {
             "passkey.reauthenticated"
         } else {
@@ -690,7 +697,7 @@ async fn change(
     audit(
         &mut tx,
         scope.project(),
-        Some(user),
+        scope.audit_actor(user),
         event,
         &input.id.to_string(),
     )
@@ -775,7 +782,7 @@ async fn reauthenticate(
     audit(
         &mut tx,
         scope.project(),
-        Some(user),
+        scope.audit_actor(user),
         event,
         &user.to_string(),
     )

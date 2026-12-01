@@ -6,6 +6,7 @@ const hostRules = domains.map(domain => `MAP ${domain} 127.0.0.1:${tlsPort}`).jo
 
 export default defineConfig({
   testDir: './e2e',
+  outputDir: './test-results/playwright',
   workers: 1,
   timeout: 120_000,
   use: {

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod application_tests;
+mod applications;
 mod audit_log;
 mod console;
 mod domain_dns;
@@ -7,9 +10,13 @@ mod member_management;
 mod oidc;
 mod passkeys;
 mod project;
+mod project_admin;
+mod project_groups;
+mod project_handoff;
 mod project_profile;
 mod project_recovery;
 mod recovery_database;
+mod redirect_uris;
 mod runtime_recovery;
 mod secret_rotation;
 mod security;
@@ -56,6 +63,7 @@ struct Config {
     key_slots: tokio::sync::Semaphore,
 }
 
+#[derive(Debug)]
 struct Error(StatusCode, &'static str);
 impl App {
     fn limit(&self, project: Option<Uuid>, purpose: &'static str, subject: &str) -> Result<()> {
@@ -153,7 +161,7 @@ impl Project {
         self.issuer.as_deref().ok_or_else(Error::missing)
     }
 }
-use audit_log::record as audit;
+use audit_log::{AuditActor, record as audit};
 fn authority(req: &Request) -> Option<Cow<'_, str>> {
     fn dns_host(value: &str) -> Option<&str> {
         let host = value.strip_suffix(":443").unwrap_or(value);
@@ -417,9 +425,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         key_slots: tokio::sync::Semaphore::new(1),
     }));
     let admin = static_files(
-        console::router()
-            .merge(member_management::router())
-            .merge(passkeys::router("/api/console")),
+        console::router().merge(passkeys::router("/api/console")),
         "console",
         &[
             "/console",
@@ -439,6 +445,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     .with_state(app.clone());
     let auth = static_files(
         project::router()
+            .merge(project_admin::router())
             .merge(oidc::router())
             .merge(mcp::router())
             .merge(project_recovery::router())
@@ -450,6 +457,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "/invite",
             "/account",
             "/account/security",
+            "/admin",
             "/recover",
         ],
     )

@@ -18,6 +18,11 @@ pub(crate) fn check_files(versions: &[i32]) -> std::result::Result<(), String> {
 }
 
 impl Keyring {
+    #[cfg(test)]
+    pub(crate) fn test_only(key: [u8; 32]) -> Self {
+        Self(BTreeMap::from([(1, Zeroizing::new(key))]))
+    }
+
     pub(crate) fn load() -> std::result::Result<Self, String> {
         Self::load_files(false)
     }
@@ -297,7 +302,7 @@ pub(crate) async fn rewrap(
         audit(
             &mut tx,
             None,
-            None,
+            AuditActor::System,
             "kek.rewrapped",
             &format!(
                 "{from}->{to}; revision={next_revision}; signing={signing}; domain_txt={domains}"

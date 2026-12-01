@@ -89,10 +89,17 @@ pub(crate) fn signed_out(cookie: &str) -> axum::response::Response {
         .into_response()
 }
 
+pub(crate) fn requires_browser_guard(method: &axum::http::Method) -> bool {
+    use axum::http::Method;
+    !matches!(*method, Method::GET | Method::HEAD)
+}
+
 pub fn guard(headers: &HeaderMap, origin: &str) -> Result<()> {
     let csrf = cookie(headers, "__Host-signstead-csrf");
     let supplied = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin) {
+    if headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin)
+    {
         return Err(Error::forbidden());
     }
     if !matches!((csrf.as_deref(), supplied), (Some(a), Some(b)) if a.len() == 43 && equal(a.as_bytes(), b.as_bytes()))
@@ -143,14 +150,6 @@ fn https_url(raw: &str) -> Result<Url> {
         || url.fragment().is_some()
     {
         return Err(invalid());
-    }
-    Ok(url)
-}
-
-pub fn website_url(raw: &str) -> Result<Url> {
-    let url = https_url(raw)?;
-    if url.as_str() != raw {
-        return Err(Error::bad("invalid_website_url"));
     }
     Ok(url)
 }
@@ -335,8 +334,37 @@ mod tests {
         ] {
             assert!(mcp_resource_url(value).is_err(), "{value}");
         }
-        assert!(website_url("https://website.example.org/").is_ok());
-        assert!(website_url("https://website.example.org").is_err());
+    }
+
+    #[test]
+    fn requires_a_single_exact_origin_and_csrf_for_browser_writes() {
+        use axum::http::Method;
+        assert!(!requires_browser_guard(&Method::GET));
+        assert!(!requires_browser_guard(&Method::HEAD));
+        for method in [
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ] {
+            assert!(requires_browser_guard(&method));
+        }
+        let origin = "https://project.example.org";
+        let csrf = token();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("__Host-signstead-csrf={csrf}").parse().unwrap(),
+        );
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        assert!(guard(&headers, origin).is_err());
+        headers.insert("x-csrf-token", csrf.parse().unwrap());
+        assert!(guard(&headers, origin).is_ok());
+        headers.append(header::ORIGIN, origin.parse().unwrap());
+        assert!(guard(&headers, origin).is_err());
+        headers.insert(header::ORIGIN, "https://other.example.org".parse().unwrap());
+        assert!(guard(&headers, origin).is_err());
     }
 
     #[test]
@@ -360,4 +388,15 @@ mod tests {
             assert!(host(invalid).is_err(), "{invalid}");
         }
     }
+}
+
+pub(crate) fn require_delivery_session(headers: &HeaderMap, session: Uuid) -> Result<()> {
+    let expected = headers
+        .get("x-signstead-delivery-session")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Uuid>().ok());
+    if expected != Some(session) {
+        return Err(Error::conflict("security_session_changed"));
+    }
+    Ok(())
 }

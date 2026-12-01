@@ -1,49 +1,14 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest,checkedRequest as checked,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
-import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
+import {primary,secondary,rp,fixtureFetch} from './network.mjs';
 import {resourceURI,clientCallback} from './mcp-fixture.mjs';
 
-const owner='alice@example.test';
-const alice=owner;
+const owner='members-admin@example.test';
+const alice='alice@example.test';
 const bob='bob@example.test';
 const password='Synthetic project password';
-const csrf={'content-type':'application/json'};
 const credentials=(id,secret)=>'Basic '+Buffer.from(id+':'+secret).toString('base64');
-
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body,csrf})=>{
-    if (body===undefined) return (await fetch(path)).json();
-    const prefix=path.startsWith('/api/console')?'/api/console':'/api/project';
-    const {csrf:token}=await (await fetch(prefix+'/csrf')).json();
-    const result=await fetch(path,{method:'POST',headers:{...csrf,'x-csrf-token':token},body:JSON.stringify(body)});
-    return {status:result.status,body:result.status===204?null:await result.json()};
-  },{path,body,csrf});
-}
-
-async function checked(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status).toBeLessThan(300);
-  return result.body;
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30_000});
-  const {projects}=await api(page,'/api/console/projects');
-  return '/api/console/projects/'+projects.find(item=>item.name===name).id;
-}
-
-async function openProject(page,name) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await page.getByRole('button',{name,exact:true}).click();
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
-}
 
 async function accept(page,url,existing=false) {
   await page.goto(url);
@@ -81,28 +46,36 @@ test('batch invitations and member offboarding preserve account identity and iso
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const a=await activate(page,'Personal',primary);
-  const b=await activate(page,'Members B',secondary);
+  const operator=page;
+  page=await operator.context().newPage();
+  page.setDefaultTimeout(12_000);
+  const projectB=await operator.context().newPage();
+  await createActiveProject(operator,'Personal',primary,{password,administrator:page});
+  await createActiveProject(operator,'Members B',secondary,{password,administrator:projectB});
+  const a=projectAdminApi;
+  const b=projectAdminApi;
   await checked(page,a+'/groups',{name:'Readers'});
   await checked(page,a+'/groups',{name:'Returning'});
-  const roster=await api(page,a);
+  const roster=await checked(page,a+'/workspace');
   const readers=roster.groups.find(group=>group.name==='Readers').id;
   const returning=roster.groups.find(group=>group.name==='Returning').id;
-  await openProject(page,'Personal');
+  await page.reload();
+  await page.evaluate(()=>window.addEventListener('focus',event=>event.stopImmediatePropagation(),true));
+  await projectNavigation(page).getByRole('button',{name:'Members & invites',exact:true}).click();
   await page.getByRole('button',{name:'Invite members',exact:true}).click();
   const emails=page.getByRole('textbox',{name:'Member email addresses',exact:true});
   await emails.fill(alice+'\nnot-an-email');
   await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('valid email address');
-  expect((await api(page,a)).invites).toEqual([]);
+  expect((await checked(page,a+'/workspace')).invites.filter(invite=>invite.role==='member')).toEqual([]);
   await emails.fill(alice+'\nreader@example.test:443');
   await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('valid email address');
-  expect((await api(page,a)).invites).toEqual([]);
+  expect((await checked(page,a+'/workspace')).invites.filter(invite=>invite.role==='member')).toEqual([]);
   await emails.fill(alice+'\n'+alice.toUpperCase());
   await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('appears more than once');
-  expect((await api(page,a)).invites).toEqual([]);
+  expect((await checked(page,a+'/workspace')).invites.filter(invite=>invite.role==='member')).toEqual([]);
   await emails.fill(alice+'\n'+bob);
   await page.getByRole('radio',{name:'3 days',exact:true}).click();
   await page.getByRole('checkbox',{name:'Readers',exact:true}).check();
@@ -114,10 +87,10 @@ test('batch invitations and member offboarding preserve account identity and iso
   const firstBob=await dialog.getByLabel('Invitation link for '+bob,{exact:true}).inputValue();
   expect(firstBob).not.toBe(aliceLink);
   await dialog.getByRole('button',{name:'Done',exact:true}).click();
-  expect((await api(page,a+'/invite',batch)).body.error).toBe('invite_batch_already_sent');
-  expect((await api(page,a+'/invite',{...batch,request_id:randomUUID(),emails:[bob,'untouched@example.test']})).body.error)
+  expect((await apiRequest(page,a+'/invite',batch)).body.error).toBe('invite_batch_already_sent');
+  expect((await apiRequest(page,a+'/invite',{...batch,request_id:randomUUID(),emails:[bob,'untouched@example.test']})).body.error)
     .toBe('invite_already_pending');
-  const invitations=(await api(page,a)).invites;
+  const invitations=(await checked(page,a+'/workspace')).invites.filter(invite=>invite.role==='member');
   expect(invitations).toHaveLength(2);
   const firstBobId=invitations.find(invite=>invite.email===bob).id;
   for(const invite of invitations) {
@@ -131,41 +104,34 @@ test('batch invitations and member offboarding preserve account identity and iso
   await pendingBob.getByRole('button',{name:'Resend invitation',exact:true}).click();
   const secondBob=await dialog.getByLabel('Invitation link',{exact:true}).inputValue();
   await dialog.getByRole('button',{name:'Done',exact:true}).click();
-  expect((await api(page,a+'/invite/resend',{id:firstBobId,expected_status:'pending'})).body.error).toBe('invite_status_changed');
-  await page.getByRole('button',{name:'Administrators',exact:true}).click();
-  await page.getByLabel('Administrator email').fill('invite-peer@example.test');
-  await page.getByRole('checkbox',{name:/^Personal /}).check();
-  await page.getByRole('button',{name:'Create administrator invitation',exact:true}).click();
-  const adminLink=await dialog.getByLabel('Administrator invitation link').inputValue();
-  await dialog.getByRole('button',{name:'Done',exact:true}).click();
+  expect((await apiRequest(page,a+'/invite/resend',{id:firstBobId,expected_status:'pending'})).body.error).toBe('invite_status_changed');
+  const {url:adminLink}=await checked(page,a+'/invite',{email:'invite-peer@example.test',role:'admin'});
   const peer=await browser.newPage();
   try {
-    await peer.goto(adminLink);
-    await peer.getByLabel('New password',{exact:true}).fill(password);
-    await peer.getByLabel('Confirm password',{exact:true}).fill(password);
-    await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
-    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-    await openProject(peer,'Personal');
+    await claimProjectInvitation(peer,adminLink,password,{admin:true});
+    await peer.evaluate(()=>window.addEventListener('focus',event=>event.stopImmediatePropagation(),true));
+    await projectNavigation(peer).getByRole('button',{name:'Members & invites',exact:true}).click();
     await peer.getByRole('tab',{name:/^Invitation history/}).click();
     const stale=peer.getByRole('listitem',{name:bob+' Pending',exact:true});
     await stale.getByRole('button',{name:'Replace & resend',exact:true}).click();
     await stale.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
-    await openProject(page,'Personal');
+    await projectNavigation(page).getByRole('button',{name:'Members & invites',exact:true}).click();
     await page.getByRole('tab',{name:/^Invitation history/}).click();
     await pendingBob.getByRole('button',{name:'Revoke invitation',exact:true}).click();
     await expect(page.getByRole('listitem',{name:bob+' Revoked',exact:true})).toBeVisible();
+    const staleResponse=peer.waitForResponse(response=>response.url().endsWith('/invite/resend') && response.request().method()==='POST');
     await stale.getByRole('button',{name:'Resend invitation',exact:true}).click();
+    expect(await (await staleResponse).json()).toEqual({error:'invite_status_changed'});
+    await expect(peer.getByRole('alert').filter({hasText:'This invitation has changed.'})).toBeVisible();
     const revoked=peer.getByRole('listitem',{name:bob+' Revoked',exact:true});
     await expect(revoked).toBeVisible();
-    const conflict=peer.getByRole('alert').filter({hasText:'This invitation has changed.'});
-    await expect(conflict).toBeVisible();
     if (await revoked.getByRole('button',{name:'Replace & resend',expanded:false}).isVisible()) {
       await revoked.getByRole('button',{name:'Replace & resend',expanded:false}).click();
     }
     await expect(revoked.getByRole('checkbox',{name:'Replace the old link',exact:true})).not.toBeChecked();
     await expect(revoked.getByRole('button',{name:'Resend invitation',exact:true})).toBeVisible();
     await expect(peer.getByRole('dialog')).toHaveCount(0);
-    const bobInvites=(await api(peer,a)).invites.filter(invite=>invite.email===bob);
+    const bobInvites=(await checked(peer,a+'/workspace')).invites.filter(invite=>invite.email===bob);
     expect(bobInvites.map(invite=>invite.status).sort()).toEqual(['replaced','revoked']);
     await revoked.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
     await revoked.getByRole('button',{name:'Resend invitation',exact:true}).click();
@@ -181,19 +147,20 @@ test('batch invitations and member offboarding preserve account identity and iso
       await invited.context().close();
     }
     await expect(peer.getByRole('listitem',{name:bob+' Pending',exact:true})).toBeVisible();
-    await expect(conflict).toHaveCount(0);
 
     // The other administrator still sees the revoked row after the replacement.
     const staleRevoked=page.getByRole('listitem',{name:bob+' Revoked',exact:true});
     await staleRevoked.getByRole('button',{name:'Replace & resend',exact:true}).click();
     await staleRevoked.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
+    const replacedResponse=page.waitForResponse(response=>response.url().endsWith('/invite/resend') && response.request().method()==='POST');
     await staleRevoked.getByRole('button',{name:'Resend invitation',exact:true}).click();
+    expect(await (await replacedResponse).json()).toEqual({error:'invite_status_changed'});
+    await expect(page.getByRole('alert').filter({hasText:'This invitation has changed.'})).toBeVisible();
     const closed=page.getByRole('listitem',{name:bob+' Replaced or closed',exact:true});
     await expect(staleRevoked).toHaveCount(0);
     await expect(closed).toHaveCount(2);
     await expect(closed.getByRole('button',{name:'Resend invitation',exact:true})).toHaveCount(0);
-    await expect(page.getByRole('alert').filter({hasText:'This invitation has changed.'})).toBeVisible();
-    expect((await api(page,a)).invites.filter(invite=>invite.email===bob)).toHaveLength(3);
+    expect((await checked(page,a+'/workspace')).invites.filter(invite=>invite.email===bob)).toHaveLength(3);
   } finally {
     await peer.context().close();
   }
@@ -208,9 +175,9 @@ test('batch invitations and member offboarding preserve account identity and iso
   const other=await browser.newPage();
   try {
     await accept(member,aliceLink);
-    const identity=(await api(member,'/api/project/account')).id;
-    await accept(other,await oneInvite(page,b,alice));
-    const alternate=(await api(other,'/api/project/account')).id;
+    const identity=(await checked(member,'/api/project/account')).id;
+    await accept(other,await oneInvite(projectB,b,alice));
+    const alternate=(await checked(other,'/api/project/account')).id;
     expect(alternate).not.toBe(identity);
     const cdp=await member.context().newCDPSession(member);
     await cdp.send('WebAuthn.enable');
@@ -227,13 +194,13 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
     await expect(member.getByRole('alert')).toContainText('Check your email and password');
     await accept(member,returnLink,true);
-    expect((await api(member,'/api/project/account')).id).toBe(identity);
-    const groups=(await api(page,a)).groups.filter(group=>group.member_ids.includes(identity)).map(group=>group.name);
+    expect((await checked(member,'/api/project/account')).id).toBe(identity);
+    const groups=(await checked(page,a+'/workspace')).groups.filter(group=>group.member_ids.includes(identity)).map(group=>group.name);
     expect(groups.sort()).toEqual(['Readers','Returning']);
     await member.getByRole('link',{name:'Account security',exact:true}).click();
     await expect(member.getByText('Existing device',{exact:true})).toBeVisible();
 
-    const website=await checked(page,a+'/clients',{name:'Private test website',redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login',trusted:true});
+    const website=await createWebsite(page,{name:'Private test website',redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login',trusted:true});
     await checked(page,a+'/grant',{user_id:identity,client_id:website.id,allow:true});
     const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
@@ -259,8 +226,8 @@ test('batch invitations and member offboarding preserve account identity and iso
     try {
       await accept(unassigned,await oneInvite(page,a,'unassigned@example.test'));
       await unassigned.goto(rp+'/auth/login');
-      await expect(unassigned.getByRole('heading',{name:'Website access required',exact:true})).toBeVisible();
-      await unassigned.getByRole('button',{name:'Return to website',exact:true}).click();
+      await expect(unassigned.getByRole('heading',{name:'Application access required',exact:true})).toBeVisible();
+      await unassigned.getByRole('button',{name:'Return to application',exact:true}).click();
       await expect(unassigned.locator('body')).toContainText('access_denied');
       await deniedData(path=>unassigned.evaluate(async path=>{
         const response=await fetch(path);
@@ -270,9 +237,9 @@ test('batch invitations and member offboarding preserve account identity and iso
       await unassigned.context().close();
     }
 
-    const resource=await checked(page,a+'/mcp/resources',{name:'Offline fixture',uri:resourceURI,
+    const resource=await createResource(page,{name:'Offline fixture',uri:resourceURI,
       scopes:[{scope:'sample.read',description:'Read a synthetic sample'}]});
-    const client=await checked(page,a+'/mcp/clients',{name:'Offline reader',redirect_uri:clientCallback,
+    const client=await createMcpClient(page,resource,{name:'Offline reader',redirect_uri:clientCallback,
       resource:resource.id,scopes:['sample.read'],allow_offline:true});
     await checked(page,a+'/mcp/access',{resource:resource.id,scope:'sample.read',kind:'member',subject:identity,allow:true});
     expect((await fixtureFetch(rp+'/fixture/mcp/config',{method:'POST',headers:fixtureHeaders,
@@ -295,7 +262,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     expect((await fixtureFetch(pendingEndpoint,{headers:{cookie:pendingCookie}})).status).toBe(200);
     const recover=(await checked(page,a+'/recover',{user:identity})).url;
     const oldInvite=await oneInvite(page,a,alice);
-    await openProject(page,'Personal');
+    await page.reload();
+    await projectNavigation(page).getByRole('button',{name:'Members & invites',exact:true}).click();
+    await page.getByRole('tab',{name:/^Members/}).click();
     const row=page.getByRole('listitem').filter({has:page.getByText(alice,{exact:true})});
     await row.getByRole('button',{name:'Disable member',exact:true}).click();
     await row.getByRole('checkbox',{name:'Confirm membership change',exact:true}).check();
@@ -309,7 +278,7 @@ test('batch invitations and member offboarding preserve account identity and iso
       expect((await fixtureFetch(pendingEndpoint,{headers:{cookie:pendingCookie}})).status).toBe(400);
       for(const link of [recover,oldInvite]) {
         const preview=link.includes('/recover')?'recover':'invite';
-        expect((await api(other,'/api/project/account')).id).toBe(alternate);
+        expect((await checked(other,'/api/project/account')).id).toBe(alternate);
         const probe=await browser.newPage();
         await probe.goto(link);
         await expect(probe.getByRole('alert')).toBeVisible();
@@ -324,7 +293,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.goto(rp+'/');
     expect(await member.locator('body').innerText()).toBe(websiteIdentity);
     await member.goto(primary+'/login');
-    expect((await api(member,'/api/project/login',{email:alice,password})).status).toBe(401);
+    expect((await apiRequest(member,'/api/project/login',{email:alice,password})).status).toBe(401);
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member.getByRole('alert')).toContainText('could not be verified');
 
@@ -336,9 +305,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.goto(primary+'/login');
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
-    expect((await api(member,'/api/project/account')).id).toBe(identity);
+    expect((await checked(member,'/api/project/account')).id).toBe(identity);
     await expect(member.getByRole('link',{name:/^Private test website(?: |$)/})).toBeVisible();
-    const state=await api(page,a);
+    const state=await checked(page,a+'/workspace');
     expect(state.events.map(event=>event.action)).toEqual(expect.arrayContaining(['member.enabled','member.disabled','member.invite_resent','member.invite_revoked']));
   } finally {
     await member.context().close();

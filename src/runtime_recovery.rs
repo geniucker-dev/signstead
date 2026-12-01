@@ -12,6 +12,7 @@ const TRANSIENT: &[&str] = &[
     "authorizations",
     "authorization_codes",
     "access_tokens",
+    "website_consents",
     "mcp_requests",
     "mcp_grants",
     "mcp_codes",
@@ -73,7 +74,14 @@ pub(crate) async fn revoke(db: &PgPool) -> Result<Value> {
     let domains = console::invalidate_pending_domain_checks(&mut tx).await?;
     let changed = has_runtime || members > 0 || administrators > 0 || domains > 0;
     if changed {
-        audit(&mut tx, None, None, "recovery.runtime_revoked", "instance").await?;
+        audit(
+            &mut tx,
+            None,
+            AuditActor::System,
+            "recovery.runtime_revoked",
+            "instance",
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(json!({

@@ -2,7 +2,11 @@
 
 [English](README.md) · 简体中文
 
-Signstead 为网站提供按项目隔离的统一登录与成员权限管理，并可选为 MCP 工具服务提供 OAuth 授权。每个项目使用独立的 HTTPS 登录域名，并拥有各自的成员目录、OIDC 客户端和签名密钥。
+Signstead 为 OIDC 应用提供按项目隔离的统一登录，为 API 和 MCP 服务提供 OAuth 授权。在控制台的**应用**中，可以统一管理回调地址、成员和用户组准入以及已授权连接。每个项目拥有独立的 HTTPS 登录域名、成员目录和签名密钥。
+
+控制台与成员门户默认跟随浏览器语言，支持英语和简体中文，也可在语言菜单中锁定语言。
+
+实例台负责项目域名、生命周期、首位管理员交接和应急访问。项目管理员通过项目账号登录 `https://id.example1.com/admin`，管理应用、成员、群组、访问权限和审计。
 
 ## 快速开始
 
@@ -13,18 +17,37 @@ Signstead 为网站提供按项目隔离的统一登录与成员权限管理，�
 ## 常用任务
 
 - **域名与生命周期**：[绑定或验证项目域名](docs/administration.zh-CN.md#自定义登录主机名) · [暂停或恢复项目](docs/administration.zh-CN.md#暂停或恢复项目)
-- **管理员与成员**：[委派项目或邀请管理员](docs/administration.zh-CN.md#管理员与委派) · [邀请与停用成员](docs/administration.zh-CN.md#成员邀请与停用) · [通行密钥与账号恢复](docs/administration.zh-CN.md#通行密钥与账号恢复)
+- **管理员与成员**：[邀请管理员与交接项目](docs/administration.zh-CN.md#管理员与项目交接) · [邀请与停用成员](docs/administration.zh-CN.md#成员邀请与停用) · [通行密钥与账号恢复](docs/administration.zh-CN.md#通行密钥与账号恢复)
 - **集成接入**：[接入 OIDC 网站](docs/integrations.zh-CN.md#第一方-oidc-网站) · [配置 New API rc.52](docs/integrations.zh-CN.md#new-api-rc52) · [配置预注册 MCP 访问](docs/integrations.zh-CN.md#预注册-mcp-访问)
 - **实例运维**：[重置控制台管理员](docs/operations.zh-CN.md#重置控制台管理员) · [轮换项目签名密钥](docs/operations.zh-CN.md#轮换项目签名密钥) · [使用新 KEK 版本重加密存储](docs/operations.zh-CN.md#使用新-kek-版本重加密存储) · [备份与隔离恢复](docs/operations.zh-CN.md#从备份恢复实例) · [审计事件与保留策略](docs/operations.zh-CN.md#审计事件与保留策略)
 
 ## 本地验证
 
+运行 Rust 测试并构建两个前端包：
+
+```sh
+cargo test --locked
+(cd frontend && bun test && bun run build)
+```
+
+将 `SIGNSTEAD_TEST_DATABASE_URL` 指向测试角色可创建 schema 的临时 PostgreSQL 数据库，即可一并运行迁移和 OAuth 集成测试。测试会创建独立 schema、将带存量数据的 0023 经 0024 升级至 0025，并调用控制台与项目路由。
+
 浏览器测试需要 Rust、Bun 1.4.3、PostgreSQL 命令行工具、OpenSSL 和 `script`。Bun 同时运行测试执行器和本地依赖方。先安装固定版本的 Playwright 浏览器，再在仓库目录运行测试：
 
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery console-focus authorization-native operator-domain-binding operator-domain-upgrade; do
+for suite in website applications members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery operator-domain-binding operator-domain-upgrade; do
   CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
+done
+```
+
+两套原生窗口焦点测试需要完整的 Chromium、Xvfb 和 X11 焦点驱动。请使用以下命令分别运行。
+
+```sh
+(cd frontend && bun --bun x playwright install chromium --no-shell)
+for suite in console-focus authorization-native; do
+  SIGNSTEAD_X11_FOCUS_DRIVER="$PWD/frontend/e2e/focus-window.py" \
+    CARGO_BUILD_JOBS=1 xvfb-run -a tests/run-e2e.sh "e2e/$suite.spec.mjs" --headed --workers=1 || exit 1
 done
 ```
 

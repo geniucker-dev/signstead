@@ -1,10 +1,10 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {simulatedFocus} from './console-races.mjs';
+import {createDraft,openExternalCheck,chooseLanguage,claimProjectInvitation,loginProjectAdmin,openInstanceProject} from './console-ui.mjs';
 import { exerciseMcp } from './mcp-flow.mjs';
 import { backgroundAuthorization, firstAuthorizationFocus, foregroundAuthorization, holdAuthorizationRead, mountWithoutFocus, restoreVisibilityWithoutFocus } from './pending-authorization.mjs';
 import { exercisePasskeyReview } from './passkey-review.mjs';
 import { exercisePasskeys } from './passkeys.mjs';
 import { exerciseDomains } from './domains.mjs';
-import { exerciseDelegation } from './delegation.mjs';
 import { exerciseGroupAccess } from './groups.mjs';
 import { expect, test } from '@playwright/test';
 import { randomBytes, createHash } from 'node:crypto';
@@ -12,6 +12,7 @@ import { request } from 'node:http';
 import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
 
 const email = 'owner@example.test';
+const projectAdminEmail='workspace-admin@example.test';
 const consolePassword = 'private console password';
 const memberPassword = 'private project password';
 const callback = rp + '/auth/callback';
@@ -45,11 +46,12 @@ const rawProject = (path, host) => upstream(process.env.SIGNSTEAD_TEST_AUTH_PORT
 const mixedHost = origin => new URL(origin).hostname.replace(/[a-z]/g, (letter, i) =>
   i % 2 ? letter : letter.toUpperCase());
 
-async function activate(page, name, issuer) {
+async function activate(page, name, issuer, administrator) {
   await createDraft(page,name,new URL(issuer).hostname);
   await openExternalCheck(page);
   await expect(page.locator('.page-header')).toContainText(name);
   await expect(page.getByLabel('Probe response')).toBeVisible();
+  await page.getByLabel('Administrator email',{exact:true}).fill(projectAdminEmail);
   expect((await fixtureFetch(issuer + '/.well-known/openid-configuration')).status).toBe(404);
   const probe = await fixtureFetch(issuer + '/.well-known/signstead-domain-verify');
   expect(probe.headers.get('cache-control')).toBe('no-store');
@@ -63,14 +65,20 @@ async function activate(page, name, issuer) {
   await expect(page.getByRole('alert')).toContainText('expected value');
   await page.getByLabel('Probe response').fill(expected);
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30000});
+  const delivery=page.getByRole('dialog',{name:'Project administrator invitation'});
+  const input=delivery.getByLabel('Invitation link');
+  await expect(input).toBeVisible({timeout:45_000});
+  const url=await input.inputValue();
+  await delivery.getByRole('button',{name:'Done',exact:true}).click();
+  await claimProjectInvitation(administrator,url,consolePassword,{admin:true});
+  await expect(administrator.getByRole('heading',{name,exact:true})).toBeVisible();
   expect((await rawProject(probePath, mixedHost(issuer)+':443')).status).toBe(404);
   expect((await fixtureFetch(issuer + probePath)).status).toBe(404);
   for (const wellKnown of ['openid-configuration','oauth-authorization-server']) {
     const discovery = await fixtureFetch(issuer + '/.well-known/' + wellKnown);
     expect(await discovery.json()).toMatchObject({
       issuer,request_uri_parameter_supported:false,
-      token_endpoint_auth_methods_supported:['client_secret_basic','client_secret_post'],
+      token_endpoint_auth_methods_supported:['client_secret_basic','client_secret_post','none'],
       code_challenge_methods_supported:['S256']
     });
   }
@@ -78,7 +86,9 @@ async function activate(page, name, issuer) {
 
 async function holdConsoleResponse(page, endpoint, method, beforeForward = false) {
   const path = '/api/console/projects';
-  const pattern = new RegExp(endpoint === null ? path+'$' : path+'/[^/]+(?:'+endpoint+')$');
+  const pattern = new RegExp(new URL(page.url()).origin===admin
+    ? endpoint === null ? path+'$' : path+'/[^/]+(?:'+endpoint+')$'
+    : '/api/project/admin'+(endpoint || '/workspace')+'$');
   const arrived = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const sent = Promise.withResolvers();
@@ -110,14 +120,9 @@ async function holdConsoleResponse(page, endpoint, method, beforeForward = false
   }};
 }
 
-async function switchProject(page, project) {
-  await page.getByRole('combobox',{name:'Switch project'}).selectOption({label:project});
-  await expect(page.locator('.page-header')).toContainText(project);
-}
-
 async function invite(page, delayedProject) {
   await page.bringToFront();
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Members & invites/}).click();
   if (delayedProject) {
     await page.getByRole('tab',{name:/^Invitation history/}).click();
     const pending=page.getByRole('listitem',{name:email+' Pending',exact:true});
@@ -126,10 +131,9 @@ async function invite(page, delayedProject) {
     await pending.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
     await pending.getByRole('button',{name:'Resend invitation',exact:true}).click();
     await delayed.seen;
-    await expect(page.locator('#project-switch')).toBeDisabled();
-    await expect(page.getByRole('button',{name:/^Projects(?: |$)/,includeHidden:true})).toBeDisabled();
     await delayed.release();
     await page.bringToFront();
+    await simulatedFocus(page);
     const dialog = page.getByRole('dialog');
     await expect(dialog).toContainText(delayedProject.name,{timeout:30_000});
     await expect(dialog).toContainText(new URL(delayedProject.issuer).host);
@@ -149,7 +153,7 @@ async function invite(page, delayedProject) {
 }
 async function accept(page, url, password) {
   await page.goto(url);
-  await expect(page.getByText(email)).toBeVisible();
+  await expect(page.getByText(email,{exact:true})).toBeVisible({timeout:15_000});
   await page.getByLabel('New password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Accept invitation'}).click();
@@ -159,25 +163,25 @@ async function register(page, issuer, loginUri, {
   name = 'Test website', configure = true, delayedProject, authMethod = 'client_secret_basic', allowNoPkce = false
 } = {}) {
   await page.bringToFront();
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
-  await page.locator('.page-header').getByRole('button',{name:'Register application',exact:true}).click();
-  await page.getByLabel('Website name').fill(name);
-  await page.getByLabel('Exact HTTPS callback URL').fill(callback);
-  await page.getByLabel('Website login URL').fill(loginUri);
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await page.getByLabel('Application name').fill(name);
+  await page.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
+  await page.getByLabel('Launch URL (optional)').fill(loginUri);
+  await page.getByText('Advanced OIDC settings',{exact:true}).click();
   await page.getByRole('radio',{name:authMethod,exact:true}).click();
   if (authMethod === 'client_secret_post') {
-    const exception = page.getByRole('checkbox',{name:/Allow this confidential/});
+    const exception = page.getByRole('checkbox',{name:/Allow legacy clients to omit PKCE/});
     await expect(exception).not.toBeChecked();
     if (allowNoPkce) await exception.check();
   }
-  await page.getByRole('checkbox',{name:/Trust this first-party/}).check();
-  const delayed = delayedProject && await holdConsoleResponse(page,'/clients','POST');
-  await page.getByRole('button',{name:'Register website',exact:true}).click();
+  const delayed = delayedProject && await holdConsoleResponse(page,'/applications','POST');
+  await page.getByRole('dialog',{name:'Add application',exact:true}).getByRole('button',{name:'Add application',exact:true}).click();
   if (delayed) {
     await delayed.seen;
-    await expect(page.locator('#project-switch')).toBeDisabled();
     await delayed.release();
     await page.bringToFront();
+    await simulatedFocus(page);
   }
   const dialog = page.getByRole('dialog');
   if (delayedProject) {
@@ -188,7 +192,7 @@ async function register(page, issuer, loginUri, {
     await page.mouse.click(4,4);
     await expect(dialog).toBeVisible();
   }
-  const client = await dialog.locator('code').innerText();
+  const client = await dialog.locator('code:not([data-token-authentication])').innerText();
   const secret = await dialog.getByLabel('Client secret').inputValue();
   expect(secret.length).toBe(43);
   await dialog.getByRole('button',{name:'Done'}).click();
@@ -229,6 +233,7 @@ async function userinfo(issuer, token) {
 
 test('claim, activate two projects, invite, assign, sign in and preserve RP data', async ({browser,page}) => {
   test.setTimeout(420_000);
+  page.setDefaultTimeout(12_000);
   const memberContext = await browser.newContext();
   const member = await memberContext.newPage();
   await member.setViewportSize({width:390,height:844});
@@ -237,9 +242,9 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   // The browser resolver and certificate settings apply to browser pages, while
   // direct HTTP assertions use Bun's HTTPS transport.
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByRole('button',{name:'中文',exact:true}).click();
+  await chooseLanguage(page,'简体中文');
   await expect(page.getByRole('heading',{name:'创建首位实例管理员'})).toBeVisible();
-  await page.getByRole('button',{name:'EN',exact:true}).click();
+  await chooseLanguage(page,'English');
   await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(consolePassword);
   const claims=[];
@@ -283,7 +288,11 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await page.getByLabel('Confirm this change').check();
   await page.getByRole('button',{name:'Release draft'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  await activate(page,'Personal',primary);
+  const operator=page;
+  const personal=await page.context().newPage();
+  const projectB=await page.context().newPage();
+  for (const tab of [personal,projectB]) tab.setDefaultTimeout(12_000);
+  await activate(operator,'Personal',primary,personal);
   ageRecords("UPDATE console_sessions SET last_seen=clock_timestamp()-interval '13 hours'");
   await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
   await expect(page.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible();
@@ -292,10 +301,12 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await page.getByLabel('Password',{exact:true}).fill(consolePassword);
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  await activate(page,'Second',secondary);
+  await activate(operator,'Second',secondary,projectB);
+  page=projectB;
   const inviteB = await invite(page);
   await accept(other,inviteB,memberPassword + ' second');
   const second = await register(page,secondary,login + '?project=b');
+  await page.getByLabel('Member',{exact:true}).selectOption({label:email});
   await page.getByRole('button',{name:'Assign website'}).click();
   await expect(page.getByRole('button',{name:'Remove access'})).toBeVisible();
   await other.goto(secondary + '/');
@@ -304,7 +315,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await expect(other).toHaveURL(rp + '/');
   const separate = await account(other);
 
-  await switchProject(page,'Personal');
+  page=personal;
   const replacedInvitation = await invite(page);
   const invitation = await invite(page,{name:'Personal',issuer:primary});
   await member.goto(replacedInvitation);
@@ -322,34 +333,31 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await other.goto(invitation);
   await expect(other.getByRole('alert')).toContainText('was used');
 
-  const delayedDetails = await holdConsoleResponse(page,'','GET');
-  const first = await register(page,primary,login,{delayedProject:'Personal'});
+  const delayedDetails = await holdConsoleResponse(operator,'','GET');
+  const staleSelection=operator.getByRole('button',{name:'Personal',exact:true});
+  await operator.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:'Projects',exact:true}).click();
+  await staleSelection.click();
   await delayedDetails.seen;
-  // Let B's details render before sending the earlier response for A.
-  const bOption = await page.getByRole('combobox',{name:'Switch project'}).getByRole('option',{name:'Second'}).getAttribute('value');
-  const bDetails = page.waitForResponse(response => response.url().endsWith('/projects/'+bOption));
-  await switchProject(page,'Second');
-  await bDetails;
-  const lateResponse = page.waitForResponse(response => response.url().includes('/api/console/projects/'));
+  await openInstanceProject(operator,'Second');
   await delayedDetails.release();
-  await (await lateResponse).finished();
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await expect(page.locator('.page-header')).toContainText('Second');
-  await switchProject(page,'Personal');
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
+  await expect(operator.getByRole('heading',{name:'Second',exact:true})).toBeVisible();
+  const first = await register(page,primary,login,{delayedProject:'Personal'});
+  await page.reload();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
   await member.goto(login);
-  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
+  await expect(member.getByRole('heading',{name:'Application access required'})).toBeVisible();
   await expect(member.locator('main')).toContainText(email);
   await expect(member.locator('main')).toContainText('Test website');
-  await member.getByRole('button',{name:'中文',exact:true}).click();
-  await expect(member.getByRole('heading',{name:'需要网站访问权限'})).toBeVisible();
-  await member.getByRole('button',{name:'EN',exact:true}).click();
+  await chooseLanguage(member,'简体中文');
+  await expect(member.getByRole('heading',{name:'需要应用访问权限'})).toBeVisible();
+  await chooseLanguage(member,'English');
   await member.getByRole('button',{name:'Switch account'}).click();
   await expect(member.getByLabel('Email')).toBeVisible();
   await signIn(member,primary,memberPassword);
-  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
-  await member.getByRole('button',{name:'Return to website'}).click();
+  await expect(member.getByRole('heading',{name:'Application access required'})).toBeVisible();
+  await member.getByRole('button',{name:'Return to application'}).click();
   await expect(member.locator('body')).toContainText('access_denied');
+  await page.getByLabel('Member',{exact:true}).selectOption({label:email});
   await page.getByRole('button',{name:'Assign website'}).click();
   await expect(page.getByRole('button',{name:'Remove access'})).toBeVisible();
 
@@ -435,7 +443,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const silentSuccess = await authRequest({prompt:'none'});
   expect(new URL(silentSuccess.result.headers.get('location')).searchParams.has('code')).toBe(true);
   await member.goto(primary + '/oauth/authorize?client_id=invalid');
-  await expect(member.getByRole('heading',{name:'Website sign-in unavailable'})).toBeVisible();
+  await expect(member.getByRole('heading',{name:'Application sign-in unavailable'})).toBeVisible();
   await expect(member.getByRole('link',{name:'Go to your account'})).toHaveAttribute('href','/account');
 
   await member.evaluate(() => localStorage.removeItem('signstead-language'));
@@ -448,7 +456,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     client_id:first.client,redirect_uri:callback,response_type:'code',scope:'openid',
     code_challenge:'x'.repeat(43),code_challenge_method:'S256',prompt:'login',ui_locales:'zh-CN'
   }));
-  await expect(expiredTab.getByRole('heading',{name:'登录',exact:true})).toBeVisible();
+  await expect(expiredTab.getByRole('heading',{name:'登录以访问 Test website',exact:true})).toBeVisible();
+  await expect(expiredTab.locator('html')).toHaveAttribute('lang','zh-CN');
   const expiredTransaction = new URL(expiredTab.url()).searchParams.get('transaction');
   ageRecords("UPDATE authorizations SET expires_at=clock_timestamp()-interval '1 second'");
   await expiredTab.goto(primary + '/oauth/continue?transaction=' + expiredTransaction);
@@ -492,7 +501,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await initial.release();
   await expect(secondTab).toHaveURL(pendingWebsite);
   await expect(secondTab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
-  await secondTab.getByRole('button',{name:'Continue to website'}).click();
+  await secondTab.getByRole('button',{name:'Continue to application'}).click();
   await expect(secondTab).toHaveURL(url => url.origin + url.pathname === callback);
   for (const {tab,state,verifier} of attempts) {
     const result = new URL(tab.url()).searchParams;
@@ -525,7 +534,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await expect(forcedTab.getByLabel('Password',{exact:true})).toHaveValue(memberPassword);
   await forcedTab.getByRole('button',{name:'Retry sign-in check'}).click();
   await expect(oldForm).toBeEnabled();
-  await expect(forcedTab.getByRole('button',{name:'Continue to website'})).toHaveCount(0);
+  await expect(forcedTab.getByRole('button',{name:'Continue to application'})).toHaveCount(0);
   await oldForm.click();
   await expect(forcedTab).toHaveURL(url=>url.origin+url.pathname===callback);
   expect((await tokenExchange(primary,first,new URL(forcedTab.url()).searchParams.get('code'),forced.verifier)).status).toBe(200);
@@ -534,11 +543,11 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   ageRecords("UPDATE authorizations SET expires_at=clock_timestamp()-interval '1 second' WHERE request->>'state'='expires-in-background'");
   await backgroundAuthorization(expired,secondTab);
   await foregroundAuthorization(expired);
-  await expect(expired.getByRole('heading',{name:'Website sign-in unavailable'})).toBeVisible();
+  await expect(expired.getByRole('heading',{name:'Application sign-in unavailable'})).toBeVisible();
   await expect(expired.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
 
   const secondEmail='reviewed-website-member@example.test';
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Members & invites/}).click();
   await page.getByRole('button',{name:'Invite members',exact:true}).click();
   await page.getByLabel('Member email addresses',{exact:true}).fill(secondEmail);
   await page.getByRole('button',{name:'Generate invitation links'}).click();
@@ -553,9 +562,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await expect(join).toHaveURL(primary+'/account');
   const secondSubject=await join.evaluate(async()=>(await (await fetch('/api/project/account')).json()).id);
   await secondMember.close();
-  await switchProject(page,'Second');
-  await switchProject(page,'Personal');
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
+  await page.reload();
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
   const assignedApp=page.locator('section.card').filter({has:page.getByRole('heading',{name:'Test website',exact:true})});
   await assignedApp.getByLabel('Member',{exact:true}).selectOption({label:secondEmail});
   await assignedApp.getByRole('button',{name:'Assign website'}).click();
@@ -593,7 +601,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   }
   await reviewed.goto(continueWith());
   await expect(reviewed.getByText(secondEmail,{exact:true})).toBeVisible();
-  await reviewed.getByRole('button',{name:'Continue to website'}).click();
+  await reviewed.getByRole('button',{name:'Continue to application'}).click();
   await expect(reviewed).toHaveURL(url=>url.origin+url.pathname===callback);
   const exchanged=await tokenExchange(primary,first,new URL(reviewed.url()).searchParams.get('code'),stale.verifier);
   expect(exchanged.status).toBe(200);
@@ -604,6 +612,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await expect(assignedApp.getByRole('button',{name:'Remove access'})).toHaveCount(1);
   const alternate = await register(page,primary,login,{name:'Second client in Personal',configure:false});
   const alternateApp = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Second client in Personal',exact:true})});
+  await alternateApp.getByLabel('Member',{exact:true}).selectOption({label:email});
   await alternateApp.getByRole('button',{name:'Assign website'}).click();
   await expect(alternateApp.getByRole('button',{name:'Remove access'})).toBeVisible();
   const alternateAuth = await authRequest({client_id:alternate.client});
@@ -645,6 +654,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
       name, configure:false, authMethod:'client_secret_post', allowNoPkce
     });
     const app = page.locator('section.card').filter({has:page.getByRole('heading',{name,exact:true})});
+    await app.getByLabel('Member',{exact:true}).selectOption({label:email});
     await app.getByRole('button',{name:'Assign website'}).click();
     await expect(app.getByRole('button',{name:'Remove access'})).toBeVisible();
     return client;
@@ -669,14 +679,15 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await tokenExchange(primary,legacy,protectedCode,'x'.repeat(43))).status).toBe(400);
   expect((await tokenExchange(primary,legacy,protectedCode,protectedRequest.verifier)).status).toBe(200);
 
-  await page.locator('.page-header').getByRole('button',{name:'Register application',exact:true}).click();
-  await expect(page.getByLabel('Website name')).toHaveValue('');
-  await expect(page.getByLabel('Exact HTTPS callback URL')).toHaveValue('');
-  await expect(page.getByLabel('Website login URL')).toHaveValue('');
+  await page.locator('.page-header').getByRole('button',{name:'Add application',exact:true}).click();
+  await expect(page.getByLabel('Application name')).toHaveValue('');
+  await expect(page.getByLabel('Redirect URI 1',{exact:true})).toHaveValue('');
+  await expect(page.getByLabel('Launch URL (optional)')).toHaveValue('');
+  await expect(page.getByRole('radio',{name:'Skip consent (First-party)',exact:true})).toBeChecked();
+  await page.getByText('Advanced OIDC settings',{exact:true}).click();
   await expect(page.getByRole('radio',{name:'client_secret_basic',exact:true})).toBeChecked();
-  await expect(page.getByRole('checkbox',{name:/Trust this first-party/})).not.toBeChecked();
-  await expect(page.getByRole('checkbox',{name:/Allow this confidential/})).toHaveCount(0);
-  await page.getByRole('dialog',{name:'Register an application'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  await expect(page.getByRole('checkbox',{name:/Allow legacy clients to omit PKCE/})).toHaveCount(0);
+  await page.getByRole('dialog',{name:'Add application'}).getByRole('button',{name:'Cancel',exact:true}).click();
   const strictPost = await registerPost('Strict POST client',false);
   expectCallbackError(await authRequest({client_id:strictPost.client},undefined,true,false),'invalid_request');
   const strict = await authRequest({client_id:strictPost.client});
@@ -685,8 +696,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
 
 
   await exerciseGroupAccess({
-    page,member,browser,issuer:primary,login,email,password:memberPassword,client:first,
-    authRequest,tokenExchange,userinfo,switchProject,
+    page,projectB,member,browser,issuer:primary,login,email,password:memberPassword,client:first,
+    authRequest,tokenExchange,userinfo,
   });
 
   const freshGrant = await authRequest();
@@ -704,8 +715,8 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect((await account(member)).id).toBe(original.id);
   expectCallbackError(await authRequest({prompt:'none'}),'access_denied');
   await member.goto(login);
-  await expect(member.getByRole('heading',{name:'Website access required'})).toBeVisible();
-  await member.getByRole('button',{name:'Return to website'}).click();
+  await expect(member.getByRole('heading',{name:'Application access required'})).toBeVisible();
+  await member.getByRole('button',{name:'Return to application'}).click();
   await expect(member.locator('body')).toContainText('access_denied');
   let throttled;
   for (let i = 0; i <= 120; i++) {
@@ -719,20 +730,21 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   expect(throttled).toBeDefined();
   expectCallbackError(throttled,'temporarily_unavailable');
 
-  await exerciseDelegation({page,browser,email,consolePassword,memberPassword,ageRecords,holdConsoleResponse});
-  await exerciseDomains({page,browser,other,expectedSecond:separate,password:memberPassword,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse});
+  await exerciseDomains({page:operator,browser,other,expectedSecond:separate,password:memberPassword,ageRecords,register,invite,accept,signIn,tokenExchange,userinfo,holdConsoleResponse});
 
 
-  await switchProject(page,'Second');
+  page=projectB;
+  await loginProjectAdmin(page,secondary,projectAdminEmail,consolePassword);
   const navigationName = 'Website with a root login address';
   await register(page,secondary,'https://'+new URL(rp).hostname.toUpperCase()+':443',{
     name:navigationName,configure:false,
   });
   const navigationApp = page.locator('section.card').filter({has:page.getByRole('heading',{name:navigationName,exact:true})});
+  await navigationApp.getByLabel('Member',{exact:true}).selectOption({label:email});
   await navigationApp.getByRole('button',{name:'Assign website'}).click();
   await other.goto(secondary+'/account');
   const navigationLink = other.getByRole('link',{name:navigationName});
-  await expect(navigationLink).toHaveAttribute('href',rp+'/');
+  await expect(navigationLink).toHaveJSProperty('href',rp+'/');
   await navigationLink.click();
   await expect(other).toHaveURL(rp+'/');
   const key = async issuer => (await (await fixtureFetch(issuer+'/oauth/jwks')).json()).keys[0];
@@ -788,12 +800,12 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const bCode = new URL(beforeRetire.headers.get('location')).searchParams.get('code');
   expect(bCode).toBeTruthy();
 
-  await exercisePasskeys({operator:page,browser,email,memberPassword,ageRecords,register,
+  await exercisePasskeys({operator,projectAdmin:personal,browser,email,consolePassword,projectAdminEmail,memberPassword,ageRecords,register,
     expectedAccount:{...original,note:'saved test note'}});
-  await exercisePasskeyReview({owner:page,browser,email,memberPassword});
-  await exerciseMcp({owner:page,browser,email,memberPassword,reviewedMember:secondEmail,websiteAccess:activeB.access,ageRecords});
-  await page.getByRole('button',{name:'Second',exact:true}).click();
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
+  await exercisePasskeyReview({operator,projectAdmin:personal,projectB,browser,email,memberPassword});
+  await exerciseMcp({owner:personal,projectB,operator,browser,email,projectAdminEmail,consolePassword,memberPassword,reviewedMember:secondEmail,websiteAccess:activeB.access,ageRecords});
+  page=operator;
+  await openInstanceProject(page,'Second');
   await page.getByLabel('Confirm this change').check();
   await page.getByRole('button',{name:'Permanently retire project'}).click();
   await expect(page.locator('.page-eyebrow').getByText('Retired',{exact:true})).toBeVisible();

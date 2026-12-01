@@ -2,6 +2,12 @@
 
 [Home](../README.md) · English · [简体中文](operations.zh-CN.md)
 
+## Upgrade to unified Applications
+
+A deployment at migration 0023 can upgrade with the usual `git pull && docker compose up -d --build signstead`. Migration 0024 creates the parent application records, copies redirect URI strings verbatim, and verifies the backfill in one transaction. Existing website clients retain their IDs, credentials, and assignments. Existing MCP resources and clients retain their IDs, credentials, permissions, and connections.
+
+Migration 0025 upgrades a database at 0023 or 0024 and preserves project members, issuer, signing keys, applications, grants, and the running OIDC and MCP state. Existing members keep the member role. Retained historical audit events record the actor type and email where available. Delegated console accounts are removed, unredeemed legacy project invitations are revoked, and outstanding old member recovery links are removed. After upgrading, the instance console highlights each active project that needs its first native administrator invitation. Accept the new invitation and use `https://id.example1.com/admin` for project management.
+
 ## Reset a console administrator
 
 If instance administrators lose access, run the following command in an interactive terminal, replacing `admin@example.org` with the existing instance administrator's email:
@@ -10,7 +16,7 @@ If instance administrators lose access, run the following command in an interact
 docker compose exec signstead signstead recovery reset-console admin@example.org
 ```
 
-Open the private 30-minute link to reset the named administrator's password. In normal mode, issuing the link revokes previous console sessions and pending invitations while keeping existing passkeys. If an authenticator is lost or suspected compromised, append `--revoke-passkeys` to immediately revoke existing passkeys, console sessions, pending invitations, and pending member recovery links issued by that administrator, then finish the password reset before enrolling a new authenticator.
+Open the private 30-minute link to reset the named administrator's password. In normal mode, issuing the link revokes previous console sessions and pending invitations while keeping existing passkeys. If an authenticator is lost or suspected compromised, append `--revoke-passkeys` to immediately revoke existing passkeys, console sessions, pending invitations, and pending project administrator invitations and emergency recovery links issued by that administrator, then finish the password reset before enrolling a new authenticator.
 
 For member account recovery, see [Member account recovery](administration.md#member-account-recovery).
 
@@ -174,7 +180,7 @@ To restore:
    )
    ```
 
-   An existing target database stops creation. `scripts/restore-database.sh` creates the new database; if `pg_restore` fails inside its single transaction, the archive import rolls back while the newly created database remains (if a connection drop leaves commit status uncertain, keep public ingress closed and verify). Use a new target database if starting over. `signstead --pg-env recovery revoke-runtime` acts on the entire selected database: it drops restored Signstead sessions, passkey ceremonies, OIDC requests, codes and access tokens, MCP requests, consents, codes and access/refresh tokens, and pending claim and password recovery proofs; it revokes outstanding member and administrator invitations while keeping their history; and it invalidates pending TXT and HTTPS probes only for draft or paused projects that actually have pending verification, releasing temporary draft holds while preserving active bindings and paused frozen domains, issuers, and verification methods (for projects with pending verification, restart any needed domain proof from a new TXT/probe step, even if the proof in the backup was unexpired). The command reports whether anything changed and records a secret-free instance audit event when it makes a change (including domain-only changes). If it fails or the result is uncertain, retry while all Signstead processes are still stopped; a successful retry against the cleared database reports `"changed":false`.
+   An existing target database stops creation. `scripts/restore-database.sh` creates the new database; if `pg_restore` fails inside its single transaction, the archive import rolls back while the newly created database remains (if a connection drop leaves commit status uncertain, keep public ingress closed and verify). Use a new target database if starting over. `signstead --pg-env recovery revoke-runtime` acts on the entire selected database: it drops restored Signstead sessions, passkey ceremonies, OIDC requests, codes, access tokens and saved website consents, MCP requests, consents, codes and access/refresh tokens, and pending claim and password recovery proofs; it revokes outstanding member and administrator invitations while keeping their history; and it invalidates pending TXT and HTTPS probes only for draft or paused projects that actually have pending verification, releasing temporary draft holds while preserving active bindings and paused frozen domains, issuers, and verification methods (for projects with pending verification, restart any needed domain proof from a new TXT/probe step, even if the proof in the backup was unexpired). The command reports whether anything changed and records a secret-free instance audit event when it makes a change (including domain-only changes). If it fails or the result is uncertain, retry while all Signstead processes are still stopped; a successful retry against the cleared database reports `"changed":false`.
 
    Only after the entire restore, migration, and revocation block succeeds, run the optional administrator password reset interactively in the same target `--pg-env` environment with `SIGNSTEAD_ADMIN_HOST` exported and `ADMIN_EMAIL` set (use the 30-minute link via the isolated HTTPS route without capturing output):
 
@@ -196,7 +202,7 @@ To restore:
 
 ## Audit events and retention
 
-Instance administrators can open **Instance events** for instance-scoped events, and project or delegated administrators can use **Audit log** in a project for that project's events. Filter by action prefix, outcome, inclusive UTC dates, or correlation ID. The JSON export includes up to 10,000 matching events and omits actors and targets; narrow the filters for larger exports.
+Instance administrators can open **Instance events** for instance-scoped events and view retained project events from **Audit log** in the instance console. Project administrators can view their project’s audit log at `/admin`. Filter by action prefix, outcome, inclusive UTC dates, or correlation ID. JSON export includes up to 10,000 events with the captured actor and actor type. Narrow the filters for larger exports.
 
 New events record the outcome of the logged operation and a random correlation ID shared by writes in the same database transaction. A denied outcome is recorded when the application logs that decision, such as denied MCP consent. The correlation ID links recorded events from one transaction and does not track a user across separate requests. Older events keep unknown outcomes and correlation IDs. Views expose structured target identifiers and withhold free-form historical targets.
 

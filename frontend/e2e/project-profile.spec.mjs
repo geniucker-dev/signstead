@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -6,44 +6,13 @@ import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
 const email='profile@example.test';
 const otherEmail='other-profile@example.test';
 const password='synthetic profile password';
-const consoleApi='/api/console';
 const projectApi='/api/project';
 const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
-
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    let options;
-    if(body!==undefined){
-      const base=path.startsWith('/api/console')?'/api/console':'/api/project';
-      const {csrf}=await navigator.locks.request('signstead-csrf',async()=> (await fetch(base+'/csrf')).json());
-      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
-    }
-    const response=await fetch(path,options);
-    return {status:response.status,body:response.status===204?null:await response.json()};
-  },{path,body});
-}
-
-async function ok(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
-  return result.body;
-}
 
 function sql(statement) {
   const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-XqAt','-v','ON_ERROR_STOP=1','-c',statement]);
   expect(result.exitCode,result.stderr.toString()).toBe(0);
   return result.stdout.toString().trim();
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
 async function signIn(page,origin,recipient,password) {
@@ -67,8 +36,8 @@ async function enroll(page,name,email,displayName) {
   await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
-async function accept(operator,target,path,recipient) {
-  const {url}=await ok(operator,path+'/invite',{email:recipient});
+async function accept(operator,target,recipient) {
+  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(password);
   await target.getByLabel('Confirm password',{exact:true}).fill(password);
@@ -104,24 +73,26 @@ test('project profiles preserve legacy identity and disclose only the requested 
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const path=await activate(page,'Profile A',primary);
-  const otherPath=await activate(page,'Profile B',secondary);
+  const projectAdmin=await browser.newPage();
+  await createActiveProject(page,'Profile A',primary,{email:'primary-admin@example.test',password,administrator:projectAdmin});
+  const secondaryAdmin=await browser.newPage();
+  await createActiveProject(page,'Profile B',secondary,{email:'secondary-admin@example.test',password,administrator:secondaryAdmin});
   const member=await page.context().newPage();
   const separate=await page.context().newPage();
   const peerContext=await browser.newContext();
   const peer=await peerContext.newPage();
   const peerTab=await peerContext.newPage();
   try {
-    const initial=await accept(page,member,path,email);
-    const secondProject=await accept(page,separate,otherPath,email);
-    const peerInitial=await accept(page,peer,path,otherEmail);
+    const initial=await accept(projectAdmin,member,email);
+    const secondProject=await accept(secondaryAdmin,separate,email);
+    const peerInitial=await accept(projectAdmin,peer,otherEmail);
     expect(initial.profile).toMatchObject({display_name:null,username:null});
     await expect(member.getByLabel('Display name',{exact:true})).toHaveValue('');
     await expect(member.getByLabel('Username',{exact:true})).toHaveValue('');
     await member.goto(primary+'/account/security');
     await enroll(member,'Existing project passkey',email,email);
-    const app=await ok(page,path+'/clients',{name:'Local profile website',trusted:true,login_uri:rp+'/auth/login',redirect_uri:rp+'/auth/callback'});
-    await ok(page,path+'/grant',{client_id:app.id,user_id:initial.id,allow:true});
+    const app=await createWebsite(projectAdmin,{name:'Local profile website',trusted:true,login_uri:rp+'/auth/login',redirect_uri:rp+'/auth/callback'});
+    await ok(projectAdmin,projectAdminApi+'/grant',{client_id:app.id,user_id:initial.id,allow:true});
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
       body:JSON.stringify({issuer:primary,client:app.id,secret:app.secret})})).status).toBe(200);
     await member.goto(rp+'/auth/login');

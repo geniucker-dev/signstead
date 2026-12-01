@@ -102,7 +102,7 @@ pub(crate) async fn update(
         audit(
             &mut tx,
             Some(project.id),
-            Some(user),
+            AuditActor::project(project.id, user),
             "account.profile_updated",
             &user.to_string(),
         )

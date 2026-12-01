@@ -1,3 +1,4 @@
+import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState } from 'react';
 import * as Label from '@radix-ui/react-label';
 import {
@@ -5,7 +6,7 @@ import {
   Callout,
   EmptyState,
   Form,
-  message,
+
   SelectField,
   StatusBadge,
 } from './shared';
@@ -16,11 +17,20 @@ type Event = {
   action: string;
   target: string | null;
   actor: string | null;
+  actor_kind: 'instance' | 'project' | 'system' | 'legacy_console' | 'legacy_unknown';
   scope_change: { resource: string; kind: 'member' | 'group'; subject: string; scope: string } | null;
   at: string;
   result: 'succeeded' | 'denied' | null;
   correlation_id: string | null;
 };
+
+const actorKinds = {
+  instance: 'instanceAdministrator',
+  project: 'auditProjectActor',
+  system: 'auditSystemActor',
+  legacy_console: 'auditFormerConsoleActor',
+  legacy_unknown: 'auditUnknownActor',
+} as const;
 
 type Result = { events: Event[]; next: string | null };
 type View = Result & { filters: Record<string, string>; revision: number };
@@ -29,8 +39,9 @@ function query(fields: Record<string, string>) {
   return new URLSearchParams(Object.entries(fields).filter(([, value]) => value));
 }
 
-export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
-  const t = (en: string, cn: string) => (zh ? cn : en);
+export function AuditPanel({ path }: { path: string }) {
+  const { formatDateTime, formatError, formatPlural, t } = useI18n();
+
   const [view, setView] = useState<View>();
   const [filtering, setFiltering] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -39,10 +50,11 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
 
   async function applyFilters(filters: View['filters']) {
     const id = ++revision.current;
+    const isCurrent = () => revision.current === id;
     pendingFilter.current = true;
     setFiltering(true);
     try {
-      const result = await api<Result>(path + '?' + query(filters));
+      const result = await api<Result>(path + '?' + query(filters), undefined, { isCurrent });
       if (revision.current === id) {
         setView({ ...result, filters, revision: id });
         setError(undefined);
@@ -106,9 +118,8 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
       <section className="card">
         <div className="card-body">
           <Form
-            zh={zh}
             className="filter-bar"
-            submit={t('Filter events', '筛选事件')}
+            submit={t('filterEvents')}
             fullWidth
             action={async fields => {
               const normalized = Object.fromEntries(
@@ -119,7 +130,7 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
           >
             <div className="field field-full">
               <Label.Root className="field-label" htmlFor="audit-action">
-                {t('Action prefix', '动作前缀')}
+                {t('actionPrefix')}
               </Label.Root>
               <input
                 id="audit-action"
@@ -130,30 +141,30 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
               />
             </div>
 
-            <SelectField id="audit-result" name="result" label={t('Result', '结果')} defaultValue="">
-              <option value="">{t('All results', '全部结果')}</option>
-              <option value="succeeded">{t('Succeeded', '成功')}</option>
-              <option value="denied">{t('Denied', '已拒绝')}</option>
-              <option value="unknown">{t('Unknown', '未知')}</option>
+            <SelectField id="audit-result" name="result" label={t('result')} defaultValue="">
+              <option value="">{t('allResults')}</option>
+              <option value="succeeded">{t('succeeded')}</option>
+              <option value="denied">{t('denied')}</option>
+              <option value="unknown">{t('unknown')}</option>
             </SelectField>
 
             <div className="field field-full">
               <Label.Root className="field-label" htmlFor="audit-from">
-                {t('From date (UTC)', '起始日期（UTC）')}
+                {t('fromDateUTC')}
               </Label.Root>
               <input id="audit-from" name="from" className="input" type="date" />
             </div>
 
             <div className="field field-full">
               <Label.Root className="field-label" htmlFor="audit-through">
-                {t('Through date (UTC)', '截止日期（UTC）')}
+                {t('throughDateUTC')}
               </Label.Root>
               <input id="audit-through" name="through" className="input" type="date" />
             </div>
 
             <div className="field field-full">
               <Label.Root className="field-label" htmlFor="audit-correlation">
-                {t('Correlation ID', '关联 ID')}
+                {t('correlationID')}
               </Label.Root>
               <input
                 id="audit-correlation"
@@ -169,14 +180,14 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
 
       {Boolean(error) && (
         <Callout tone="danger" role="alert">
-          {message(error, zh)}
+          {formatError(error)}
         </Callout>
       )}
 
       {!view && !error && (
         <div className="callout callout-info" role="status">
           <span className="spinner" aria-hidden="true" />
-          <div className="callout-body">{t('Loading events…', '正在加载事件…')}</div>
+          <div className="callout-body">{t('loadingEvents')}</div>
         </div>
       )}
 
@@ -184,22 +195,18 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
         <section className="card">
           <div className="card-header">
             <div className="card-header-copy">
-              <h2>{t('Events', '事件记录')}</h2>
+              <h2>{t('events')}</h2>
               <p className="card-description">
-                {t(
-                  `Showing ${view.events.length} event${view.events.length === 1 ? '' : 's'} (max export 10,000)`,
-                  `已显示 ${view.events.length} 条事件（单次最多导出 10,000 条）`,
-                )}
+                {formatPlural(view.events.length, { one: 'auditEventCountOne', other: 'auditEventCountOther' })}
               </p>
             </div>
             <Form
               key={'export-' + view.revision}
-              zh={zh}
               variant="secondary"
               size="sm"
               className="form-inline-action"
               disabled={filtering}
-              submit={t('Export redacted JSON', '导出脱敏事件')}
+              submit={t('exportRedactedJSON')}
               action={download}
             />
           </div>
@@ -207,11 +214,8 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
           {!view.events.length ? (
             <EmptyState
               icon="audit"
-              title={t('No events match these filters', '没有符合条件的事件')}
-              description={t(
-                'Adjust the action prefix, outcome, UTC date range, or correlation ID above.',
-                '可调整上方的动作前缀、结果、UTC 日期范围或关联 ID 后重新筛选。',
-              )}
+              title={t('noEventsMatchTheseFilters')}
+              description={t('adjustTheActionPrefixOutcomeUTCDateRangeOrCorrelation')}
             />
           ) : (
             <ul className="item-list">
@@ -221,54 +225,53 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
                     <div className="item-row-title">
                       <code>{event.action}</code>
                       {event.result === 'succeeded' ? (
-                        <StatusBadge tone="success">{t('Succeeded', '成功')}</StatusBadge>
+                        <StatusBadge tone="success">{t('succeeded')}</StatusBadge>
                       ) : event.result === 'denied' ? (
-                        <StatusBadge tone="danger">{t('Denied', '已拒绝')}</StatusBadge>
+                        <StatusBadge tone="danger">{t('denied')}</StatusBadge>
                       ) : (
-                        <StatusBadge tone="neutral">{t('Unknown result', '结果未知')}</StatusBadge>
+                        <StatusBadge tone="neutral">{t('unknownResult')}</StatusBadge>
                       )}
                       <time
                         dateTime={event.at}
                         style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--ink-muted)' }}
                       >
-                        {new Date(event.at).toLocaleString(zh ? 'zh-CN' : 'en')}
+                        {formatDateTime(event.at)}
                       </time>
                     </div>
                     <div className="item-row-meta">
-                      {event.actor && (
-                        <span>
-                          {t('Actor', '操作者')}: {event.actor}
-                        </span>
-                      )}
+                      <span>
+                        {t('actor')}: {event.actor ?? t(actorKinds[event.actor_kind])}
+                      </span>
+                      {event.actor && <span className="tag">{t(actorKinds[event.actor_kind])}</span>}
                       {event.target && !event.scope_change && (
                         <span>
-                          {t('Target', '对象')}: <code>{event.target}</code>
+                          {t('target')}: <code>{event.target}</code>
                         </span>
                       )}
                       {event.scope_change && (
                         <>
                           <span>
-                            {t('Resource ID', '资源 ID')}: <code>{event.scope_change.resource}</code>
+                            {t('resourceID')}: <code>{event.scope_change.resource}</code>
                           </span>
                           <span>
                             {event.scope_change.kind === 'member'
-                              ? t('Member ID', '成员 ID')
-                              : t('Group ID', '群组 ID')}
+                              ? t('memberID')
+                              : t('groupID')}
                             : <code>{event.scope_change.subject}</code>
                           </span>
                           <span>
-                            {t('Scope', '权限范围')}: <code>{event.scope_change.scope}</code>
+                            {t('scope2')}: <code>{event.scope_change.scope}</code>
                           </span>
                         </>
                       )}
                       {event.project_id && (
                         <span>
-                          {t('Project ID', '项目 ID')}: <code>{event.project_id}</code>
+                          {t('projectID')}: <code>{event.project_id}</code>
                         </span>
                       )}
                       {event.correlation_id && (
                         <span>
-                          {t('Correlation ID', '关联 ID')}: <code>{event.correlation_id}</code>
+                          {t('correlationID')}: <code>{event.correlation_id}</code>
                         </span>
                       )}
                     </div>
@@ -281,16 +284,15 @@ export function AuditPanel({ path, zh }: { path: string; zh: boolean }) {
           {view.next && (
             <div className="card-footer">
               <span className="field-help">
-                {t('More events are available.', '还有更早的事件记录。')}
+                {t('moreEventsAreAvailable')}
               </span>
               <Form
                 key={'older-' + view.revision}
-                zh={zh}
                 variant="secondary"
                 size="sm"
                 className="form-inline-action"
                 disabled={filtering}
-                submit={t('Load older events', '加载更早事件')}
+                submit={t('loadOlderEvents')}
                 action={loadOlder}
               />
             </div>

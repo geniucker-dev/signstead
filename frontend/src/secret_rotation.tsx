@@ -1,3 +1,4 @@
+import { useI18n } from './i18n/context';
 import { Fragment } from 'react';
 import { Form, Icon } from './shared';
 
@@ -21,16 +22,17 @@ export function SecretRotation({
   object,
   kind,
   active,
-  zh,
+
   change,
 }: {
   object: SecretState;
   kind: Kind;
   active: boolean;
-  zh: boolean;
+
   change: (name: string, body: SecretChange) => Promise<void>;
 }) {
-  const t = (en: string, cn: string) => (zh ? cn : en);
+  const { formatDateTime, t } = useI18n();
+
   const expiry = object.previous_secret_expires_at;
   const perform = (operation: SecretChange['operation']) =>
     change(object.name, { kind, id: object.id, revision: object.secret_revision, operation });
@@ -43,12 +45,12 @@ export function SecretRotation({
         <div className="surface-inset">
           <div>
             <strong style={{ fontSize: 'var(--text-sm)' }}>
-              {t('Secret rotation in progress', '密钥轮换过渡期')}
+              {t('secretRotationInProgress')}
             </strong>
             <p className="field-help">
-              {t('Previous secret expires', '旧密钥到期时间')}{' '}
+              {t('previousSecretExpires')}{' '}
               <time dateTime={expiry}>
-                {new Date(expiry).toLocaleString(zh ? 'zh-CN' : 'en', {
+                {formatDateTime(expiry, {
                   dateStyle: 'medium',
                   timeStyle: 'long',
                 })}
@@ -58,39 +60,34 @@ export function SecretRotation({
           {active && (
             <>
               <Form
-                zh={zh}
                 variant="danger-outline"
                 size="sm"
-                submit={t('Revoke previous secret', '撤销旧密钥')}
+                submit={t('revokePreviousSecret')}
                 action={() => perform('revoke_previous')}
               >
                 <label className="check-row">
                   <input required type="checkbox" />
                   <span>
-                    {t('Stop accepting the previous secret immediately.', '立即停止接受旧密钥。')}
+                    {t('stopAcceptingThePreviousSecretImmediately')}
                   </span>
                 </label>
               </Form>
               <details className="disclosure">
                 <summary>
-                  <span>{t('Lost the new secret?', '新密钥未保存？')}</span>
+                  <span>{t('lostTheNewSecret')}</span>
                   <Icon name="chevron-down" size={16} />
                 </summary>
                 <div className="disclosure-body">
                   <Form
-                    zh={zh}
                     variant="secondary"
                     size="sm"
-                    submit={t('Replace new secret', '替换新密钥')}
+                    submit={t('replaceNewSecret')}
                     action={() => perform('replace_new')}
                   >
                     <label className="check-row">
                       <input required type="checkbox" />
                       <span>
-                        {t(
-                          'Invalidate the new secret just issued. The previous secret keeps its original expiration time.',
-                          '让刚签发的新密钥立即失效。旧密钥保留原到期时间。',
-                        )}
+                        {t('invalidateTheNewSecretJustIssuedThePreviousSecretKeeps')}
                       </span>
                     </label>
                   </Form>
@@ -102,24 +99,20 @@ export function SecretRotation({
       ) : (
         <details className="disclosure">
           <summary>
-            <span>{t('Rotate secret', '轮换密钥')}</span>
+            <span>{t('rotateSecret')}</span>
             <Icon name="chevron-down" size={16} />
           </summary>
           <div className="disclosure-body">
             <Form
-              zh={zh}
               variant="secondary"
               size="sm"
-              submit={t('Rotate secret', '轮换密钥')}
+              submit={t('rotateSecret')}
               action={() => perform('rotate')}
             >
               <label className="check-row">
                 <input required type="checkbox" />
                 <span>
-                  {t(
-                    'Issue a new secret and keep accepting the previous one for 24 hours.',
-                    '签发新密钥，并继续接受旧密钥 24 小时。',
-                  )}
+                  {t('issueANewSecretAndKeepAcceptingThePreviousOne')}
                 </span>
               </label>
             </Form>

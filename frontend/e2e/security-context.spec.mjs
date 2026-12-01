@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {admin,primary,fixtureFetch} from './network.mjs';
 
@@ -7,40 +7,10 @@ const oldPassword='synthetic security context password';
 const consoleApi='/api/console';
 const projectApi='/api/project';
 
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    let options;
-    if(body!==undefined){
-      const base=path.startsWith('/api/console')?'/api/console':'/api/project';
-      const {csrf}=await navigator.locks.request('signstead-csrf',async()=> (await fetch(base+'/csrf')).json());
-      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
-    }
-    const response=await fetch(path,options);
-    return {status:response.status,body:response.status===204?null:await response.json()};
-  },{path,body});
-}
-
-async function ok(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
-  return result.body;
-}
-
 function sql(statement) {
   const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-XqAt','-v','ON_ERROR_STOP=1','-c',statement]);
   expect(result.exitCode,result.stderr.toString()).toBe(0);
   return result.stdout.toString().trim();
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
 async function signIn(page,origin,recipient,password) {
@@ -62,8 +32,8 @@ async function enroll(page,name) {
   await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
-async function accept(operator,target,path,recipient) {
-  const {url}=await ok(operator,path+'/invite',{email:recipient});
+async function accept(operator,target,recipient) {
+  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
   await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
@@ -74,7 +44,7 @@ async function accept(operator,target,path,recipient) {
 
 const proof=snapshot=>({account_id:snapshot.account.id,current_session_id:snapshot.sessions.find(row=>row.current).id});
 
-test('stale account security forms cannot modify a replacement session or its passkeys',async({page})=>{
+test('stale account security forms cannot modify a replacement session or its passkeys',async({page,browser})=>{
   test.setTimeout(135_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Administrator email',{exact:true}).fill(email);
@@ -82,12 +52,13 @@ test('stale account security forms cannot modify a replacement session or its pa
   await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const project=await activate(page,'Security context',primary);
+  const projectAdmin=await browser.newPage();
+  await createActiveProject(page,'Security context',primary,{email:'primary-admin@example.test',password:oldPassword,administrator:projectAdmin});
   const target=await page.context().newPage();
   const otherTab=await page.context().newPage();
   target.setDefaultTimeout(12_000);
   otherTab.setDefaultTimeout(12_000);
-  await accept(page,target,project,email);
+  await accept(projectAdmin,target,email);
 
   for(const [origin,base,security,table] of [
     [primary,projectApi,'/account/security','project_sessions'],
@@ -196,7 +167,7 @@ test('stale account security forms cannot modify a replacement session or its pa
       ? `UPDATE console_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE id='${session}'`
       : `UPDATE project_users SET password_hash='${hash}' WHERE ${account}`;
     sql(`BEGIN; SET LOCAL lock_timeout='500ms'; ${exclusive}; ${mutate}; COMMIT;`);
-    expect(await pending).toEqual({status:409,body:{error:'security_session_changed'}});
+    expect(await pending).toMatchObject({status:409,body:{error:'security_session_changed'}});
     expect(changes()).toBe(prior);
     expect(audits()).toBe(auditCount);
   }

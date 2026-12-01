@@ -1,0 +1,433 @@
+import {expect,test} from '@playwright/test';
+import {createHash,randomBytes} from 'node:crypto';
+import {mkdir} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {chooseLanguage,createActiveProject} from './console-ui.mjs';
+import {admin,fixtureFetch,primary,rp} from './network.mjs';
+
+const password='synthetic applications fixture password';
+const email='member@example.test';
+const project='Northstar Studio';
+const website='Studio Library';
+const renamedWebsite='Studio Archive';
+const resource='Studio Data API';
+const callback=rp+'/auth/callback';
+const secondCallback=rp+'/auth/alternate-callback';
+const launch='https://portal.signstead.test/library';
+const revisedLaunch='https://portal.signstead.test/archive';
+const screenshots=process.env.SIGNSTEAD_TEST_LIVE_SHOTS ?? (process.env.SIGNSTEAD_TEST_APPLICATION_SHOTS==='1'
+  ? fileURLToPath(new URL('../test-results/live-shots/', import.meta.url)) : undefined);
+const desktop={width:1440,height:900};
+const mobile={width:390,height:844};
+const applicationPage=page=>page.locator('.page-header').getByRole('button',{name:'Add application',exact:true});
+const card=(page,name)=>page.locator('section.card').filter({has:page.getByRole('heading',{name,exact:true})});
+const button=(page,name)=>page.getByRole('button',{name,exact:true});
+const dialog=(page,name)=>page.getByRole('dialog',{name,exact:true});
+const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
+
+async function screenshot(page,name,{sidebar=false,desktopTarget,mobileDetail}={}) {
+  if(!screenshots) return;
+  await mkdir(screenshots,{recursive:true});
+  for(const [layout,size] of [['desktop',desktop],['mobile',mobile]]) {
+    await page.setViewportSize(size);
+    if (sidebar && layout==='mobile') await page.getByRole('button',{name:/Open navigation|打开导航/}).click();
+    await page.evaluate(()=>window.scrollTo(0,0));
+    if (layout==='desktop' && desktopTarget) await desktopTarget.scrollIntoViewIfNeeded();
+    await page.screenshot({path:join(screenshots,name+'-'+layout+'.png'),animations:'disabled'});
+    if (layout==='mobile' && mobileDetail) {
+      await mobileDetail.target.scrollIntoViewIfNeeded();
+      await page.screenshot({path:join(screenshots,name+'-'+mobileDetail.name+'-mobile.png'),animations:'disabled'});
+    }
+    if (sidebar && layout==='mobile') {
+      await page.getByRole('button',{name:/Close navigation|关闭导航/}).click();
+      await page.screenshot({path:join(screenshots,name+'-content-mobile.png'),animations:'disabled'});
+    }
+  }
+  await page.setViewportSize(desktop);
+}
+
+async function registerCredentials(page) {
+  const delivery=dialog(page,'Client credentials');
+  await expect(button(delivery,'Done')).toBeVisible();
+  const client=await delivery.locator('code:not([data-token-authentication])').innerText();
+  const secret=await delivery.getByLabel('Client secret',{exact:true}).inputValue();
+  await button(delivery,'Done').click();
+  return {client,secret};
+}
+
+
+function basic({client,secret}) {
+  return 'Basic '+Buffer.from(client+':'+secret).toString('base64');
+}
+
+function authorization(client,redirect) {
+  const verifier=randomBytes(32).toString('base64url');
+  const state=randomBytes(16).toString('hex');
+  const query=new URLSearchParams({
+    client_id:client,redirect_uri:redirect,response_type:'code',scope:'openid profile',state,
+    code_challenge:createHash('sha256').update(verifier).digest('base64url'),
+    code_challenge_method:'S256',
+  });
+  return {url:primary+'/oauth/authorize?'+query,verifier,state};
+}
+
+async function redeem(credentials,redirect,flow,code) {
+  expect(code).toBeTruthy();
+  const body=new URLSearchParams({
+    grant_type:'authorization_code',code,redirect_uri:redirect,code_verifier:flow.verifier,
+  });
+  if(!credentials.secret) body.set('client_id',credentials.client);
+  const headers=credentials.secret?{authorization:basic(credentials)}:{};
+  const response=await fixtureFetch(primary+'/oauth/token',{method:'POST',headers,body});
+  expect(response.status).toBe(200);
+  const tokens=await response.json();
+  expect(tokens).toMatchObject({access_token:expect.any(String),id_token:expect.any(String),token_type:'Bearer'});
+  return tokens;
+}
+
+async function oauthCookie(context) {
+  const cookie=(await context.cookies(primary)).find(item=>item.name==='__Host-signstead-project');
+  expect(cookie).toBeDefined();
+  return {cookie:cookie.name+'='+cookie.value};
+}
+
+test('unified applications, exact redirects, public CLI, explicit consent and system languages',async({page,browser})=>{
+  const pageErrors=[];
+  page.setDefaultTimeout(12_000);
+  const consoleErrors=[];
+  function observe(tab) {
+    tab.on('pageerror',error=>pageErrors.push(error.message));
+    tab.on('console',message=>{
+      const source=message.location().url || tab.url();
+      if(message.type()==='error' && [admin,primary].some(origin=>source===origin || source.startsWith(origin+'/'))) {
+        // Chromium reports expected 4xx API responses as network diagnostics.
+        if(!/^Failed to load resource: the server responded with a status of 4\d\d/.test(message.text())) {
+          consoleErrors.push(message.text());
+        }
+      }
+    });
+  }
+  const contexts=[];
+  async function open(options={}) {
+    const context=await browser.newContext(options);
+    contexts.push(context);
+    const tab=await context.newPage();
+    tab.setDefaultTimeout(12_000);
+    observe(tab);
+    return tab;
+  }
+
+  try {
+    observe(page);
+    await page.setViewportSize(desktop);
+    await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
+    await page.getByLabel('Administrator email',{exact:true}).fill('operator@example.test');
+    await page.getByLabel('Password',{exact:true}).fill(password);
+    await page.getByLabel('Confirm password',{exact:true}).fill(password);
+    await button(page,'Claim instance & create administrator').click();
+    const operator=page;
+    page=await operator.context().newPage();
+    observe(page);
+    await createActiveProject(operator,project,primary,{password,administrator:page});
+
+    const navigation=page.getByRole('navigation',{name:'Project admin'});
+    const projectNavigation=navigation;
+    await expect(projectNavigation.getByRole('button')).toHaveCount(5);
+    for(const name of ['Overview','Applications','Members & invites','Groups','Audit log']) {
+      await expect(projectNavigation.getByRole('button',{name:new RegExp('^'+name)})).toBeVisible();
+    }
+    await expect(navigation.getByRole('button',{name:/MCP authorization/})).toHaveCount(0);
+    await screenshot(page,'01-overview-en',{sidebar:true});
+    await page.locator('.language-menu-trigger').click();
+    for(const name of [/Follow system/,'English','简体中文']) {
+      await expect(page.getByRole('menuitemradio',{name,exact:typeof name==='string'})).toBeVisible();
+    }
+    await screenshot(page,'02-language-menu');
+    await page.keyboard.press('Escape');
+
+    const enConsole=await open({locale:'ja-JP',viewport:desktop});
+    await enConsole.goto(admin+'/console');
+    await expect(enConsole.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible();
+    await expect(enConsole.locator('html')).toHaveAttribute('lang','en');
+    await enConsole.goto(primary+'/login');
+    await expect(button(enConsole,'Sign in')).toBeVisible();
+    await expect(enConsole.locator('html')).toHaveAttribute('lang','en');
+
+    const zhConsole=await open({locale:'zh-CN',viewport:desktop,storageState:{cookies:await page.context().cookies(admin),origins:[]}});
+    await zhConsole.goto(admin+'/console');
+    await expect(zhConsole.getByRole('heading',{name:'项目',exact:true})).toBeVisible();
+    await expect(zhConsole.locator('html')).toHaveAttribute('lang','zh-CN');
+    expect(await zhConsole.evaluate(()=>localStorage.getItem('signstead-language'))).toBeNull();
+    await button(zhConsole,project).click();
+    await expect(zhConsole.getByRole('heading',{name:project,exact:true})).toBeVisible();
+    await screenshot(zhConsole,'03-overview-zh-CN',{sidebar:true});
+    await chooseLanguage(zhConsole,'English');
+    await expect(zhConsole.getByText('Infrastructure & handoff',{exact:true})).toBeVisible();
+    await expect(zhConsole.locator('html')).toHaveAttribute('lang','en');
+    await chooseLanguage(zhConsole,/Follow system/);
+    await expect(zhConsole.getByRole('heading',{name:project,exact:true})).toBeVisible();
+    await expect(zhConsole.locator('html')).toHaveAttribute('lang','zh-CN');
+    await zhConsole.goto(primary+'/login');
+    await expect(button(zhConsole,'登录')).toBeVisible();
+    await expect(zhConsole.locator('html')).toHaveAttribute('lang','zh-CN');
+
+    await page.bringToFront();
+    await navigation.getByRole('button',{name:/^Members & invites/}).click();
+    await button(page,'Invite members').click();
+    await page.getByLabel('Member email addresses',{exact:true}).fill(email);
+    await button(page,'Generate invitation links').click();
+    const invitation=await page.getByLabel('Invitation link',{exact:true}).inputValue();
+    await button(page,'Done').click();
+    const member=await open({viewport:desktop});
+    await member.goto(invitation);
+    await member.getByLabel('New password',{exact:true}).fill(password);
+    await member.getByLabel('Confirm password',{exact:true}).fill(password);
+    await button(member,'Accept invitation').click();
+    await expect(member).toHaveURL(primary+'/account');
+
+    await page.bringToFront();
+    await navigation.getByRole('button',{name:/^Applications/}).click();
+    await applicationPage(page).click();
+    const add=dialog(page,'Add application');
+    await add.getByLabel('Application name',{exact:true}).fill(website);
+    await add.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
+    await button(add,'Add redirect URI').click();
+    await add.getByLabel('Redirect URI 2',{exact:true}).fill(secondCallback);
+    await add.getByLabel('Launch URL (optional)',{exact:true}).fill(launch);
+    await add.getByText('Advanced OIDC settings',{exact:true}).click();
+    await screenshot(page,'04-add-oidc',{
+      mobileDetail:{name:'advanced',target:add.getByRole('radiogroup',{name:'Token authentication'})},
+    });
+    await button(add,'Add application').click();
+    const oidc=await registerCredentials(page);
+    const original=card(page,website);
+    await button(original,'Assign website').click();
+    await expect(button(original,'Remove access')).toBeVisible();
+    const filters=page.getByRole('radiogroup',{name:'Application type'});
+    await expect(filters).toHaveCount(0);
+    await screenshot(page,'05-applications-oidc-only');
+
+    const session=await oauthCookie(member.context());
+    for(const redirect of [callback,secondCallback]) {
+      const flow=authorization(oidc.client,redirect);
+      const response=await fixtureFetch(flow.url,{headers:session});
+      expect(response.status).toBe(303);
+      const destination=new URL(response.headers.get('location'));
+      expect(destination.origin+destination.pathname).toBe(redirect);
+      expect(destination.searchParams.get('state')).toBe(flow.state);
+      await redeem(oidc,redirect,flow,destination.searchParams.get('code'));
+    }
+    await member.reload();
+    await expect(member.getByRole('link',{name:website})).toHaveAttribute('href',launch);
+
+    await page.bringToFront();
+    await applicationPage(page).click();
+    await add.getByRole('radio',{name:'API / MCP service',exact:true}).check();
+    await add.getByLabel('Service name',{exact:true}).fill(resource);
+    await add.getByLabel('Resource URI',{exact:true}).fill(rp+'/mcp');
+    await button(add,'Add scope').click();
+    for(const [index,[scope,description]] of [['studio.read','Read studio records'],['studio.write','Update studio records']].entries()) {
+      await add.getByLabel('Scope',{exact:true}).nth(index).fill(scope);
+      await add.getByLabel('Description',{exact:true}).nth(index).fill(description);
+    }
+    await screenshot(page,'06-add-api-mcp');
+    await button(add,'Add application').click();
+    const resourceDelivery=dialog(page,'Resource introspection credentials');
+    await expect(resourceDelivery.getByLabel('Resource secret',{exact:true})).toBeVisible();
+    await button(resourceDelivery,'Done').click();
+
+    for(const [filter,webVisible,apiVisible] of [['Web (OIDC)',true,false],['API & MCP',false,true],['All',true,true]]) {
+      await filters.getByRole('radio',{name:filter,exact:true}).check();
+      await expect(original).toHaveCount(webVisible?1:0);
+      await expect(card(page,resource)).toHaveCount(apiVisible?1:0);
+    }
+    await screenshot(page,'07-applications-mixed');
+
+    const resourceCard=card(page,resource);
+    await button(resourceCard,'Add client').click();
+    const addClient=dialog(page,'Add client');
+    await addClient.getByLabel('Client name',{exact:true}).fill('Studio Integration');
+    await addClient.getByLabel('Redirect URI 1',{exact:true}).fill(callback);
+    await addClient.getByRole('checkbox',{name:/studio\.read/}).check();
+    await button(addClient,'Add client').click();
+    const clientDelivery=dialog(page,'MCP client credentials');
+    await expect(clientDelivery.getByLabel('MCP client secret',{exact:true})).toBeVisible();
+    await button(clientDelivery,'Done').click();
+    await expect(resourceCard.getByRole('heading',{name:'Studio Integration',exact:true})).toBeVisible();
+    await button(resourceCard,'Edit client').click();
+    const editClient=dialog(page,'Edit client');
+    await editClient.getByLabel('Client name',{exact:true}).fill('Updated Integration');
+    await editClient.getByLabel('Redirect URI 1',{exact:true}).fill(secondCallback);
+    await button(editClient,'Save changes').click();
+    await expect(resourceCard.getByRole('heading',{name:'Updated Integration',exact:true})).toBeVisible();
+    await expect(resourceCard.getByText(secondCallback,{exact:true})).toBeVisible();
+    await button(resourceCard,'Delete client').click();
+    const deleteClient=dialog(page,'Delete client');
+    await deleteClient.getByRole('checkbox').check();
+    await button(deleteClient,'Delete client').click();
+    await expect(resourceCard.getByRole('heading',{name:'Updated Integration',exact:true})).toHaveCount(0);
+
+    await button(original,'Edit').click();
+    const edit=dialog(page,'Edit application');
+    await edit.getByLabel('Application name',{exact:true}).fill(renamedWebsite);
+    const redirectInputs=edit.getByRole('textbox',{name:/^Redirect URI [0-9]+$/});
+    const redirects=await redirectInputs.evaluateAll(inputs=>inputs.map(input=>input.value));
+    expect(redirects).toEqual(expect.arrayContaining([callback,secondCallback]));
+    await button(edit,'Remove redirect URI '+(redirects.indexOf(secondCallback)+1)).click();
+    await button(edit,'Add redirect URI').click();
+    await edit.getByLabel('Redirect URI 2',{exact:true}).fill(rp+'/new-callback');
+    await edit.getByLabel('Launch URL (optional)',{exact:true}).fill(revisedLaunch);
+    await edit.getByRole('radio',{name:'Ask for consent',exact:true}).check();
+    await screenshot(page,'08-edit-application');
+    await button(edit,'Save changes').click();
+    const updated=card(page,renamedWebsite);
+    await expect(updated.getByText(callback,{exact:true})).toBeVisible();
+    await expect(updated.getByText(rp+'/new-callback',{exact:true})).toBeVisible();
+    await expect(updated.getByText(secondCallback,{exact:true})).toHaveCount(0);
+    const rejected=await fixtureFetch(authorization(oidc.client,secondCallback).url,{headers:session});
+    expect(rejected.status).toBe(400);
+    expect(rejected.headers.get('location')).toBeNull();
+
+    const result=await fixtureFetch(rp+'/fixture/config',{
+      method:'POST',headers:fixtureHeaders,body:JSON.stringify({issuer:primary,...oidc}),
+    });
+    expect(result.status).toBe(200);
+    await member.goto(primary+'/account');
+    await button(member,'Sign out').click();
+    await expect(member).toHaveURL(primary+'/login');
+    await member.goto(rp+'/auth/login');
+    await expect(member.getByRole('heading',{name:'Sign in to '+renamedWebsite,exact:true})).toBeVisible();
+    await member.getByLabel('Email',{exact:true}).fill(email);
+    await member.getByLabel('Password',{exact:true}).fill(password);
+    await button(member,'Sign in').click();
+    const consent=member.getByRole('heading',{name:'Authorize '+renamedWebsite,exact:true});
+    async function expectConsent() {
+      await expect(member).toHaveURL(new RegExp('^'+primary+'/login'));
+      await expect(consent).toBeVisible();
+      await expect(member.getByText('Requested information',{exact:true})).toBeVisible();
+      await expect(member.getByText('Account identifier',{exact:true})).toBeVisible();
+      await expect(member.getByText('Profile name and username',{exact:true})).toBeVisible();
+    }
+    await expectConsent();
+    await screenshot(member,'09-website-consent');
+    await button(member,'Deny').click();
+    await expect(member.locator('body')).toContainText('access_denied');
+    await member.goto(rp+'/auth/login');
+    await expectConsent();
+    await button(member,'Allow').click();
+    await expect(member).toHaveURL(rp+'/');
+    await expect(member.locator('body')).toContainText('"subject"');
+    await member.goto(rp+'/auth/login');
+    await expect(member).toHaveURL(rp+'/');
+    await expect(member.locator('body')).toContainText('"subject"');
+
+    await member.goto(primary+'/account');
+    await expect(member.getByRole('link',{name:renamedWebsite})).toHaveAttribute('href',revisedLaunch);
+    const connections=card(member,'Authorized connections');
+    const connection=connections.getByRole('listitem').filter({hasText:renamedWebsite});
+    await expect(connection).toContainText('openid · profile');
+    await screenshot(member,'10-member-account',{
+      desktopTarget:connections,mobileDetail:{name:'connections',target:connections},
+    });
+    await button(connection,'Disconnect').click();
+    await expect(connection).toHaveCount(0);
+    await member.goto(rp+'/auth/login');
+    await expectConsent();
+    await button(member,'Allow').click();
+    await expect(member).toHaveURL(rp+'/');
+
+    await page.bringToFront();
+    await button(updated,'Edit').click();
+    await edit.getByLabel('Launch URL (optional)',{exact:true}).clear();
+    await button(edit,'Save changes').click();
+    await expect(updated.getByText('Launch URL not set',{exact:true})).toBeVisible();
+    await member.goto(primary+'/account');
+    await expect(member.getByRole('link',{name:renamedWebsite})).toHaveCount(0);
+    await member.goto(rp+'/auth/login');
+    await expect(member).toHaveURL(rp+'/');
+    await expect(member.locator('body')).toContainText('"subject"');
+
+    await page.bringToFront();
+    await button(updated,'Disable').click();
+    await expect(button(updated,'Enable')).toBeVisible();
+    const currentSession=await oauthCookie(member.context());
+    const disabled=await fixtureFetch(authorization(oidc.client,callback).url,{headers:currentSession});
+    expect(disabled.status).toBe(303);
+    const disabledCallback=new URL(disabled.headers.get('location'));
+    expect(disabledCallback.searchParams.get('error')).toBe('unauthorized_client');
+    expect(disabledCallback.searchParams.has('code')).toBe(false);
+    await button(updated,'Enable').click();
+    await expect(button(updated,'Disable')).toBeVisible();
+
+    await applicationPage(page).click();
+    const nativeName='Studio CLI';
+    await add.getByLabel('Application name',{exact:true}).fill(nativeName);
+    await add.getByText('Advanced OIDC settings',{exact:true}).click();
+    await add.getByLabel('Client type',{exact:true}).selectOption({label:'Native / CLI (public)'});
+    await add.getByLabel('Redirect URI 1',{exact:true}).fill('http://localhost/callback');
+    await expect(add.getByText('Use the loopback IP address instead of localhost.',{exact:true})).toBeVisible();
+    await expect(button(add,'Add application')).toBeDisabled();
+    await add.getByLabel('Redirect URI 1',{exact:true}).fill('http://127.0.0.1/callback');
+    await button(add,'Add application').click();
+    await expect(add).toHaveCount(0);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    const nativeCard=card(page,nativeName);
+    await expect(nativeCard.getByText('Rotate secret',{exact:true})).toHaveCount(0);
+    const native={client:await nativeCard.getByLabel('Client ID',{exact:true}).inputValue()};
+    await expect(nativeCard.getByText('none',{exact:true})).toBeVisible();
+    await button(nativeCard,'Assign website').click();
+    await expect(button(nativeCard,'Remove access')).toBeVisible();
+
+    const listener=createServer((request,response)=>response.end(request.url));
+    await new Promise((resolve,reject)=>listener.listen(0,'127.0.0.1',resolve).once('error',reject));
+    try {
+      const redirect='http://127.0.0.1:'+listener.address().port+'/callback';
+      const flow=authorization(native.client,redirect);
+      const response=await fixtureFetch(flow.url,{headers:currentSession});
+      expect(response.status).toBe(303);
+      const destination=new URL(response.headers.get('location'));
+      expect(destination.origin+destination.pathname).toBe(redirect);
+      await member.goto(destination.href);
+      await expect(member.locator('body')).toContainText(flow.state);
+      const tokens=await redeem(native,redirect,flow,destination.searchParams.get('code'));
+      const userinfo=()=>fixtureFetch(primary+'/oauth/userinfo',{headers:{authorization:'Bearer '+tokens.access_token}});
+      expect((await userinfo()).status).toBe(200);
+      const revoked=await fixtureFetch(primary+'/oauth/revoke',{
+        method:'POST',body:new URLSearchParams({client_id:native.client,token:tokens.access_token}),
+      });
+      expect(revoked.status).toBe(200);
+      expect((await userinfo()).status).toBe(401);
+    } finally {
+      await new Promise(resolve=>listener.close(resolve));
+    }
+
+    await page.bringToFront();
+    await button(updated,'Delete application').click();
+    const deletion=dialog(page,'Delete application');
+    await expect(deletion.getByRole('checkbox')).not.toBeChecked();
+    await screenshot(page,'11-delete-application');
+    await button(deletion,'Cancel').click();
+    await expect(updated).toBeVisible();
+    const age=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-v','ON_ERROR_STOP=1','-c',
+      "UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '30 minutes'"]);
+    expect(age.exitCode,age.stderr.toString()).toBe(0);
+    await button(updated,'Delete application').click();
+    await deletion.getByRole('checkbox').check();
+    const reauth=page.waitForResponse(r=>r.request().method()==='DELETE' && r.url().includes('/applications/'));
+    await button(deletion,'Delete application').click();
+    expect(await (await reauth).json()).toEqual({error:'recent_login_required'});
+    await deletion.getByLabel('Current password',{exact:true}).fill(password);
+    await button(deletion,'Confirm password').click();
+    await expect(deletion.getByText('Identity confirmed. Retry the change.')).toBeVisible();
+    await expect(deletion.getByRole('checkbox')).toBeChecked();
+    await button(deletion,'Delete application').click();
+    await expect(deletion).toHaveCount(0);
+    await expect(updated).toHaveCount(0);
+  } finally {
+    await Promise.all(contexts.map(context=>context.close()));
+    expect(pageErrors,'uncaught browser errors').toEqual([]);
+    expect(consoleErrors,'application console.error messages').toEqual([]);
+  }
+});

@@ -36,3 +36,4 @@ sqlx-postgres = { path = "vendor/sqlx-postgres-0.8.6" }
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sqlx-core = "=0.8.6"
+tower = { version = "0.5", features = ["util"] }

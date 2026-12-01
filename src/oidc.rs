@@ -27,6 +27,10 @@ pub fn router() -> Router<App> {
             "/api/project/authorization/cancel",
             post(cancel_authorization),
         )
+        .route(
+            "/api/project/authorization/decision",
+            post(decide_authorization),
+        )
         .route("/oauth/token", post(exchange))
         .route("/oauth/userinfo", get(userinfo).post(userinfo))
 }
@@ -58,7 +62,7 @@ async fn discovery(
         "response_types_supported":["code"],
         "response_modes_supported":["query"],
         "grant_types_supported":["authorization_code"],
-        "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
+        "token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
         "subject_types_supported":["public"],
         "id_token_signing_alg_values_supported":["RS256"],
         "scopes_supported":["openid","profile","email"],
@@ -77,7 +81,8 @@ async fn oauth_metadata(
     let offline: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM mcp_clients c JOIN mcp_resources r
             ON (r.project_id,r.id)=(c.project_id,c.resource_id)
-            WHERE c.project_id=$1 AND c.enabled AND c.allow_offline AND r.enabled)",
+            JOIN applications a ON (a.project_id,a.id)=(r.project_id,r.application_id)
+            WHERE c.project_id=$1 AND c.enabled AND c.allow_offline AND a.enabled)",
     )
     .bind(project.id)
     .fetch_one(&mut *tx)
@@ -91,9 +96,9 @@ async fn oauth_metadata(
     Ok(public(
         json!({"issuer":iss,"authorization_endpoint":format!("{iss}/oauth/authorize"),
         "token_endpoint":format!("{iss}/oauth/token"),"introspection_endpoint":format!("{iss}/oauth/introspect"),
-        "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic"],
+        "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
         "jwks_uri":format!("{iss}/oauth/jwks"),"response_types_supported":["code"],"response_modes_supported":["query"],
-        "grant_types_supported":grants,"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],
+        "grant_types_supported":grants,"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
         "introspection_endpoint_auth_methods_supported":["client_secret_basic"],"code_challenge_methods_supported":["S256"],
         "request_uri_parameter_supported":false,"authorization_response_iss_parameter_supported":true}),
     ))
@@ -180,7 +185,10 @@ impl Authorization {
                 .nonce
                 .as_ref()
                 .is_some_and(|s| s.is_empty() || s.len() > 512)
-            || !matches!(self.prompt.as_deref(), None | Some("none" | "login"))
+            || !matches!(
+                self.prompt.as_deref(),
+                None | Some("none" | "login" | "consent" | "login consent" | "consent login")
+            )
             || self
                 .response_mode
                 .as_deref()
@@ -196,6 +204,22 @@ impl Authorization {
         }
         None
     }
+    fn prompts(&self, prompt: &str) -> bool {
+        self.prompt
+            .as_deref()
+            .is_some_and(|value| value.split(' ').any(|item| item == prompt))
+    }
+
+    fn scopes(&self) -> Vec<&str> {
+        let mut seen = HashSet::new();
+        self.scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .filter(|scope| seen.insert(*scope))
+            .collect()
+    }
+
     fn redirect(&self, project: &Project, key: &str, value: &str) -> Result<Response> {
         authorization_redirect(
             &self.redirect_uri,
@@ -214,14 +238,25 @@ pub(crate) fn authorization_redirect(
     key: &str,
     value: &str,
 ) -> Result<Response> {
-    let mut url = Url::parse(redirect_uri).map_err(|_| Error::internal())?;
-    url.query_pairs_mut()
+    let parsed = Url::parse(redirect_uri).map_err(|_| Error::internal())?;
+    let target = if redirect_uri.is_ascii() {
+        redirect_uri
+    } else {
+        parsed.as_str()
+    };
+    let mut response = url::form_urlencoded::Serializer::new(String::new());
+    response
         .append_pair(key, value)
         .append_pair("iss", project.origin()?);
     if let Some(state) = state.filter(|state| state.len() <= 1024) {
-        url.query_pairs_mut().append_pair("state", state);
+        response.append_pair("state", state);
     }
-    Ok(Redirect::to(url.as_str()).into_response())
+    let separator = match target.split_once('?') {
+        Some((_, "")) => "",
+        Some(_) => "&",
+        None => "?",
+    };
+    Ok(Redirect::to(&format!("{target}{separator}{}", response.finish())).into_response())
 }
 
 pub(crate) fn pkce(value: &str) -> bool {
@@ -230,21 +265,73 @@ pub(crate) fn pkce(value: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
 }
 
-async fn matches_client(
+#[derive(sqlx::FromRow)]
+struct Website {
+    name: String,
+    enabled: bool,
+    allow_no_pkce: bool,
+    consent_mode: String,
+    client_type: String,
+}
+
+async fn website(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,
-    redirect_uri: &str,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3)",
+    uri: &str,
+) -> Result<Option<Website>> {
+    let configured: Option<Website> = sqlx::query_as(
+        "SELECT a.name,a.enabled,c.allow_no_pkce,c.consent_mode,c.client_type
+         FROM clients c JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
+         WHERE c.project_id=$1 AND c.id=$2",
     )
     .bind(project)
     .bind(client)
-    .bind(redirect_uri)
-    .fetch_one(&mut **tx)
-    .await?)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(website) = configured {
+        if redirect_uris::matches(
+            tx,
+            redirect_uris::Kind::Website,
+            project,
+            client,
+            website.client_type == "native_public",
+            uri,
+        )
+        .await?
+        {
+            return Ok(Some(website));
+        }
+    }
+    Ok(None)
 }
+
+async fn needs_consent(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    request: &Authorization,
+    website: &Website,
+    user: Uuid,
+) -> Result<bool> {
+    if request.prompts("consent") {
+        return Ok(true);
+    }
+    if website.consent_mode == "implicit" {
+        return Ok(false);
+    }
+    let approved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM website_consents
+         WHERE project_id=$1 AND client_id=$2 AND user_id=$3 AND scopes @> $4::text[])",
+    )
+    .bind(project)
+    .bind(request.client_id)
+    .bind(user)
+    .bind(request.scopes())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(!approved)
+}
+
 async fn authorize(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -269,25 +356,28 @@ async fn authorize(
         return Ok(invalid_route());
     };
     let mut tx = project::active(&app, &project).await?;
-    let allow_no_pkce: Option<bool> = sqlx::query_scalar(
-        "SELECT allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3",
-    )
-    .bind(project.id)
-    .bind(client)
-    .bind(redirect_uri)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if allow_no_pkce.is_none() {
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM mcp_clients
-            WHERE project_id=$1 AND id=$2 AND redirect_uri=$3)",
+    let website = website(&mut tx, project.id, client, redirect_uri).await?;
+    if website.is_none() {
+        let native: Option<bool> = sqlx::query_scalar(
+            "SELECT client_type='native_public' FROM mcp_clients WHERE project_id=$1 AND id=$2",
         )
         .bind(project.id)
         .bind(client)
-        .bind(redirect_uri)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !known {
+        let Some(native) = native else {
+            return Ok(invalid_route());
+        };
+        if !redirect_uris::matches(
+            &mut tx,
+            redirect_uris::Kind::ResourceClient,
+            project.id,
+            client,
+            native,
+            redirect_uri,
+        )
+        .await?
+        {
             return Ok(invalid_route());
         }
     }
@@ -305,7 +395,7 @@ async fn authorize(
         .iter()
         .map(|(key, value)| (key.to_string(), json!(value)))
         .collect();
-    let Some(allow_no_pkce) = allow_no_pkce else {
+    let Some(website) = website else {
         return mcp::authorize(&app, &project, tx, client, redirect_uri, fields).await;
     };
     let Ok(input) = serde_json::from_value::<Authorization>(Value::Object(fields)) else {
@@ -317,21 +407,28 @@ async fn authorize(
             "invalid_request",
         );
     };
-    if let Some(error) = input.validation_error(allow_no_pkce) {
+    if !website.enabled {
+        return input.redirect(&project, "error", "unauthorized_client");
+    }
+    if let Some(error) = input.validation_error(website.allow_no_pkce) {
         return input.redirect(&project, "error", error);
     }
     let active_session = project::session(&mut tx, &headers, project.id).await?;
-    if input.prompt.as_deref() != Some("login")
+    if !input.prompts("login")
         && let Some((user, ref session)) = active_session
     {
         if website_access::assigned(&mut tx, project.id, input.client_id, user).await? {
-            return issue_code(tx, &project, input, user, session.clone()).await;
-        }
-        if input.prompt.as_deref() == Some("none") {
+            if !needs_consent(&mut tx, project.id, &input, &website, user).await? {
+                return issue_code(tx, &project, input, user, session.clone()).await;
+            }
+            if input.prompts("none") {
+                return input.redirect(&project, "error", "consent_required");
+            }
+        } else if input.prompts("none") {
             return input.redirect(&project, "error", "access_denied");
         }
     }
-    if input.prompt.as_deref() == Some("none") {
+    if input.prompts("none") {
         return input.redirect(&project, "error", "login_required");
     }
     if app
@@ -364,21 +461,128 @@ fn transaction_cookie(transaction: &str) -> String {
     format!("{BROWSER_COOKIE}-{transaction}")
 }
 
-fn login_location(transaction: &str, request: &Authorization) -> String {
-    let lang = request.ui_locales.as_deref().and_then(|locales| {
-        locales.split_ascii_whitespace().find_map(|locale| {
-            match locale.to_ascii_lowercase().as_str() {
-                "zh" | "zh-cn" | "zh-hans" => Some("zh-CN"),
-                "en" | "en-us" | "en-gb" => Some("en"),
-                _ => None,
-            }
-        })
-    });
-    let mut location = format!("/login?transaction={transaction}");
-    if let Some(lang) = lang {
-        location.push_str(&format!("&lang={lang}"));
+pub(crate) fn locale_query(raw: Option<&str>) -> String {
+    let Some(raw) = raw.filter(|input| input.len() <= 256) else {
+        return String::new();
+    };
+    let locales = raw
+        .split(' ')
+        .filter(|tag| language_tag(tag))
+        .collect::<Vec<_>>();
+    if locales.is_empty() {
+        return String::new();
     }
-    location
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("ui_locales", &locales.join(" "));
+    format!("&{}", query.finish())
+}
+
+// RFC 5646 syntax, independent of which languages the frontend currently serves.
+fn language_tag(tag: &str) -> bool {
+    let tag = tag.to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "art-lojban"
+            | "cel-gaulish"
+            | "en-gb-oed"
+            | "i-ami"
+            | "i-bnn"
+            | "i-default"
+            | "i-enochian"
+            | "i-hak"
+            | "i-klingon"
+            | "i-lux"
+            | "i-mingo"
+            | "i-navajo"
+            | "i-pwn"
+            | "i-tao"
+            | "i-tay"
+            | "i-tsu"
+            | "no-bok"
+            | "no-nyn"
+            | "sgn-be-fr"
+            | "sgn-be-nl"
+            | "sgn-ch-de"
+            | "zh-guoyu"
+            | "zh-hakka"
+            | "zh-min"
+            | "zh-min-nan"
+            | "zh-xiang"
+    ) {
+        return true;
+    }
+    let alpha = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
+    let numeric = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = tag.split('-').peekable();
+    if parts.clone().any(|part| {
+        !(1..=8).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+    }) {
+        return false;
+    }
+    let language = parts.next().unwrap_or_default();
+    if language == "x" {
+        return parts.next().is_some();
+    }
+    if !(2..=8).contains(&language.len()) || !alpha(language) {
+        return false;
+    }
+    if language.len() <= 3 {
+        for _ in 0..3 {
+            if parts
+                .next_if(|part| part.len() == 3 && alpha(part))
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+    parts.next_if(|part| part.len() == 4 && alpha(part));
+    parts.next_if(|part| (part.len() == 2 && alpha(part)) || (part.len() == 3 && numeric(part)));
+    let mut variants = HashSet::new();
+    while let Some(variant) = parts
+        .next_if(|part| part.len() >= 5 || (part.len() == 4 && part.as_bytes()[0].is_ascii_digit()))
+    {
+        if !variants.insert(variant) {
+            return false;
+        }
+    }
+    let mut extensions = HashSet::new();
+    while let Some(singleton) = parts.next() {
+        if singleton == "x" {
+            return parts.next().is_some();
+        }
+        if singleton.len() != 1
+            || !extensions.insert(singleton)
+            || parts.next_if(|part| part.len() >= 2).is_none()
+        {
+            return false;
+        }
+        while parts.next_if(|part| part.len() >= 2).is_some() {}
+    }
+    true
+}
+
+pub(crate) async fn bind_pending_member(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    headers: &HeaderMap,
+    transaction: &str,
+    user: Uuid,
+) -> Result<()> {
+    if let Some(browser) = security::cookie(headers, &transaction_cookie(transaction)) {
+        sqlx::query("UPDATE authorizations SET member_id=$4
+            WHERE project_id=$1 AND digest=$2 AND browser_digest=$3 AND expires_at>clock_timestamp()")
+            .bind(project).bind(digest(transaction)).bind(digest(&browser)).bind(user)
+            .execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+fn login_location(transaction: &str, request: &Authorization) -> String {
+    format!(
+        "/login?transaction={transaction}{}",
+        locale_query(request.ui_locales.as_deref())
+    )
 }
 
 fn local_problem(headers: &HeaderMap, code: &'static str, page: &str) -> Response {
@@ -445,7 +649,7 @@ async fn authorized_session(
     let Some((user, session)) = project::session(tx, headers, project).await? else {
         return Ok(None);
     };
-    if request.prompt.as_deref() == Some("login") {
+    if request.prompts("login") {
         let fresh: bool = sqlx::query_scalar(
             "SELECT s.authenticated_at >= a.created_at FROM project_sessions s JOIN authorizations a USING (project_id)
              WHERE s.project_id=$1 AND s.digest=$2 AND a.digest=$3",
@@ -465,24 +669,19 @@ async fn authorization_context(
 ) -> Result<Json<Value>> {
     let mut tx = project::active(&app, &project).await?;
     let request = authorization_request(&mut tx, project.id, &headers, &input.transaction).await?;
-    let client: String = sqlx::query_scalar(
-        "SELECT name FROM clients WHERE project_id=$1 AND id=$2 AND redirect_uri=$3",
+    let website = website(
+        &mut tx,
+        project.id,
+        request.client_id,
+        &request.redirect_uri,
     )
-    .bind(project.id)
-    .bind(request.client_id)
-    .bind(&request.redirect_uri)
-    .fetch_optional(&mut *tx)
     .await?
+    .filter(|website| website.enabled)
     .ok_or_else(|| Error::bad("invalid_authorization"))?;
     let session =
         authorized_session(&mut tx, &headers, project.id, &input.transaction, &request).await?;
     let (status, email, review) = if let Some((user, session)) = session {
-        sqlx::query("UPDATE authorizations SET member_id=$3 WHERE project_id=$1 AND digest=$2")
-            .bind(project.id)
-            .bind(digest(&input.transaction))
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
+        bind_pending_member(&mut tx, project.id, &headers, &input.transaction, user).await?;
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
                 .bind(project.id)
@@ -491,11 +690,15 @@ async fn authorization_context(
                 .await?;
         let status =
             if website_access::assigned(&mut tx, project.id, request.client_id, user).await? {
-                "ready"
+                if needs_consent(&mut tx, project.id, &request, &website, user).await? {
+                    "consent_required"
+                } else {
+                    "ready"
+                }
             } else {
                 "denied"
             };
-        let review = (status == "ready")
+        let review = matches!(status, "ready" | "consent_required")
             .then(|| security::authorization_review(&input.transaction, &session));
         (status, Some(email), review)
     } else {
@@ -503,7 +706,7 @@ async fn authorization_context(
     };
     tx.commit().await?;
     Ok(Json(
-        json!({"status":status,"email":email,"client":client,"review":review}),
+        json!({"status":status,"email":email,"client":website.name,"application":website.name,"scopes":request.scopes(),"review":review}),
     ))
 }
 
@@ -515,13 +718,14 @@ async fn cancel_authorization(
 ) -> Result<Response> {
     let mut tx = project::active(&app, &project).await?;
     let request = authorization_request(&mut tx, project.id, &headers, &input.transaction).await?;
-    if !matches_client(
+    if website(
         &mut tx,
         project.id,
         request.client_id,
         &request.redirect_uri,
     )
     .await?
+    .is_none_or(|site| !site.enabled)
     {
         return Err(Error::bad("invalid_authorization"));
     }
@@ -569,16 +773,16 @@ async fn continue_authorization(
         Err(Error(StatusCode::BAD_REQUEST, _)) => return Ok(invalid()),
         Err(error) => return Err(error),
     };
-    if !matches_client(
+    let Some(website) = website(
         &mut tx,
         project.id,
         request.client_id,
         &request.redirect_uri,
     )
     .await?
-    {
+    .filter(|website| website.enabled) else {
         return Ok(invalid());
-    }
+    };
     let Some((user, session)) =
         authorized_session(&mut tx, &headers, project.id, transaction, &request).await?
     else {
@@ -590,6 +794,7 @@ async fn continue_authorization(
             security::authorization_review(transaction, &session).as_bytes(),
         )
     }) || !website_access::assigned(&mut tx, project.id, request.client_id, user).await?
+        || needs_consent(&mut tx, project.id, &request, &website, user).await?
     {
         return Ok(Redirect::to(&login_location(transaction, &request)).into_response());
     }
@@ -602,6 +807,83 @@ async fn continue_authorization(
             .map_err(|_| Error::internal())?,
     );
     Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decision {
+    Approve,
+    Deny,
+}
+
+#[derive(Deserialize)]
+struct AuthorizationDecision {
+    transaction: String,
+    review: String,
+    decision: Decision,
+}
+
+async fn decide_authorization(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Json(input): Json<AuthorizationDecision>,
+) -> Result<Response> {
+    let invalid = || Error::bad("invalid_authorization");
+    let mut tx = project::changing_session(&app, &project).await?;
+    let request = authorization_request(&mut tx, project.id, &headers, &input.transaction).await?;
+    let website = website(
+        &mut tx,
+        project.id,
+        request.client_id,
+        &request.redirect_uri,
+    )
+    .await?
+    .filter(|website| website.enabled)
+    .ok_or_else(invalid)?;
+    let (user, session) =
+        authorized_session(&mut tx, &headers, project.id, &input.transaction, &request)
+            .await?
+            .ok_or_else(Error::unauthorized)?;
+    if !security::equal(
+        input.review.as_bytes(),
+        security::authorization_review(&input.transaction, &session).as_bytes(),
+    ) || !website_access::assigned(&mut tx, project.id, request.client_id, user).await?
+        || !(website.consent_mode == "explicit" || request.prompts("consent"))
+    {
+        return Err(invalid());
+    }
+    consume_authorization(&mut tx, project.id, &input.transaction).await?;
+    let action = match input.decision {
+        Decision::Approve => "oidc.consent_granted",
+        Decision::Deny => "oidc.consent_denied",
+    };
+    audit(
+        &mut tx,
+        Some(project.id),
+        AuditActor::project(project.id, user),
+        action,
+        &request.client_id.to_string(),
+    )
+    .await?;
+    let redirect = match input.decision {
+        Decision::Approve => {
+            sqlx::query("INSERT INTO website_consents (project_id,client_id,user_id,scopes)
+                VALUES ($1,$2,$3,$4) ON CONFLICT (project_id,client_id,user_id) DO UPDATE
+                SET scopes=ARRAY(SELECT DISTINCT scope FROM unnest(website_consents.scopes || EXCLUDED.scopes)
+                    AS scope ORDER BY scope),approved_at=clock_timestamp()")
+                .bind(project.id).bind(request.client_id).bind(user).bind(request.scopes())
+                .execute(&mut *tx).await?;
+            issue_code(tx, &project, request, user, session).await?
+        }
+        Decision::Deny => {
+            tx.commit().await?;
+            request.redirect(&project, "error", "access_denied")?
+        }
+    };
+    Ok(([(header::SET_COOKIE, clear_transaction_cookie(&input.transaction))],
+        Json(json!({"location":redirect.headers()[header::LOCATION].to_str().map_err(|_| Error::internal())?})))
+        .into_response())
 }
 
 async fn issue_code(
@@ -618,7 +900,7 @@ async fn issue_code(
     audit(
         &mut tx,
         Some(project.id),
-        Some(user),
+        AuditActor::project(project.id, user),
         "oidc.code_issued",
         &input.client_id.to_string(),
     )
@@ -673,6 +955,40 @@ pub(crate) fn invalid_client() -> Response {
         .into_response()
 }
 
+pub(crate) fn endpoint_credential(
+    headers: &HeaderMap,
+    id: Option<&str>,
+    secret: Option<&str>,
+) -> Result<Option<(Uuid, Option<String>, &'static str)>> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1 || secret.is_some() {
+            return Err(Error::bad("invalid_request"));
+        }
+        let Some((client, proof)) = client_credential(headers) else {
+            return Ok(None);
+        };
+        if id.is_some_and(|value| value.parse::<Uuid>().ok() != Some(client)) {
+            return Err(Error::bad("invalid_request"));
+        }
+        return Ok(Some((client, Some(proof), "client_secret_basic")));
+    }
+    let Some(client) = id.and_then(|value| value.parse::<Uuid>().ok()) else {
+        return Ok(None);
+    };
+    if secret.is_some_and(|value| value.len() != 43 || !pkce(value)) {
+        return Ok(None);
+    }
+    Ok(Some((
+        client,
+        secret.map(str::to_owned),
+        if secret.is_some() {
+            "client_secret_post"
+        } else {
+            "none"
+        },
+    )))
+}
+
 async fn exchange(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -680,37 +996,14 @@ async fn exchange(
     form: std::result::Result<Form<Exchange>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response> {
     let Form(input) = form.map_err(|_| Error::bad("invalid_request"))?;
-    let credential = if headers.contains_key(header::AUTHORIZATION) {
-        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
-            || input.client_secret.is_some()
-        {
-            return Err(Error::bad("invalid_request"));
-        }
-        let Some((id, secret)) = client_credential(&headers) else {
-            return Ok(invalid_client());
-        };
-        if input
-            .client_id
-            .as_deref()
-            .is_some_and(|body_id| body_id.parse::<Uuid>().ok() != Some(id))
-        {
-            return Err(Error::bad("invalid_request"));
-        }
-        Some((id, secret, "client_secret_basic"))
-    } else {
-        input
-            .client_id
-            .as_deref()
-            .and_then(|id| id.parse().ok())
-            .zip(input.client_secret.clone())
-            .map(|(id, secret)| (id, secret, "client_secret_post"))
-    };
-    let Some((client, secret, method)) = credential else {
+    let Some((client, secret, method)) = endpoint_credential(
+        &headers,
+        input.client_id.as_deref(),
+        input.client_secret.as_deref(),
+    )?
+    else {
         return Ok(invalid_client());
     };
-    if secret.len() != 43 || !pkce(&secret) {
-        return Ok(invalid_client());
-    }
     let mut tx = if input.grant_type == "refresh_token" {
         project::changing_session(&app, &project).await?
     } else {
@@ -721,23 +1014,27 @@ async fn exchange(
         #[sqlx(flatten)]
         secrets: secret_rotation::SecretDigests,
         allow_no_pkce: bool,
+        enabled: bool,
     }
     let expected: Option<WebsiteCredential> = sqlx::query_as(
         "SELECT secret_digest,
         CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
-        allow_no_pkce FROM clients WHERE project_id=$1 AND id=$2 AND token_auth_method=$3",
+        allow_no_pkce,a.enabled FROM clients c
+        JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
+        WHERE c.project_id=$1 AND c.id=$2 AND c.token_auth_method=$3",
     ).bind(project.id).bind(client).bind(method).fetch_optional(&mut *tx).await?;
     let Some(WebsiteCredential {
         secrets,
         allow_no_pkce,
+        enabled,
     }) = expected
     else {
-        return mcp::exchange(&project, tx, client, &secret, method, &input).await;
+        return mcp::exchange(&project, tx, client, secret.as_deref(), method, &input).await;
     };
     if input.resource.is_some() {
         return Err(Error::bad("invalid_request"));
     }
-    if !secrets.matches(&secret) {
+    if !secrets.authenticates(secret.as_deref()) {
         return Ok(invalid_client());
     }
     if input.grant_type != "authorization_code" {
@@ -779,8 +1076,18 @@ async fn exchange(
         (None, None) => allow_no_pkce,
         _ => false,
     };
-    if redirect != request.redirect_uri
+    if !enabled
+        || redirect != request.redirect_uri
         || !valid_verifier
+        || !redirect_uris::matches(
+            &mut tx,
+            redirect_uris::Kind::Website,
+            project.id,
+            client,
+            method == "none",
+            redirect,
+        )
+        .await?
         || !website_access::assigned(&mut tx, project.id, client, user).await?
     {
         return Err(invalid());
@@ -830,7 +1137,7 @@ async fn exchange(
     audit(
         &mut tx,
         Some(project.id),
-        Some(user),
+        AuditActor::project(project.id, user),
         "oidc.tokens_issued",
         &client.to_string(),
     )
@@ -873,8 +1180,10 @@ async fn userinfo(
         "SELECT t.user_id,t.scope,u.email,u.display_name,u.username FROM access_tokens t
         JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
         JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
+        JOIN clients c ON (c.project_id,c.id)=(t.project_id,t.client_id)
+        JOIN applications a ON (a.project_id,a.id)=(c.project_id,c.application_id)
 
-        WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp()
+        WHERE t.project_id=$1 AND t.digest=$2 AND t.expires_at>clock_timestamp() AND a.enabled
         AND EXISTS (SELECT 1 FROM website_access_sources w
             WHERE (w.project_id,w.client_id,w.user_id)=(t.project_id,t.client_id,t.user_id))
         AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'",
@@ -913,6 +1222,25 @@ async fn userinfo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_well_formed_locale_tags_independently_of_translation_support() {
+        for invalid in [
+            "en-US-FR",
+            "de-u",
+            "ja_JP",
+            "zh-<script>",
+            "en-oxendict-oxendict",
+            "fr-u-ca-u-nu",
+        ] {
+            assert!(!language_tag(invalid), "{invalid}");
+        }
+        assert_eq!(
+            locale_query(Some("ja-JP i-klingon en-US-FR zh-Hans-SG en-GB-u-nu-latn")),
+            "&ui_locales=ja-JP+i-klingon+zh-Hans-SG+en-GB-u-nu-latn"
+        );
+        assert!(locale_query(Some(&"en ".repeat(100))).is_empty());
+    }
 
     #[test]
     fn decodes_form_encoded_basic_credentials() {

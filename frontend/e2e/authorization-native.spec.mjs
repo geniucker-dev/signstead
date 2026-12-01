@@ -1,3 +1,5 @@
+import {claimProjectInvitation,checkedRequest,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
+import {randomUUID} from 'node:crypto';
 import {chromium,expect,test} from '@playwright/test';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -13,18 +15,6 @@ async function focusWindow(page,title) {
   await page.evaluate(title=>{document.title=title;},title);
   await expect.poll(()=>Bun.spawnSync(['python3',focusDriver,title]).exitCode).toBe(0);
   await expect.poll(()=>page.evaluate(()=>document.hasFocus())).toBe(true);
-}
-
-async function consoleCall(page,path,body,status=200) {
-  const result=await page.evaluate(async({path,body})=>{
-    const csrf=(await (await fetch('/api/console/csrf')).json()).csrf;
-    const response=await fetch('/api/console'+path,body===undefined ? {} : {
-      method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)
-    });
-    return {status:response.status,body:response.status===204 ? null : await response.json()};
-  },{path,body});
-  expect(result.status).toBe(status);
-  return result.body;
 }
 
 test('native first focus refreshes an unfocused OIDC and MCP page',async()=>{
@@ -62,29 +52,32 @@ async function verifyFirstFocus(page) {
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 
-  const {id}=await consoleCall(page,'/projects',{host:new URL(primary).host,name:'Authorization fixture'});
-  const path='/projects/'+id;
-  const proof=await (await fixtureFetch(primary+'/.well-known/signstead-domain-verify')).text();
-  await consoleCall(page,path+'/activate',{probe:proof},204);
-  const invite=await consoleCall(page,path+'/invite',{email:address});
-  await page.goto(invite.url);
-  await page.getByLabel('New password',{exact:true}).fill(password);
-  await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Accept invitation'}).click();
-  await expect(page).toHaveURL(primary+'/account');
-  const user=await page.evaluate(async()=>(await (await fetch('/api/project/account')).json()).id);
+  page.setDefaultTimeout(12_000);
+  const {first_admin_invite}=await checkedRequest(page,'/api/console/projects/bind',{
+    name:'Authorization fixture',host:new URL(primary).hostname,request_id:randomUUID(),
+    first_admin:{email:'authorization-admin@example.test',request_id:randomUUID()},
+  });
+  await claimProjectInvitation(page,first_admin_invite.url,password,{admin:true});
+  const invite=await checkedRequest(page,projectAdminApi+'/invite',{email:address});
+  const member=await page.context().browser().newPage();
+  await member.bringToFront();
+  await claimProjectInvitation(member,invite.url,password);
+  const {id:user}=await checkedRequest(member,'/api/project/account');
+  await member.context().close();
+  await page.bringToFront();
+  const website=await createWebsite(page,{name:'Native website',trusted:true,
+    redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login'});
+  await checkedRequest(page,projectAdminApi+'/grant',{client_id:website.id,user_id:user,allow:true});
+  const scope='sample.read';
+  const resource=await createResource(page,{name:'Native fixture resource',uri:resourceURI,
+    scopes:[{scope,description:'Read a synthetic sample'}]});
+  const mcp=await createMcpClient(page,resource,{name:'Native fixture MCP',redirect_uri:clientCallback,scopes:[scope]});
+  await checkedRequest(page,projectAdminApi+'/mcp/access',{resource:resource.id,scope,kind:'member',subject:user,allow:true});
+  await page.goto(primary+'/account');
   await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await expect(page).toHaveURL(primary+'/login');
   await page.goto(admin+'/console');
-  const website=await consoleCall(page,path+'/clients',{name:'Native website',trusted:true,
-    redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login'});
-  await consoleCall(page,path+'/grant',{client_id:website.id,user_id:user,allow:true},204);
-  const scope='sample.read';
-  const resource=await consoleCall(page,path+'/mcp/resources',{name:'Native fixture resource',uri:resourceURI,
-    scopes:[{scope,description:'Read a synthetic sample'}]});
-  const mcp=await consoleCall(page,path+'/mcp/clients',{name:'Native fixture MCP',redirect_uri:clientCallback,
-    resource:resource.id,scopes:[scope]});
-  await consoleCall(page,path+'/mcp/access',{resource:resource.id,scope,kind:'member',subject:user,allow:true},204);
+
   const config=async(path,value,status)=>{
     const result=await fixtureFetch(rp+path,{method:'POST',
       headers:{'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY},body:JSON.stringify(value)});
@@ -99,7 +92,7 @@ async function verifyFirstFocus(page) {
   const other=await popup;
   await expect(other).toHaveURL(admin+'/console');
   for (const [kind,start,endpoint,button] of [
-    ['OIDC','/auth/login','/api/project/authorization','Continue to website'],
+    ['OIDC','/auth/login','/api/project/authorization','Continue to application'],
     ['MCP','/mcp-client/connect','/api/project/mcp/consent','Allow connection'],
   ]) {
     await focusWindow(page,'Signstead Focus A');

@@ -123,7 +123,7 @@ pub(super) async fn revoke_session(
         audit(
             &mut tx,
             scope.project(),
-            Some(user),
+            scope.audit_actor(user),
             "account.session_revoked",
             &input.id.to_string(),
         )
@@ -221,7 +221,7 @@ pub(super) async fn change_password(
     audit(
         &mut tx,
         scope.project(),
-        Some(user),
+        scope.audit_actor(user),
         "account.password_changed",
         &user.to_string(),
     )

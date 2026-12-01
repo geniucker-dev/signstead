@@ -1,24 +1,17 @@
-use super::*;
+use crate::*;
+use axum::{Extension, extract::Path, routing::post};
+use console::label;
 
 pub fn router() -> Router<App> {
     Router::new()
-        .route("/api/console/projects/{id}/groups", post(create))
+        .route("/api/project/admin/groups", post(create))
+        .route("/api/project/admin/groups/{group}/rename", post(rename))
+        .route("/api/project/admin/groups/{group}/delete", post(delete))
         .route(
-            "/api/console/projects/{id}/groups/{group}/rename",
-            post(rename),
-        )
-        .route(
-            "/api/console/projects/{id}/groups/{group}/delete",
-            post(delete),
-        )
-        .route(
-            "/api/console/projects/{id}/groups/{group}/membership",
+            "/api/project/admin/groups/{group}/membership",
             post(membership),
         )
-        .route(
-            "/api/console/projects/{id}/groups/{group}/grant",
-            post(grant),
-        )
+        .route("/api/project/admin/groups/{group}/grant", post(grant))
 }
 
 #[derive(Deserialize)]
@@ -29,11 +22,12 @@ struct Name {
 async fn create(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(id): Path<Uuid>,
+    Extension(row): Extension<Project>,
     Json(input): Json<Name>,
 ) -> Result<StatusCode> {
     let name = label(&input.name)?;
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let id = row.id;
     let group = Uuid::new_v4();
     sqlx::query("INSERT INTO project_groups (project_id,id,name) VALUES ($1,$2,$3)")
         .bind(id)
@@ -44,7 +38,7 @@ async fn create(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        actor.audit(id),
         "group.created",
         &group.to_string(),
     )
@@ -56,11 +50,13 @@ async fn create(
 async fn rename(
     State(app): State<App>,
     headers: HeaderMap,
-    Path((id, group)): Path<(Uuid, Uuid)>,
+    Extension(row): Extension<Project>,
+    Path(group): Path<Uuid>,
     Json(input): Json<Name>,
 ) -> Result<StatusCode> {
     let name = label(&input.name)?;
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let id = row.id;
     let updated = sqlx::query("UPDATE project_groups SET name=$3 WHERE project_id=$1 AND id=$2")
         .bind(id)
         .bind(group)
@@ -74,7 +70,7 @@ async fn rename(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        actor.audit(id),
         "group.renamed",
         &group.to_string(),
     )
@@ -86,9 +82,11 @@ async fn rename(
 async fn delete(
     State(app): State<App>,
     headers: HeaderMap,
-    Path((id, group)): Path<(Uuid, Uuid)>,
+    Extension(row): Extension<Project>,
+    Path(group): Path<Uuid>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let id = row.id;
     let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE invites i SET revoked_at=COALESCE(i.revoked_at,clock_timestamp()),replaced=true FROM invite_groups g
          WHERE i.project_id=$1 AND g.project_id=i.project_id AND g.invite_digest=i.digest
@@ -110,7 +108,7 @@ async fn delete(
         audit(
             &mut tx,
             Some(id),
-            Some(actor),
+            actor.audit(id),
             "member.invite_cancelled_by_group",
             &format!("{group}/{invite}"),
         )
@@ -121,7 +119,7 @@ async fn delete(
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        actor.audit(id),
         "group.deleted",
         &group.to_string(),
     )
@@ -139,10 +137,12 @@ struct Membership {
 async fn membership(
     State(app): State<App>,
     headers: HeaderMap,
-    Path((id, group)): Path<(Uuid, Uuid)>,
+    Extension(row): Extension<Project>,
+    Path(group): Path<Uuid>,
     Json(input): Json<Membership>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let id = row.id;
     let user = input.user_id;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_groups g
@@ -176,7 +176,7 @@ async fn membership(
         audit(
             &mut tx,
             Some(id),
-            Some(actor),
+            actor.audit(id),
             if input.allow {
                 "group.member_added"
             } else {
@@ -199,10 +199,12 @@ struct Grant {
 async fn grant(
     State(app): State<App>,
     headers: HeaderMap,
-    Path((id, group)): Path<(Uuid, Uuid)>,
+    Extension(row): Extension<Project>,
+    Path(group): Path<Uuid>,
     Json(input): Json<Grant>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor, _) = active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let id = row.id;
     let client = input.client_id;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_groups g
@@ -235,7 +237,7 @@ async fn grant(
         audit(
             &mut tx,
             Some(id),
-            Some(actor),
+            actor.audit(id),
             if input.allow {
                 "website.group_assigned"
             } else {

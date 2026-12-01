@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -6,43 +6,11 @@ import {resourceURI,clientCallback} from './mcp-fixture.mjs';
 
 const email='rotation-owner@example.test';
 const password='synthetic rotation password';
-const consolePath='/api/console/projects';
 const websiteCallback=rp+'/auth/callback';
 const websiteLogin=rp+'/auth/login';
 const names={website:'Local OIDC site', post:'Local POST site', client:'Local MCP client', resource:'Local MCP resource'};
 const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
 const tables=['clients','mcp_clients','mcp_resources'];
-
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    let options;
-    if(body!==undefined){
-      const {csrf}=await (await fetch('/api/console/csrf')).json();
-      options={method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)};
-    }
-    const response=await fetch(path,options);
-    return {status:response.status,body:response.status===204?null:await response.json(),
-      cache:response.headers.get('cache-control')};
-  },{path,body});
-}
-
-async function ok(page,path,body) {
-  const response=await api(page,path,body);
-  expect(response.status).toBeLessThan(300);
-  return response.body;
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  const probe=await fixtureFetch(origin+'/.well-known/signstead-domain-verify');
-  await page.getByLabel('Probe response').fill(await probe.text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  return (await ok(page,consolePath)).projects.find(project=>project.name===name).id;
-}
 
 function sql(statement) {
   const result=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,
@@ -86,17 +54,20 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const other=await activate(page,'Rotation B',secondary);
-  const project=await activate(page,'Rotation A',primary);
-  const base=consolePath+'/'+project;
-  const otherBase=consolePath+'/'+other;
+  const operator=page;
+  page=await operator.context().newPage();
+  page.setDefaultTimeout(15_000);
+  const secondaryAdmin=await operator.context().newPage();
+  await createActiveProject(operator,'Rotation A',primary,{email:'rotation-a-admin@example.test',password,administrator:page});
+  await createActiveProject(operator,'Rotation B',secondary,{email:'rotation-b-admin@example.test',password,administrator:secondaryAdmin});
+  const base=projectAdminApi;
   const websiteInput={redirect_uri:websiteCallback,login_uri:websiteLogin,trusted:true};
-  const main=await ok(page,base+'/clients',{...websiteInput,name:names.website});
-  const post=await ok(page,base+'/clients',{...websiteInput,name:names.post,token_auth_method:'client_secret_post'});
-  const independent=await ok(page,otherBase+'/clients',{...websiteInput,name:'Independent site'});
-  const resource=await ok(page,base+'/mcp/resources',{name:names.resource,uri:resourceURI,
+  const main=await createWebsite(page,{...websiteInput,name:names.website});
+  const post=await createWebsite(page,{...websiteInput,name:names.post,token_auth_method:'client_secret_post'});
+  const independent=await createWebsite(secondaryAdmin,{...websiteInput,name:'Independent site'});
+  const resource=await createResource(page,{name:names.resource,uri:resourceURI,
     scopes:[{scope:'sample.read',description:'Read a synthetic sample'}]});
-  const client=await ok(page,base+'/mcp/clients',{name:names.client,redirect_uri:clientCallback,resource:resource.id,
+  const client=await createMcpClient(page,resource,{name:names.client,redirect_uri:clientCallback,
     scopes:['sample.read'],allow_offline:true});
   const invite=(await ok(page,base+'/invite',{email})).url;
   const member=await browser.newPage();
@@ -122,7 +93,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect((await fixture('/fixture/restart?keep-hosts=1')).status).toBe(200);
     expect(sql('SELECT success FROM _sqlx_migrations WHERE version=15')).toBe('t');
     expect(snapshot()).toEqual(before);
-    const details=()=>ok(page,base);
+    const details=()=>ok(page,base+'/workspace');
     const initial=await details();
     expect(initial.clients.find(row=>row.id===main.id)).toMatchObject({secret_revision:main.id,previous_secret_expires_at:null});
     const site=async(credential,method)=>{
@@ -153,13 +124,12 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
 
     // The browser reuses the existing password confirmation and one-time dialog.
     await page.reload();
-    await page.getByRole('button',{name:'Rotation A',exact:true}).click();
-    await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
+    await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
     const websiteRow=page.locator('section.card').filter({has:page.getByRole('heading',{name:names.website,exact:true})});
     const rotate=websiteRow.getByRole('button',{name:'Rotate secret',exact:true});
     await websiteRow.locator('summary').filter({hasText:'Rotate secret'}).click();
     await websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
-    sql("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'");
+    sql("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE user_id=(SELECT id FROM project_users WHERE email='rotation-a-admin@example.test')");
     await rotate.click();
     await page.getByLabel('Current password',{exact:true}).fill(password);
     await page.getByRole('button',{name:'Confirm password',exact:true}).click();
@@ -177,7 +147,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     await expect(websiteRow.locator('time')).toHaveAttribute('datetime',deadline);
     const previousMain=request('website',initial.clients.find(row=>row.id===main.id));
     expect((await api(page,base+'/secrets',previousMain)).status).toBe(409);
-    expect((await api(page,otherBase+'/secrets',previousMain)).status).toBe(404);
+    expect((await api(secondaryAdmin,base+'/secrets',previousMain)).status).toBe(404);
     await site(main);
     await site(freshMain);
 
@@ -192,7 +162,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect(await unsupported(primary,freshPost)).toEqual(invalidClient);
     expect(await unsupported(primary,post,'client_secret_post')).toEqual(validClient);
 
-    await page.getByRole('button',{name:'MCP authorization',exact:true}).click();
+    await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
     const resourcePanel=page.getByRole('region',{name:names.resource,exact:true});
     const clientRow=resourcePanel.locator('.surface-inset').filter({has:page.getByRole('heading',{name:names.client,exact:true})});
     const rotateFromConsole=async (panel,secretLabel,id)=>{
@@ -265,18 +235,15 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
       expect(visible.includes(createHash('sha256').update(cred.secret).digest('hex'))).toBe(false);
     }
 
-    const confirmedResource=await verifyRotationConfirmation({page,browser,project,other,base,main,client,resource,introspect});
+    const confirmedResource=await verifyRotationConfirmation({page,browser,base,main,client,resource,introspect});
     const latest=await details();
 
-    // Keep the same session as a delegated administrator for only one project.
-    sql(`INSERT INTO project_admins(project_id,user_id) SELECT '${project}',id FROM console_users ON CONFLICT DO NOTHING;
-      UPDATE console_users SET instance_admin=false`);
     sql(`UPDATE mcp_resources SET previous_secret_expires_at=clock_timestamp()-interval '1 second' WHERE id='${resource.id}'`);
     const rotatedAgain=await ok(page,base+'/secrets',request('mcp-resource',latest.mcp.resources[0]));
     expect(await introspect(rotatedAgain)).toEqual([200,{active:false}]);
     expect(await introspect(confirmedResource)).toEqual([200,{active:false}]);
     expect(await introspect(resource)).toEqual(invalidClient);
-    expect((await api(page,otherBase+'/secrets',request('website',{id:independent.id,secret_revision:independent.id}))).status).toBe(404);
+    expect((await api(secondaryAdmin,base+'/secrets',request('website',{id:main.id,secret_revision:main.id}))).status).toBe(404);
     expect(await unsupported(secondary,independent)).toEqual(validClient);
   } finally {
     await member.context().close();
@@ -284,22 +251,16 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
 });
 
 
-async function verifyRotationConfirmation({page,browser,project,other,base,main,client,resource,introspect}) {
-  const invite=await ok(page,'/api/console/administrators/invite',{
-    email:'rotation-peer@example.test',instance_admin:false,project_ids:[project,other],
-  });
+async function verifyRotationConfirmation({page,browser,base,main,client,resource,introspect}) {
+  const invite=await ok(page,base+'/invite',{email:'rotation-peer@example.test',role:'admin'});
   const peer=await browser.newPage();
   peer.setDefaultTimeout(12_000);
-  const selectProject=async(current,id,name)=>{
-    await current.getByRole('combobox',{name:'Switch project'}).selectOption(id);
-    await expect(current.locator('.page-header')).toContainText(name);
-  };
   const rotate='Rotate secret';
   const replace='Replace new secret';
   const showReplace='Lost the new secret?';
   const confirmRotate=/keep accepting the previous one/;
   const confirmReplace=/Invalidate the new secret just issued/;
-  const conflict=peer.getByRole('alert').filter({hasText:'The rotation state changed.'});
+  const conflict=peer.locator('main > [role="alert"]').filter({hasText:'The rotation state changed.'});
   const targetRow=(current,kind)=>{
     if(kind==='website') return current.locator('section.card').filter({
       has:current.getByRole('heading',{name:names.website,exact:true}),
@@ -322,29 +283,21 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
     await dialog.getByRole('button',{name:'Done',exact:true}).click();
     return result;
   }
-  const auditCount=async(kind,id)=>(await ok(page,base)).events.filter(event=>
+  const auditCount=async(kind,id)=>(await ok(page,base+'/workspace')).events.filter(event=>
     event.action.startsWith('secret.')&&event.target===kind+'/'+id).length;
 
   let confirmedResource;
   try {
-    await peer.goto(invite.url);
-    await peer.getByLabel('New password',{exact:true}).fill(password);
-    await peer.getByLabel('Confirm password',{exact:true}).fill(password);
-    await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
-    await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await claimProjectInvitation(peer,invite.url,password,{admin:true});
     await page.reload();
-    for(const current of [page,peer]){
-      await current.getByRole('button',{name:'Rotation A',exact:true}).click();
-      await expect(current.locator('.page-header')).toContainText('Rotation A');
-    }
 
     for(const [kind,registration,label,authenticate,valid] of [
       ['website',main,'Client secret',credential=>unsupported(primary,credential),validClient],
       ['mcp-client',client,'MCP client secret',credential=>unsupported(primary,credential),validClient],
       ['mcp-resource',resource,'Resource secret',introspect,[200,{active:false}]],
     ]){
-      const section=kind==='website'?/^Applications/:/^MCP authorization/;
-      for(const current of [page,peer]) await current.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:section}).click();
+      const section=/^Applications/;
+      for(const current of [page,peer]) await current.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:section}).click();
       const a=controls(page,kind);
       const b=controls(peer,kind);
       const before=await auditCount(kind,registration.id);
@@ -362,13 +315,6 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
       await expect(peer.getByRole('dialog')).toHaveCount(0);
       expect(await auditCount(kind,registration.id)).toBe(before+1);
 
-      if(kind==='website'){
-        await selectProject(peer,other,'Rotation B');
-        await expect(conflict).toHaveCount(0);
-        await selectProject(peer,project,'Rotation A');
-        await peer.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:section}).click();
-        await expect(conflict).toHaveCount(0);
-      }
       for(const controls of [a,b]){
         await controls.replacePanel.getByText(showReplace,{exact:true}).click();
         await controls.replacePanel.getByRole('checkbox',{name:confirmReplace}).check();

@@ -48,10 +48,26 @@ fn safe_target(action: &str, target: &str, project: Option<Uuid>) -> Option<Stri
     (!ids.is_empty()).then(|| ids.join("/"))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AuditActor {
+    Instance(Uuid),
+    Project { project_id: Uuid, user_id: Uuid },
+    System,
+}
+
+impl AuditActor {
+    pub(crate) fn project(project_id: Uuid, user_id: Uuid) -> Self {
+        Self::Project {
+            project_id,
+            user_id,
+        }
+    }
+}
+
 pub(crate) async fn record(
     tx: &mut Tx<'_>,
     project: Option<Uuid>,
-    actor: Option<Uuid>,
+    actor: AuditActor,
     action: &str,
     target: &str,
 ) -> Result<()> {
@@ -66,7 +82,7 @@ pub(crate) async fn record_draft_release(
     insert(
         tx,
         (None, Some(project)),
-        Some(actor),
+        AuditActor::Instance(actor),
         "domain.draft_released",
         "",
         None,
@@ -105,7 +121,7 @@ pub(crate) async fn record_scope_change(
     insert(
         tx,
         (Some(project), Some(project)),
-        Some(actor),
+        AuditActor::project(project, actor),
         action,
         &target,
         Some(json!(change)),
@@ -116,28 +132,53 @@ pub(crate) async fn record_scope_change(
 async fn insert(
     tx: &mut Tx<'_>,
     (project, project_ref): (Option<Uuid>, Option<Uuid>),
-    actor: Option<Uuid>,
+    actor: AuditActor,
     action: &str,
     target: &str,
     scope_change: Option<Value>,
 ) -> Result<()> {
+    let (kind, actor_id, label) = match actor {
+        AuditActor::Instance(user) => {
+            let label: Option<String> =
+                sqlx::query_scalar("SELECT email FROM console_users WHERE id=$1")
+                    .bind(user)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            ("instance", Some(user), label)
+        }
+        AuditActor::Project {
+            project_id,
+            user_id,
+        } => {
+            let label: Option<String> =
+                sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
+                    .bind(project_id)
+                    .bind(user_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            ("project", Some(user_id), label)
+        }
+        AuditActor::System => ("system", None, None),
+    };
     let result = match action {
-        "mcp.consent_denied" | "mcp.refresh_replay_revoked" => "denied",
+        "oidc.consent_denied" | "mcp.consent_denied" | "mcp.refresh_replay_revoked" => "denied",
         _ => "succeeded",
     };
     sqlx::query(
-        "INSERT INTO audit_events (id,project_id,project_ref,actor_id,action,target,result,scope_change,correlation_id)
-         VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,
+        "INSERT INTO audit_events (id,project_id,project_ref,actor_id,action,target,result,scope_change,actor_kind,actor_label,correlation_id)
+         VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,
            COALESCE(NULLIF(current_setting('signstead.audit_correlation',true),''),
                     set_config('signstead.audit_correlation',gen_random_uuid()::text,true))::uuid)",
     )
     .bind(project)
     .bind(project_ref)
-    .bind(actor)
+    .bind(actor_id)
     .bind(action)
     .bind(safe_target(action, target, project_ref).unwrap_or_default())
     .bind(result)
     .bind(scope_change)
+    .bind(kind)
+    .bind(label)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -146,6 +187,7 @@ async fn insert(
 #[derive(Default, Deserialize)]
 pub(crate) struct Filters {
     action: Option<String>,
+    #[serde(alias = "outcome")]
     result: Option<String>,
     correlation: Option<Uuid>,
     from: Option<String>,
@@ -194,6 +236,7 @@ struct Event {
     action: String,
     target: Option<String>,
     actor: Option<String>,
+    actor_kind: String,
     at: String,
     result: Option<String>,
     correlation_id: Option<Uuid>,
@@ -208,11 +251,9 @@ async fn events(
 ) -> Result<Vec<Event>> {
     let mut rows: Vec<Event> = sqlx::query_as(
         "SELECT a.id,a.project_ref AS project_id,a.action,a.target,
-          COALESCE(c.email,u.email,a.actor_id::text) AS actor,to_jsonb(a.created_at)#>>'{}' AS at,
+          a.actor_label AS actor,a.actor_kind,to_jsonb(a.created_at)#>>'{}' AS at,
           a.result,a.correlation_id,a.scope_change
          FROM audit_events a
-         LEFT JOIN console_users c ON c.id=a.actor_id
-         LEFT JOIN project_users u ON u.project_id=a.project_id AND u.id=a.actor_id
          WHERE (($1::uuid IS NULL AND a.project_id IS NULL) OR a.project_id=$1)
            AND ($2::text IS NULL OR starts_with(a.action,$2))
            AND ($3::text IS NULL OR COALESCE(a.result,'unknown')=$3)
@@ -257,12 +298,23 @@ async fn respond(
     export: bool,
 ) -> Result<Response> {
     let mut tx = app.0.db.begin().await?;
-    if let Some(project) = project {
-        let (actor, _) = console::actor(&mut tx, headers, false).await?;
-        console::require_project(&mut tx, actor, project).await?;
-    } else {
-        console::instance_actor(&mut tx, headers, false).await?;
+    console::instance_actor(&mut tx, headers, false).await?;
+    if let Some(id) = project {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(Error::missing)?;
     }
+    respond_in(tx, project, uri, export).await
+}
+
+pub(crate) async fn respond_in(
+    mut tx: Tx<'_>,
+    project: Option<Uuid>,
+    uri: &Uri,
+    export: bool,
+) -> Result<Response> {
     let Query(filter) =
         Query::<Filters>::try_from_uri(uri).map_err(|_| Error::bad("invalid_audit_filter"))?;
     filter.validate(&mut tx).await?;
@@ -281,7 +333,8 @@ async fn respond(
             .map(|row| {
                 json!({
                     "id":row.id,"project_id":row.project_id,"action":row.action,"at":row.at,
-                    "result":row.result,"correlation_id":row.correlation_id
+                    "result":row.result,"correlation_id":row.correlation_id,
+                    "actor":row.actor,"actor_kind":row.actor_kind
                 })
             })
             .collect();

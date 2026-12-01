@@ -1,6 +1,6 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {createDraft,openExternalCheck,createActiveProject,projectNavigation} from './console-ui.mjs';
 import {expect,test} from '@playwright/test';
-import {admin,external,fixtureFetch,primary} from './network.mjs';
+import {admin,external,primary} from './network.mjs';
 
 async function openProject(page,name) {
   await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
@@ -33,13 +33,11 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   await page.getByLabel('Password',{exact:true}).fill('synthetic native focus password');
   await page.getByLabel('Confirm password',{exact:true}).fill('synthetic native focus password');
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
-  await createDraft(page,'Active fixture',new URL(primary).host);
-  await openExternalCheck(page);
-  await expect(page.getByLabel('Probe response')).toBeVisible();
-  const proof=await (await fixtureFetch(primary+'/.well-known/signstead-domain-verify')).text();
-  await page.getByLabel('Probe response').fill(proof);
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30_000});
+  const operator=page;
+  page=await operator.context().newPage();
+  await createActiveProject(operator,'Active fixture',primary,{
+    password:'synthetic native focus password',administrator:page,
+  });
 
   const other=await (await browser.newContext()).newPage();
   await other.goto(admin+'/console');
@@ -47,12 +45,12 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   await other.getByLabel('Password',{exact:true}).fill('synthetic native focus password');
   await other.getByRole('button',{name:'Sign in',exact:true}).click();
   await expect(other.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  for (const tab of [page,other]) {
+  for (const tab of [operator,page,other]) {
     const cdp=await tab.context().newCDPSession(tab);
     await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false});
   }
   await focusWindow(page,'Signstead Focus A');
-  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
+  await projectNavigation(page).getByRole('button',{name:/^Members & invites/}).click();
   await page.getByRole('button',{name:'Invite members',exact:true}).click();
   await page.getByLabel('Member email addresses',{exact:true}).fill('foreground-fixture@example.test');
   await page.getByRole('button',{name:'Generate invitation links'}).click();
@@ -75,6 +73,8 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   console.log('Delivery native events:',JSON.stringify(deliveryEvents));
   await page.getByRole('dialog').getByRole('button',{name:'Done'}).click();
 
+  page=operator;
+  await page.bringToFront();
   await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
   await createDraft(page,'DNS fixture',new URL(external).host);
   await openExternalCheck(page);
@@ -82,11 +82,13 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   const txt=page.getByLabel('TXT record value');
   await expect(txt).toBeVisible();
   const previous=await txt.inputValue();
+  await focusWindow(page,'Signstead Focus A');
   await recordForeground(page);
   await focusWindow(other,'Signstead Focus B');
   await openProject(other,'DNS fixture');
   await other.getByRole('button',{name:'Replace TXT challenge'}).click();
   await expect(other.getByLabel('TXT record value')).not.toHaveValue(previous);
+  await expect.poll(()=>page.evaluate(()=>document.hasFocus())).toBe(false);
   const replacement=await other.getByLabel('TXT record value').inputValue();
   await focusWindow(page,'Signstead Focus A');
   await expect(txt).toHaveValue(replacement);

@@ -2,7 +2,11 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Signstead provides project-scoped sign-in and member permission management for websites, with optional OAuth authorization for MCP tool services. Each project runs on its own HTTPS login domain with its own member directory, OIDC clients, and signing keys.
+Signstead provides project-scoped sign-in for OIDC applications and OAuth authorization for API and MCP services. Project administrators manage both from **Applications** at `https://id.example1.com/admin`, including member and group assignments, redirect URIs, and authorized connections. Each project has a dedicated HTTPS login domain, member directory, and signing keys.
+
+The instance console handles project domains, lifecycle, initial administrator handoff, and emergency access. Project administrators sign in with their project account and manage the project on its login domain.
+
+The console and member portal follow the browser language by default and support English and Simplified Chinese. Use the language menu to select a language explicitly.
 
 ## Quick start
 
@@ -13,18 +17,37 @@ To deploy Signstead and sign in to your first website, you need Docker Compose, 
 ## Tasks
 
 - **Domains and lifecycle**: [Bind or verify a project domain](docs/administration.md#custom-login-domains) · [Pause or resume a project](docs/administration.md#pause-or-resume-a-project)
-- **Administrators and members**: [Delegate projects or invite administrators](docs/administration.md#administrators-and-delegation) · [Invite and offboard members](docs/administration.md#member-invitations-and-offboarding) · [Passkeys and member recovery](docs/administration.md#passkeys-and-recovery)
+- **Administrators and members**: [Invite administrators and hand off projects](docs/administration.md#administrators-and-project-handoff) · [Invite and offboard members](docs/administration.md#member-invitations-and-offboarding) · [Passkeys and member recovery](docs/administration.md#passkeys-and-recovery)
 - **Integrations**: [Connect an OIDC website](docs/integrations.md#first-party-oidc-websites) · [Configure New API rc.52](docs/integrations.md#new-api-rc52) · [Set up pre-registered MCP access](docs/integrations.md#pre-registered-mcp-access)
 - **Operations**: [Reset a console administrator](docs/operations.md#reset-a-console-administrator) · [Rotate a project's signing key](docs/operations.md#rotate-a-projects-signing-key) · [Rewrap encrypted storage with a new KEK](docs/operations.md#rewrap-encrypted-storage-with-a-new-kek-version) · [Back up and restore an instance](docs/operations.md#restore-an-instance-from-backup) · [Audit events and retention](docs/operations.md#audit-events-and-retention)
 
 ## Local verification
 
+Run the Rust tests and build both frontend bundles:
+
+```sh
+cargo test --locked
+(cd frontend && bun test && bun run build)
+```
+
+Set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test role can create schemas to include the migration and OAuth integration test. It creates a temporary schema, upgrades seeded version 0023 data through 0024 and 0025, and drives the console and project routers.
+
 The browser test suite requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `script`. Bun runs both the test runner and the local relying party. Install the pinned Playwright browser, then run the suites from the checkout:
 
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery console-focus authorization-native operator-domain-binding operator-domain-upgrade; do
+for suite in website applications members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery operator-domain-binding operator-domain-upgrade; do
   CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
+done
+```
+
+The two native window focus suites need full Chromium, Xvfb, and the X11 focus driver. Run them separately with the following commands.
+
+```sh
+(cd frontend && bun --bun x playwright install chromium --no-shell)
+for suite in console-focus authorization-native; do
+  SIGNSTEAD_X11_FOCUS_DRIVER="$PWD/frontend/e2e/focus-window.py" \
+    CARGO_BUILD_JOBS=1 xvfb-run -a tests/run-e2e.sh "e2e/$suite.spec.mjs" --headed --workers=1 || exit 1
 done
 ```
 

@@ -1,4 +1,4 @@
-import {createDraft,openExternalCheck} from './console-ui.mjs';
+import {checkedRequest as checked,createActiveProject,createWebsite,instanceProjects,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,createPublicKey,randomBytes,randomUUID,verify} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
@@ -8,37 +8,6 @@ const email='key-owner@example.test';
 const password='synthetic key project password';
 const callback=rp+'/auth/callback';
 const probe='/.well-known/signstead-domain-verify';
-
-async function api(page,path,body) {
-  return page.evaluate(async ({path,body})=>{
-    if(body===undefined)return (await fetch(path)).json();
-    const base=path.startsWith('/api/console')?'/api/console':'/api/project';
-    const {csrf}=await (await fetch(base+'/csrf')).json();
-    const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},
-      body:JSON.stringify(body)});
-    return {status:response.status,body:response.status===204?null:await response.json()};
-  },{path,body});
-}
-
-async function checked(page,path,body) {
-  const result=await api(page,path,body);
-  expect(result.status).toBeLessThan(300);
-  return result.body;
-}
-
-async function activate(page,name,origin) {
-  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
-  await createDraft(page,name,new URL(origin).hostname);
-  await openExternalCheck(page);
-  await expect(page.locator('.page-header')).toContainText(name);
-  const response=await fixtureFetch(origin+probe);
-  expect(response.status).toBe(200);
-  await page.getByLabel('Probe response').fill(await response.text());
-  await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
-  const {projects}=await api(page,'/api/console/projects');
-  return projects.find(project=>project.name===name).id;
-}
 
 async function jwks(origin) {
   const response=await fixtureFetch(origin+'/oauth/jwks');
@@ -97,11 +66,15 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
-  const project=await activate(page,'Rotation A',primary);
-  const other=await activate(page,'Rotation B',secondary);
-  const path='/api/console/projects/'+project;
-  const invite=(await checked(page,path+'/invite',{email})).url;
-  const website=await checked(page,path+'/clients',{name:'Rotation test RP',redirect_uri:callback,login_uri:rp+'/auth/login',trusted:true});
+  const projectAdmin=await browser.newPage();
+  await createActiveProject(page,'Rotation A',primary,{email:'keys-admin@example.test',password,administrator:projectAdmin});
+  await createActiveProject(page,'Rotation B',secondary,{issueAdmin:false});
+  const {projects}=await checked(page,instanceProjects);
+  const project=projects.find(item=>item.issuer===primary).id;
+  const other=projects.find(item=>item.issuer===secondary).id;
+  const path=projectAdminApi+'/workspace';
+  const invite=(await checked(projectAdmin,projectAdminApi+'/invite',{email})).url;
+  const website=await createWebsite(projectAdmin,{name:'Rotation test RP',redirect_uri:callback,login_uri:rp+'/auth/login',trusted:true});
   const member=await browser.newPage();
   try {
     await member.goto(invite);
@@ -109,8 +82,8 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
     await member.getByLabel('Confirm password',{exact:true}).fill(password);
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
-    const account=await api(member,'/api/project/account');
-    await checked(page,path+'/grant',{client_id:website.id,user_id:account.id,allow:true});
+    const account=await checked(member,'/api/project/account');
+    await checked(projectAdmin,projectAdminApi+'/grant',{client_id:website.id,user_id:account.id,allow:true});
     const fixtureHeaders={'x-fixture-admin':process.env.SIGNSTEAD_TEST_FIXTURE_KEY};
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
       body:JSON.stringify({issuer:primary,client:website.id,secret:website.secret})})).status).toBe(200);
@@ -159,11 +132,11 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
     expect((await jwks(primary)).map(key=>key.kid)).toEqual([next]);
     expect(signedBy(old,cached).claims.sub).toBe(account.id);
     expect(await jwks(secondary)).toEqual(unaffected);
-    const auditState=await api(page,path);
+    const auditState=await checked(projectAdmin,path);
     const audit=auditState.events.filter(event=>event.action.startsWith('signing_key.'));
     expect(audit.map(event=>event.action).sort()).toEqual(['signing_key.activated','signing_key.published','signing_key.retired']);
     expect(audit.every(event=>[oldKey.kid,next].includes(event.target))).toBe(true);
-    await exerciseKek({page,browserMember:member,project,path,account,website,issue,otherKeys:unaffected,fixtureHeaders});
+    await exerciseKek({page,projectAdmin,browserMember:member,project,path,account,website,issue,otherKeys:unaffected,fixtureHeaders});
 
   } finally {
     await member.context().close();
@@ -171,7 +144,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
 });
 
 
-async function exerciseKek({page,browserMember,project,path,account,website,issue,otherKeys,fixtureHeaders}) {
+async function exerciseKek({page,projectAdmin,browserMember,project,path,account,website,issue,otherKeys,fixtureHeaders}) {
   expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1]});
   await browserMember.goto(primary+'/account/security');
   const cdp=await browserMember.context().newCDPSession(browserMember);
@@ -194,9 +167,9 @@ async function exerciseKek({page,browserMember,project,path,account,website,issu
   const host=new URL(external).hostname;
   const draft=await checked(page,'/api/console/projects',{name:'Pending external TXT',host});
   const draftPath='/api/console/projects/'+draft.id;
-  const {project:claim}=await api(page,draftPath);
+  const {project:claim}=await checked(page,draftPath);
   await checked(page,draftPath+'/domain/reserve',{host,revision:claim.domain_revision,operation:'start'});
-  const disclosed=(await api(page,draftPath)).domain_record;
+  const disclosed=(await checked(page,draftPath)).domain_record;
   expect(disclosed.value).toMatch(/^signstead-v1=/);
   const keyDir=process.env.SIGNSTEAD_TEST_KEK_DIR;
   writeFileSync(keyDir+'/2.key',randomBytes(32),{mode:0o400,flag:'wx'});
@@ -224,12 +197,12 @@ async function exerciseKek({page,browserMember,project,path,account,website,issu
   expect((await fetch(ops+'/readyz')).status).toBe(503);
   expect((await fixtureFetch(rp+'/fixture/restart-keyring',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
   expect((await fetch(ops+'/readyz')).status).toBe(204);
-  expect((await api(page,draftPath)).domain_record).toEqual(disclosed);
+  expect((await checked(page,draftPath)).domain_record).toEqual(disclosed);
   expect(await jwks(primary)).toEqual(published);
   expect(await jwks(secondary)).toEqual(otherKeys);
   expect(signedBy(await issue(),published).claims).toMatchObject({iss:primary,sub:account.id,aud:website.id});
   await browserMember.goto(primary+'/account');
-  expect((await api(browserMember,'/api/project/account')).id).toBe(account.id);
+  expect((await checked(browserMember,'/api/project/account')).id).toBe(account.id);
   const versioned={...env};
   delete versioned.SIGNSTEAD_KEK_FILE;
   expect(cli(['rewrap','1','2','0'],undefined,versioned)).toEqual({...wrapped,changed:false});
@@ -261,9 +234,9 @@ async function exerciseKek({page,browserMember,project,path,account,website,issu
   expect((await fixtureFetch(rp+'/fixture/restart-keyring',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
   await browserMember.goto(primary+'/account');
   expect(await padding()).toEqual(originalOptions);
-  expect((await api(page,draftPath)).domain_record).toEqual(disclosed);
+  expect((await checked(page,draftPath)).domain_record).toEqual(disclosed);
   expect(signedBy(await issue(),published).claims.sub).toBe(account.id);
-  const status=await api(page,path);
+  const status=await checked(projectAdmin,path);
   expect(status.project.issuer).toBe(primary);
   const events=sql("SELECT count(*) FROM audit_events WHERE action='kek.rewrapped' AND project_id IS NULL AND actor_id IS NULL");
   expect(events).toBe('3');

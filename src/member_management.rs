@@ -1,18 +1,19 @@
 use crate::*;
-use axum::{extract::Path, routing::post};
+use axum::{Extension, routing::post};
 use std::collections::BTreeSet;
 
 pub fn router() -> Router<App> {
     Router::new()
-        .route("/api/console/projects/{id}/invite", post(create))
-        .route("/api/console/projects/{id}/invite/revoke", post(revoke))
-        .route("/api/console/projects/{id}/invite/resend", post(resend))
-        .route("/api/console/projects/{id}/member/status", post(status))
+        .route("/api/project/admin/invite", post(create))
+        .route("/api/project/admin/invite/revoke", post(revoke))
+        .route("/api/project/admin/invite/resend", post(resend))
+        .route("/api/project/admin/member/status", post(status))
+        .route("/api/project/admin/member/role", post(change_role))
 }
 
 pub(crate) async fn invitations(tx: &mut Tx<'_>, project: Uuid) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',i.id,'email',i.email,'expires_at',i.expires_at,
+        "SELECT jsonb_build_object('id',i.id,'email',i.email,'expires_at',i.expires_at,'role',i.role,'purpose',i.purpose,
          'status',CASE WHEN i.consumed_at IS NOT NULL THEN 'accepted' WHEN i.replaced THEN 'replaced'
             WHEN i.revoked_at IS NOT NULL THEN 'revoked' WHEN i.expires_at<=clock_timestamp()
             THEN 'expired' ELSE 'pending' END,
@@ -27,22 +28,28 @@ pub(crate) async fn invitations(tx: &mut Tx<'_>, project: Uuid) -> Result<Vec<Va
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Batch {
     email: Option<String>,
     emails: Option<Vec<String>>,
     request_id: Option<Uuid>,
     #[serde(default)]
     group_ids: BTreeSet<Uuid>,
+    #[serde(alias = "duration_days")]
     days: Option<i32>,
+    #[serde(default)]
+    role: Role,
 }
 
 async fn create(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(id): Path<Uuid>,
+    Extension(project): Extension<Project>,
     Json(input): Json<Batch>,
 ) -> Result<Json<Value>> {
-    let (mut tx, actor, project) = console::active_admin(&app, &headers, id, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &project).await?;
+    actor.require_delivery(&headers)?;
+    let id = project.id;
     let (raw, legacy) = match (input.email, input.emails) {
         (Some(email), None) => (vec![email], true),
         (None, Some(emails)) if input.request_id.is_some() => (emails, false),
@@ -80,7 +87,18 @@ async fn create(
     check_recipients(&mut tx, id, &emails).await?;
     let mut links = Vec::with_capacity(emails.len());
     for email in emails {
-        links.push(issue(&mut tx, &project, actor, &email, &groups, days).await?);
+        links.push(
+            issue(
+                &mut tx,
+                &project,
+                role_issuer(actor.user, input.role),
+                &email,
+                &groups,
+                days,
+                None,
+            )
+            .await?,
+        );
     }
     tx.commit().await?;
     if legacy {
@@ -90,7 +108,7 @@ async fn create(
 }
 
 // New invitations use the address syntax accepted by the email login field.
-fn invitation_email(raw: &str) -> Result<String> {
+pub(crate) fn invitation_email(raw: &str) -> Result<String> {
     let email = security::email(raw)?;
     let invalid = || Error::bad("invalid_email");
     let (local, domain) = email.split_once('@').ok_or_else(invalid)?;
@@ -148,33 +166,68 @@ async fn check_recipients(tx: &mut Tx<'_>, project: Uuid, emails: &[String]) -> 
     Ok(())
 }
 
-async fn issue(
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    #[default]
+    Member,
+    Admin,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+pub(crate) enum Issuer {
+    Member(Uuid),
+    Coadmin(Uuid),
+    Bootstrap(Uuid),
+    Emergency(Uuid),
+}
+
+fn role_issuer(user: Uuid, role: Role) -> Issuer {
+    match role {
+        Role::Member => Issuer::Member(user),
+        Role::Admin => Issuer::Coadmin(user),
+    }
+}
+
+pub(crate) async fn issue(
     tx: &mut Tx<'_>,
     project: &Project,
-    actor: Uuid,
+    issuer: Issuer,
     email: &str,
     groups: &[Uuid],
     days: i32,
+    request_id: Option<Uuid>,
 ) -> Result<Value> {
-    sqlx::query(
-        "UPDATE invites SET replaced=true WHERE project_id=$1 AND email=$2
-        AND consumed_at IS NULL AND NOT replaced",
-    )
-    .bind(project.id)
-    .bind(email)
-    .execute(&mut **tx)
-    .await?;
+    let (role, purpose, instance, user) = match &issuer {
+        Issuer::Member(user) => ("member", "member", None, Some(user)),
+        Issuer::Coadmin(user) => ("admin", "coadmin", None, Some(user)),
+        Issuer::Bootstrap(user) => ("admin", "bootstrap", Some(user), None),
+        Issuer::Emergency(user) => ("admin", "emergency", Some(user), None),
+    };
+    let actor = match issuer {
+        Issuer::Member(user) | Issuer::Coadmin(user) => AuditActor::project(project.id, user),
+        Issuer::Bootstrap(user) | Issuer::Emergency(user) => AuditActor::Instance(user),
+    };
     let secret = security::token();
     let proof = security::digest(&secret);
     let (id, expires_at): (Uuid, String) = sqlx::query_as(
-        "INSERT INTO invites (project_id,digest,email,days,expires_at)
-        VALUES ($1,$2,$3,$4,clock_timestamp()+$4*interval '24 hours')
+        "INSERT INTO invites (project_id,digest,email,days,expires_at,role,purpose,issuer_instance_id,issuer_project_user_id,request_id)
+        VALUES ($1,$2,$3,$4,clock_timestamp()+$4*interval '24 hours',$5,$6,$7,$8,$9)
         RETURNING id,to_jsonb(expires_at)#>>'{}'",
     )
     .bind(project.id)
     .bind(&proof)
     .bind(email)
     .bind(days)
+    .bind(role).bind(purpose).bind(instance).bind(user).bind(request_id)
     .fetch_one(&mut **tx)
     .await?;
     sqlx::query(
@@ -189,7 +242,7 @@ async fn issue(
     audit(
         tx,
         Some(project.id),
-        Some(actor),
+        actor,
         "member.invited",
         &id.to_string(),
     )
@@ -198,18 +251,19 @@ async fn issue(
         audit(
             tx,
             Some(project.id),
-            Some(actor),
+            actor,
             "group.invite_selected",
             &format!("{group}/{id}"),
         )
         .await?;
     }
     Ok(
-        json!({"email":email,"expires_at":expires_at,"url":format!("{}/invite#token={secret}",project.origin()?)}),
+        json!({"id":id,"email":email,"role":role,"expires_at":expires_at,"url":format!("{}/invite#token={secret}",project.origin()?)}),
     )
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InviteId {
     id: Uuid,
 }
@@ -217,19 +271,20 @@ struct InviteId {
 async fn revoke(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(project): Path<Uuid>,
+    Extension(row): Extension<Project>,
     Json(input): Json<InviteId>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor, _) = console::active_admin(&app, &headers, project, false).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let project = row.id;
     let revoked: Uuid = sqlx::query_scalar("UPDATE invites SET revoked_at=clock_timestamp()
         WHERE project_id=$1 AND id=$2 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced
-        AND expires_at>clock_timestamp() RETURNING id")
+        AND expires_at>clock_timestamp() AND issuer_instance_id IS NULL RETURNING id")
         .bind(project).bind(input.id).fetch_optional(&mut *tx).await?
         .ok_or_else(invite_changed)?;
     audit(
         &mut tx,
         Some(project),
-        Some(actor),
+        actor.audit(project),
         "member.invite_revoked",
         &revoked.to_string(),
     )
@@ -261,6 +316,7 @@ impl ResendStatus {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Resend {
     id: Uuid,
     expected_status: ResendStatus,
@@ -269,14 +325,16 @@ struct Resend {
 async fn resend(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(id): Path<Uuid>,
+    Extension(project): Extension<Project>,
     Json(input): Json<Resend>,
 ) -> Result<Json<Value>> {
-    let (mut tx, actor, project) = console::active_admin(&app, &headers, id, false).await?;
-    let (email, days, groups): (String, i32, Vec<Uuid>) = sqlx::query_as(
-        "SELECT i.email,i.days,ARRAY(SELECT g.group_id FROM invite_groups g
+    let (mut tx, actor) = project_admin::write(&app, &headers, &project).await?;
+    actor.require_delivery(&headers)?;
+    let id = project.id;
+    let (email, days, role, groups): (String, i32, String, Vec<Uuid>) = sqlx::query_as(
+        "SELECT i.email,i.days,i.role,ARRAY(SELECT g.group_id FROM invite_groups g
             WHERE (g.project_id,g.invite_digest)=(i.project_id,i.digest))
-         FROM invites i WHERE i.project_id=$1 AND i.id=$2 AND i.consumed_at IS NULL AND NOT i.replaced
+         FROM invites i WHERE i.project_id=$1 AND i.id=$2 AND i.consumed_at IS NULL AND NOT i.replaced AND i.issuer_instance_id IS NULL
          AND CASE WHEN i.revoked_at IS NOT NULL THEN 'revoked'
                   WHEN i.expires_at<=clock_timestamp() THEN 'expired' ELSE 'pending' END=$3",
     ).bind(id).bind(input.id).bind(input.expected_status.as_str()).fetch_optional(&mut *tx).await?.ok_or_else(invite_changed)?;
@@ -284,11 +342,25 @@ async fn resend(
         .bind(id).bind(input.id).execute(&mut *tx).await?;
     invitation_email(&email)?;
     check_recipients(&mut tx, id, std::slice::from_ref(&email)).await?;
-    let link = issue(&mut tx, &project, actor, &email, &groups, days).await?;
+    let role = if role == "admin" {
+        Role::Admin
+    } else {
+        Role::Member
+    };
+    let link = issue(
+        &mut tx,
+        &project,
+        role_issuer(actor.user, role),
+        &email,
+        &groups,
+        days,
+        None,
+    )
+    .await?;
     audit(
         &mut tx,
         Some(id),
-        Some(actor),
+        actor.audit(id),
         "member.invite_resent",
         &input.id.to_string(),
     )
@@ -306,20 +378,27 @@ struct Status {
 async fn status(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(project): Path<Uuid>,
+    Extension(row): Extension<Project>,
     Json(input): Json<Status>,
 ) -> Result<StatusCode> {
-    let (mut tx, actor, _) = console::active_admin(&app, &headers, project, true).await?;
-    let old: Option<bool> = sqlx::query_scalar(
-        "SELECT disabled_at IS NOT NULL FROM project_users WHERE project_id=$1 AND id=$2",
+    let (mut tx, actor) = project_admin::write_with_authority(&app, &headers, &row).await?;
+    let project = row.id;
+    if input.id == actor.user && input.disabled {
+        return Err(Error::conflict("cannot_disable_self"));
+    }
+    let old: Option<(bool, String)> = sqlx::query_as(
+        "SELECT disabled_at IS NOT NULL,role FROM project_users WHERE project_id=$1 AND id=$2",
     )
     .bind(project)
     .bind(input.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let old = old.ok_or_else(Error::missing)?;
+    let (old, role) = old.ok_or_else(Error::missing)?;
     if old == input.disabled {
         return Ok(StatusCode::NO_CONTENT);
+    }
+    if input.disabled && role == "admin" {
+        protect_last_admin(&mut tx, project).await?;
     }
     let email: String = sqlx::query_scalar(
         "UPDATE project_users
@@ -333,6 +412,15 @@ async fn status(
     .await?;
     passkeys::invalidate(&mut tx, Some(project), input.id, false).await?;
     if input.disabled {
+        sqlx::query(
+            "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND email=$2
+            AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
+        )
+        .bind(project)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        revoke_issued(&mut tx, project, input.id).await?;
         project_recovery::invalidate_sessions(&mut tx, project, input.id).await?;
         sqlx::query("DELETE FROM project_recoveries WHERE project_id=$1 AND user_id=$2")
             .bind(project)
@@ -344,14 +432,9 @@ async fn status(
             .bind(input.id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND email=$2
-            AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
-        )
-        .bind(project)
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
+    }
+    if !input.disabled && role == "admin" {
+        revoke_bootstrap(&mut tx, project).await?;
     }
     let event = if input.disabled {
         "member.disabled"
@@ -361,9 +444,134 @@ async fn status(
     audit(
         &mut tx,
         Some(project),
-        Some(actor),
+        actor.audit(project),
         event,
         &format!("{}/{email}", input.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn active_admin_count(tx: &mut Tx<'_>, project: Uuid) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM project_users
+        WHERE project_id=$1 AND role='admin' AND disabled_at IS NULL",
+    )
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn protect_last_admin(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
+    if active_admin_count(tx, project).await? <= 1 {
+        return Err(Error::conflict("last_project_admin"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn revoke_bootstrap(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE invites SET revoked_at=clock_timestamp()
+        WHERE project_id=$1 AND purpose='bootstrap' AND consumed_at IS NULL
+        AND revoked_at IS NULL AND NOT replaced",
+    )
+    .bind(project)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+// Revoke invitations before deleting recoveries, as instance revocation does.
+pub(crate) async fn revoke_issued(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE invites SET revoked_at=clock_timestamp()
+        WHERE project_id=$1 AND issuer_project_user_id=$2 AND consumed_at IS NULL
+        AND revoked_at IS NULL AND NOT replaced",
+    )
+    .bind(project)
+    .bind(user)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM project_recoveries WHERE project_id=$1 AND issuer_project_user_id=$2")
+        .bind(project)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleChange {
+    id: Uuid,
+    role: Role,
+    expected_role: Role,
+}
+
+async fn change_role(
+    State(app): State<App>,
+    Extension(project): Extension<Project>,
+    headers: HeaderMap,
+    Json(input): Json<RoleChange>,
+) -> Result<StatusCode> {
+    let (mut tx, actor) = project_admin::write_with_authority(&app, &headers, &project).await?;
+    let (email, role, enabled): (String, String, bool) = sqlx::query_as(
+        "SELECT email,role,disabled_at IS NULL FROM project_users WHERE project_id=$1 AND id=$2",
+    )
+    .bind(project.id)
+    .bind(input.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    if role != input.expected_role.name() {
+        return Err(Error::conflict("member_role_changed"));
+    }
+    if input.role == input.expected_role {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if input.role == Role::Member && enabled {
+        protect_last_admin(&mut tx, project.id).await?;
+    }
+    sqlx::query("UPDATE project_users SET role=$3 WHERE project_id=$1 AND id=$2")
+        .bind(project.id)
+        .bind(input.id)
+        .bind(input.role.name())
+        .execute(&mut *tx)
+        .await?;
+    crate::project::revoke_sessions(&mut tx, project.id, input.id).await?;
+    passkeys::invalidate(&mut tx, Some(project.id), input.id, false).await?;
+    if input.role == Role::Member {
+        sqlx::query(
+            "UPDATE invites SET revoked_at=clock_timestamp()
+            WHERE project_id=$1 AND email=$2 AND role='admin'
+            AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
+        )
+        .bind(project.id)
+        .bind(email)
+        .execute(&mut *tx)
+        .await?;
+        revoke_issued(&mut tx, project.id, input.id).await?;
+    } else if enabled {
+        revoke_bootstrap(&mut tx, project.id).await?;
+    }
+    // An issued password reset must be reconsidered after any authority change.
+    sqlx::query("DELETE FROM project_recoveries WHERE project_id=$1 AND user_id=$2")
+        .bind(project.id)
+        .bind(input.id)
+        .execute(&mut *tx)
+        .await?;
+    let action = if input.role == Role::Admin {
+        "member.promoted"
+    } else {
+        "member.demoted"
+    };
+    audit(
+        &mut tx,
+        Some(project.id),
+        actor.audit(project.id),
+        action,
+        &input.id.to_string(),
     )
     .await?;
     tx.commit().await?;

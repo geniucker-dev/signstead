@@ -4,14 +4,14 @@ Signstead 为自托管网站提供登录，项目管理员可以按人或组分�
 
 ## 1　产品边界与管理权
 
-安装者可以自己认领控制台、创建个人项目、邀请自己成为项目用户，并给自己的业务账号直接授权。一个人即可完成这条路径。也可以为团队创建单独的项目并委派管理。每个项目有独立的用户目录、业务凭据、会话、组、客户端、资源、授权策略、issuer 和签名密钥。业务身份以 (issuer, sub) 标识。跨项目同邮箱属于两个账号，重置、Passkey、禁用或移组只作用于对应账号。项目显示名可改，内部 project_id 永久稳定，已投入使用的 issuer 不可转给其他项目。
+安装者可以自己认领控制台、创建个人项目、邀请自己成为项目用户，并给自己的业务账号直接授权。一个人即可完成这条路径。也可以为团队创建单独项目，再通过一次性邀请交接给首位项目管理员。每个项目有独立的用户目录、业务凭据、会话、组、客户端、资源、授权策略、issuer 和签名密钥。业务身份以 (issuer, sub) 标识。跨项目同邮箱属于两个账号，重置、Passkey、禁用或移组只作用于对应账号。项目显示名可改，内部 project_id 永久稳定，已投入使用的 issuer 不可转给其他项目。
 
 | 身份 | 如何获得、可以做什么 |
 | --- | --- |
 | 安装者 | 主机操作者启动服务，在交互终端执行 bootstrap-token，取得 15 分钟单次认领链接，建立首位实例管理员。仅空库且未认领时开放；认领成功后关闭初始化能力。 |
-| 实例管理员 | 独立控制台账号。可以有多人，每人单独登录与留痕。管理实例、创建或停用项目、委派或撤去其他管理员，可管理项目的成员、应用、权限及审计。最后一位有效实例管理员不可撤去，变更在数据库中串行检查。 |
-| 项目管理员 | 控制台账号经显式绑定可管理一个或多个指定项目，可邀请成员、管理组和接入、撤权、查看该项目事件。可提交本项目的登录域名申请、查看检查结果。实例管理员掌管实例路由、激活、停用、归档和管理角色委派。 |
-| 项目用户 | 在指定项目用密码或 Passkey 登录，仅能使用获分配的应用与资源，自助管理自己的凭据和连接。管理账号需另领该项目成员邀请才能使用业务应用；委派对话框可同时生成独立成员邀请。 |
+| 实例管理员 | 独立控制台账号。可以有多人，每人单独登录与留痕。管理实例、登录域名、项目生命周期和实例管理员。可以签发项目管理员交接和应急链接，并读取项目影响摘要与审计。最后一位有效实例管理员不可撤去，变更在数据库中串行检查。 |
+| 项目管理员 | 项目账号具备原生管理员角色时，通过项目登录域的 `/admin` 管理成员、群组、应用、权限与审计。项目显示名可修改，登录域名与 issuer 固定。 |
+| 项目用户 | 在指定项目用密码或 Passkey 登录，仅能使用获分配的应用与资源，自助管理自己的凭据和连接。项目管理员使用同一项目账号访问其获分配的业务应用。 |
 
 控制台账号只供管理，控制台不开放业务客户端注册或模拟用户登录。实例管理员有权改变策略，每次操作以本人身份审计。生产使用独立管理主机，例如 admin.example.org，承载控制台、管理 API、认领与恢复。管理端使用本机的 host-only cookie、完整主机名 RP ID 和独立会话类型。项目身份服务按下节定义接受请求。
 
@@ -50,12 +50,12 @@ Signstead 为自托管网站提供登录，项目管理员可以按人或组分�
 
 ## 2　用户和管理员每天看到什么
 
-- **安装与委派**。从终端认领后设密码、可选绑定 Passkey，建首个个人项目，选定登录地址并完成开通后，在项目总览点「以成员身份加入」，给自己签发一次性成员邀请。管理首页从实例管理员列表和项目切换器进入；受托者只见获委派的项目。管理员邀请同样一次性、过期且可撤；已有管理账号须先重认证再接新绑定。所有管理员失联时主机 CLI 定向恢复，留下审计。
+- **安装与交接**。主机操作员在终端生成认领链接，实例管理员登录实例台后建项目、启用登录域，并可在同一事务签发首位项目管理员邀请。接受后从项目域的 `/admin` 管理成员及应用。邀请一次性使用、会过期且可撤销。失联时，主机 CLI 可恢复实例管理员，实例管理员可为项目签发应急邀请或恢复链接。
 - **配置准入**。在 Applications 登记网站。初始准入为空。私人网站可以只分配给自己的项目账号，共享网站可以分配给指定成员或组。每个网站单独授权。若另有 MCP 服务，在 Resources 登记它的 URI、scope 和自省凭据，独立授权。网站详情给精确回调、RP 登录起点、issuer、发现地址、Client ID 和只展示一次的 secret；资源详情给 protected metadata 模板、scope、客户端绑定和自省凭据。成员详情逐项展示直接或组授权的来源，以及移除后的有效权限。
 - **邀请与恢复**。管理员输入一个或多行邮箱，选可选的初始组和有效期（默认 7 天），每个邮箱生成独立单次链接私发。GET 只预览项目和收件邮箱，POST 接受；重发使旧链接失效。服务端核验项目、邀请状态、目标组、有效期，在同一事务创建或确认成员、入组并消耗链接。项目内已有该邮箱须用原账号重认证后接受。显示名与 `preferred_username` 两个资料字段各自可不设置，不用成员 UUID 冒充名字；OIDC 仅返回已设置且已授权的对应资料，`(issuer, sub)` 身份保持稳定。复制链接不能证明邮箱收件权，无独立验证时 email_verified=false，按 scope 披露；若目标确需 true，再接实际邮件验证。首版无 SMTP 也能用。忘记密码可由有权管理员线下核实后生成短效单次恢复链接（默认 30 分钟）。普通重置与失窃恢复区分：重置后撤销该账号既有会话/令牌，疑似失窃时另行使遗失 Passkey 失效并重设可用凭据。操作页面显示影响。
 - **登录与 Passkey**。受邀者设密码后可立即登记 Passkey，也可跳过。项目登录同时提供一键 Passkey、邮箱优先和密码，支持密码管理器与粘贴。每项目 RP ID 取当前登录域完整主机名，expected origin 为其精确 HTTPS origin；管理端独立。注册时 user.name 用本项目邮箱、displayName 用已设置的显示名（未设置时回退为本项目邮箱）；每账号一个不复用的 userHandle，多枚凭据共用它。邮箱优先仅用该项目账号的 allowCredentials，控制账号枚举；免输入时服务端校验 credential、userHandle、当前项目、origin、RP ID、UV 和一次性 challenge。同项目有多个账号时可重选账号或用密码。新增/重命名/删除自己多枚 Passkey、改密码、轮换客户端密钥、提拔实例管理员要求近期认证（建议 10 分钟）。保留可用登录方式。[WebAuthn RP ID 与凭据范围](https://www.w3.org/TR/webauthn-3/#relying-party-identifier)
 - **业务与同意**。网站从 RP 自己的登录入口启动，可复用当前项目的 SSO 会话，获分配的第一方网站可按管理员明示的信任设置跳过资料同意。账号中心列出可启动的网站、安全与会话、Connected apps。MCP 首次连接及扩权要显示项目、用户、客户端身份与来源、资源 URI、具体动作和同意/拒绝按钮。拒绝或无权限时可切换账号或联系项目管理员，不消耗成功 grant。用户和管理员都可撤指定连接。
-- **界面实现**。控制台以 Authgear 的项目切换、左侧导航、表格/详情页为参照；普通用户流程借鉴 Pocket ID 的简短邀请及 Passkey 引导。项目导航为 Overview、Members & Invites、Groups、Applications、Resources、Grants & Audit、Settings（含登录域名）；全局入口有 Projects、Administrators、实例事件。白底、浅灰画布、单一主操作色；移动端用单列表单，可用键盘完整操作，错误在字段旁并由读屏播报。自行实现 Bun + Vite + React/TypeScript、Radix 交互组件与共享样式/i18n；独立打包 console 与 auth/account，从同一 Rust 镜像提供静态资源。避免引入与本产品数据模型无关的前端依赖。默认英文、完整简体中文，尊重显式语言选择及支持的 ui_locales；不展示套餐，管理员静态注册应用默认不限数量。[Authgear](https://docs.authgear.com/get-started/5-minute-guide) · [Pocket ID](https://pocket-id.org/docs/setup/user-management)
+- **界面实现**。实例台导航为项目、管理员、实例事件、账号安全。项目原生后台导航为概览、应用、成员与邀请、群组、审计日志与账号安全，并提供返回成员门户的入口。Bun、Vite、React、TypeScript 和 Radix 共享样式与中英词条。构建分为实例与项目两个入口，项目后台由项目入口按需加载。
 
 ## 3　持久化模型与判定时机
 
@@ -63,17 +63,21 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 | 表组 | 键、关联与约束 |
 | --- | --- |
-| 控制面 | console_users 单目录邮箱唯一；console_passkeys、console_sessions、console_invites 引用管理账号；instance_admin 标记与 project_admins(console_user_id,project_id) 绑定。管理邀请的目标项目用关联表；实例与项目权限在每次管理请求核验。 |
-| 项目目录 | projects 保存 id、frozen_slug、name、state 和主域绑定引用，slug 唯一并留墓碑。canonical_issuer 取首次激活绑定的固定 HTTPS 根地址，永久冻结；草稿无活动 issuer。project_users 有 UUID、sub、user_handle、email、email_verified、normalized_email、preferred_username、password_hash、status；项目内邮箱唯一。groups、group_members 只连本项目对象；组不嵌套。 |
+| 控制面 | `console_users` 专用于实例管理员，邮箱在该目录内唯一。控制台会话、通行密钥及邀请的签发人引用实例管理员账号。每次控制台管理请求均核验实例管理员权限。 |
+| 项目目录 | projects 保存 id、frozen_slug、name、state 和主域绑定引用，slug 唯一并留墓碑。canonical_issuer 取首次激活绑定的固定 HTTPS 根地址，永久冻结；草稿无活动 issuer。project_users 有 UUID、sub、user_handle、email、email_verified、normalized_email、preferred_username、password_hash、status，项目内邮箱唯一。`project_users.role` 保存项目内角色（`admin` 或 `member`），每次项目管理请求均核验该角色。groups、group_members 只连本项目对象；组不嵌套。 |
 | 域名与激活 | 项目状态为 draft、active、suspended、retired。项目提报存为可编辑的非独占意向。project_domains 保存 project_id、规范 host、状态、所有权核验方式（`domain_operator_bound` 标记实例管理员显式直接绑定，结合 `domain_external` 区分独立所有者验证与旧版预留主机探测激活）、挑战摘要/有效期、路由探测标记、验证/激活/退役时间及操作者。待验、活动、暂停和退役名均受全局 host 唯一约束；待验到期或取消释放，首次启用的域永久归原项目。每项目最多一条待验认领及一个首次激活的主机；激活时事务检查控制台保留名、对应路径所需的确认或证明以及项目状态并记录事件。仅活动项目与活动绑定组合能签发。 |
 | 凭据与邀请 | user_passkeys 多对一用户，持久化 rp_id 与注册 origin，(rp_id,credential_id) 唯一，保存库所需公钥/计数/备份状态、名称、上次使用时间。sessions 含会话摘要、认证时间、空闲与绝对到期；webauthn_challenges 有用途、RP ID、精确 origin、账号/项目上下文、短 TTL、一次消费状态。invites、invite_groups、recovery_tokens 保留摘要、归属、过期、消费或撤销时间。 |
 | 客户端与业务权限 | oauth_clients 含规范标识、registration_kind（static/cimd/dcr）、用途、grant types、认证方法、PKCE/同意策略、状态；client_redirects 精确 URI，client_secrets 可有重叠有效期。resources 以 (project_id, resource_uri) 唯一，token_format 首版固定 opaque，resource_scopes 及 resource_credentials 独立。client_resource_scopes 引用本项目两端及真实 scope。网站准入分 client_user_grants/client_group_grants；资源权限分 resource_user_scopes/resource_group_scopes，通过外键约束用户/组/资源/scope。动态注册仅在实测需要时实现，仍受同一绑定。 |
 | 运行状态 | 签发和消费复核当前项目、域名绑定与运行态；一次性 authorization_codes 绑定用户、客户端、精确回调、会话、PKCE、resource、scope、nonce、授权记录；oauth_grants 记录主体、client、resource/网站、同意范围与撤销时间。access_tokens 保存摘要、用途、grant、audience 与实际 scopes；refresh_families/refresh_tokens 保存摘要、前驱关系、期限和吊销状态。resource 自省和网站 UserInfo 两种用途分开。 |
 | 密钥和事件 | signing_keys 按项目存 kid、alg、加密私钥、公钥、KEK 版本及状态。audit_events 记录实例/项目、操作者、动作、目标、时间、结果、correlation ID；认证、邀请恢复、凭据、组及权限、客户端/资源、签发撤销、域名申请/验证/启停、密钥与运维事件可检索；定义访问范围、保留期和脱敏导出。事件引用以历史快照保留，不能用作授权外键。 |
 
+迁移 0024 为网站客户端和 MCP 资源建立共同的 `applications` 父记录，集中保存名称、可选应用入口、启用状态和并发更新版本。网站客户端和资源调用方分别保存按原始字符串比较的回调集合。网站显式同意按项目、客户端和成员保存已批准的 scope。管理员编辑回调、切换到显式同意、停用和删除时，在项目写事务中同步清理相关运行态记录。
+
+迁移 0025 引入项目原生角色、实例与项目双签发主体和审计身份快照。项目管理在事务内先锁定项目行，再检查当前角色及会话。管理写请求要求同源、CSRF 和近期认证，交付明文凭据或链接还需核对当前会话 ID。实例签发链接的检查统一先取实例权限锁，再取项目行锁。
+
 网站登录需项目、账号、客户端均启用，且用户或其任一组拥有该网站准入。MCP 同时要求获准的 client/resource 绑定、项目、客户端、资源与用户均启用。可授权的资源 scope 为「直接与各组资源权限的并集 ∩ client-resource 上限 ∩ resource 定义」。已发 token 还须受其签发范围与有效同意约束。授权、换码、刷新、UserInfo、自省都复核当前规则与相应绑定；扩权不能靠刷新取得。项目内组被移除但仍有直接授权，剩余权限继续有效；关联对象全部失效即拒绝。
 
-独立的 MCP 示例资源按工具划分 scope。以 `demo.read` 和 `demo.write` 为例，首次连接只请求获批的最小读范围，写工具缺权另发 insufficient_scope。实际工具、权限名称及可见对象在接入时映射。默认过量请求明确拒绝；若实际接入时发现指定 ChatGPT 入口总申请全量 scope 并因此阻断只读用户，可为**此资源**启用受控缩减：已知请求与有效权限非空的交集在同意页逐项标明，token 响应显式返回实际 scope，客户端仍只能执行获授工具；未知 scope 或无可授业务权限直接拒绝。身份 scope（openid/profile/email）单独按 client 策略与同意处理，不能用其凑非空资源权限。写操作在资源端逐次验证。 [MCP scope 策略](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [OAuth token 响应](https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1)
+独立的 MCP 示例资源按工具划分 scope。以 `demo.read` 和 `demo.write` 为例，首次连接只请求获批的最小读范围，写工具缺权另发 insufficient_scope。实际工具、权限名称及可见对象在接入时映射。默认过量请求明确拒绝；若实际接入时发现指定 ChatGPT 入口总申请全量 scope 并因此阻断只读用户，可为**此资源**启用受控缩减：已知请求与有效权限非空的交集在同意页逐项标明，token 响应显式返回实际 scope，客户端仍只能执行获授工具；未知 scope 或无可授业务权限直接拒绝。身份 scope（`openid`/`profile`/`email`）仅用于网站 OIDC 流程并按其策略与同意处理；MCP 资源请求若携带身份 scope 直接拒绝（`invalid_scope`），不能混用或凑非空资源权限。写操作在资源端逐次验证。 [MCP scope 策略](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [OAuth token 响应](https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1)
 
 ## 4　协议与三方接入合同
 
@@ -89,13 +93,13 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 | `Admin/console`、`Admin/api/console`、管理认领/恢复 | 控制台、管理 API 与受控操作。管理主机与项目主机分派不同处理器。 |
 | `https://tools.example.net/mcp` 及同主机 `/.well-known/oauth-protected-resource/mcp` | MCP 端点发布 Bearer 挑战与资源 metadata；`authorization_servers` 引用 `I`。示例工具服务负责校验对象权限并执行调用。 |
 
-**授权服务器通用行为**。仅声明实现的授权码 flow，redirect_uri 精确匹配；无效回调本地显示错误。state 由客户端发起并绑定浏览器事务；服务端原样回送，回跳成功和错误均回送与 issuer 完全相同的 iss（RFC 9207）。授权码单次约 90 秒，绑定 project/client/redirect、S256、resource、获授范围，机密客户端按已登记的 token_endpoint_auth_method 验证。网站签发 RS256 ID token（iss、永不复用的 sub、aud=该网站 client_id、iat、exp、如请求则 nonce）及仅可用于 UserInfo 的不透明 access token。资料按已授 scope 输出。校验 OIDC 客户端和协议用例以实际支持的 profile 为准。 [OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html) · [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html) · [OAuth 安全实践](https://www.rfc-editor.org/rfc/rfc9700.html)
+**授权服务器通用行为**。仅声明实现的授权码 flow，redirect_uri 从登记集合逐字匹配。原生公共客户端的 HTTP 环回地址可更换端口，换码时必须提交当次完整回调地址。无效回调本地显示错误。state 由客户端发起并绑定浏览器事务；服务端原样回送，回跳成功和错误均回送与 issuer 完全相同的 iss（RFC 9207）。授权码单次约 90 秒，绑定 project/client/redirect、S256、resource、获授范围，机密客户端按已登记的 token_endpoint_auth_method 验证。网站签发 RS256 ID token（iss、永不复用的 sub、aud=该网站 client_id、iat、exp、如请求则 nonce）及仅可用于 UserInfo 的不透明 access token。资料按已授 scope 输出。校验 OIDC 客户端和协议用例以实际支持的 profile 为准。 [OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html) · [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html) · [OAuth 安全实践](https://www.rfc-editor.org/rfc/rfc9700.html)
 
 **New API**。建专属机密客户端并显式分配获准账号或组。New API 设置正确公开 Site/Server Address，复制后台的 Redirect URL；上游 OIDC 源码用 /oauth/oidc，并向 token 端点以表单 client_secret_post 换码，随后以 Bearer 请求 UserInfo。另有 /api/oauth/oidc 属于其自身接口。配置 well-known 或该版支持的端点配置，提供 `openid`/`profile`/`email` 与 `sub`、`email`（以及已设置且已授权的 `name`、`preferred_username`，不用成员 UUID 冒充名字）；未核验邮箱保持 false。已验证的 rc.52 镜像没有发送 code_verifier，兼容设置只对显式选择该例外的机密客户端生效。请求一旦带 challenge，兑换必须验证；公共客户端、MCP、自建网站一律 S256。固定版本记录首次建号、再登入、同邮箱已存在时的人工绑定/拒绝、本地注册开关、Scope/claims 读取，不能以 email 自动合并；如目标行为不安全，调整 RP 配置或版本后再验收。 [New API 设置](https://docs.newapi.ai/en/docs/guide/feature-guide/system-settings/settings-auth) · [已核对的上游实现](https://github.com/QuantumNous/new-api/blob/128089fa7ddf41b575206a0feb28940d33793833/oauth/oidc.go)
 
-**标准网站登录**。管理员登记网站的登录入口与精确回调，授予成员或组访问权。Signstead 在登录时检查授权。网站负责保护自己的页面和数据接口。网站采用成熟 OIDC RP 库处理 state、nonce、PKCE、JWKS 验签、iss/aud/exp 及 UserInfo.sub 核对，将 (iss,sub) 对应到本地用户，用独立服务端会话 cookie。门户启动应用应进入 RP 的登录起点。网站自己的角色、对象权限、退出及已登录会话的时限由网站控制。撤去最后一个授权来源或禁用账号后，Signstead 拒绝新登录。网站自行管理已建立的会话和自身签发的 API key。若需指定分钟内强制下线，明确目标并接短会话重验或 RP 撤销，不把 IdP 注销当作已实现的联动。
+**标准网站登录**。管理员登记网站的精确回调及可选入口地址，授予成员或组访问权。Signstead 在登录时检查准入和同意策略。网站负责保护自己的页面和数据接口。网站采用成熟 OIDC RP 库处理 state、nonce、PKCE、JWKS 验签、iss/aud/exp 及 UserInfo.sub 核对，将 (iss,sub) 对应到本地用户，用独立服务端会话 cookie。门户启动应用应进入 RP 的登录起点。网站自己的角色、对象权限、退出及已登录会话的时限由网站控制。撤去最后一个授权来源或禁用账号后，Signstead 拒绝新登录。网站自行管理已建立的会话和自身签发的 API key。若需指定分钟内强制下线，明确目标并接短会话重验或 RP 撤销，不把 IdP 注销当作已实现的联动。
 
-**通用 MCP 接入**。协议测试使用独立的 HTTP 资源服务器和预登记的测试客户端。Signstead 在所属项目的登录域提供授权。未来若用 ChatGPT 连接另行指定的 MCP 服务，再验证下述客户端行为。受保护请求缺有效凭证返回 401 Bearer，带 resource_metadata；资源服务器在规范位置（如 /.well-known/oauth-protected-resource/mcp）发布 RFC 9728 文档，resource 精确等于配置的规范 MCP URI（含必要的路径），authorization_servers 含项目 issuer，挑战声明本操作的最小 scope；资源文档描述实际支持范围。测试客户端读取 AS metadata，以授权码 + PKCE S256，并在授权和换码携带 RFC 8707 resource。AS 只给已登记 URI 签发，将其作为 token 记录的唯一业务 audience；refresh 绑定相同资源，禁止换到另一受众。MCP 流程中若 client 请求 openid，按实际允许/同意的 OIDC 身份范围发 ID token 给 client；它不得用于调用工具。OpenAI 说明其客户端可能自动请求共同发现文档里公布的 OIDC scopes。验证 ChatGPT 兼容性时再检查该客户端请求的附加 scopes 与 scope 缩减。若工作区另要求经 UserInfo 的已验证邮箱域控制，应单独设计并验收对应邮箱验证和令牌路径，首版的资源 token 不能直接访问 UserInfo。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) · [OpenAI 认证说明](https://developers.openai.com/plugins/build/auth)
+**通用 MCP 接入**。协议测试使用独立的 HTTP 资源服务器和预登记的测试客户端。Signstead 在所属项目的登录域提供授权。未来若用 ChatGPT 连接另行指定的 MCP 服务，再验证下述客户端行为。受保护请求缺有效凭证返回 401 Bearer，带 resource_metadata；资源服务器在规范位置（如 /.well-known/oauth-protected-resource/mcp）发布 RFC 9728 文档，resource 精确等于配置的规范 MCP URI（含必要的路径），authorization_servers 含项目 issuer，挑战声明本操作的最小 scope；资源文档描述实际支持范围。测试客户端读取 AS metadata，以授权码 + PKCE S256，并在授权和换码携带 RFC 8707 resource。网站 OIDC 流程签发 ID token 和仅供 UserInfo 使用的不透明访问令牌。MCP / API 资源流程签发不透明访问令牌，令牌的唯一受众是已登记的资源 URI，刷新时保持同一受众。资源流程拒绝包含 `openid`、`profile` 或 `email` 身份 scope 的请求，资源令牌不能访问 UserInfo。未来验证 ChatGPT 兼容性时需检查该客户端是否附带请求身份 scope。 [MCP 授权规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) · [OpenAI 认证说明](https://developers.openai.com/plugins/build/auth)
 
 **可选 MCP 客户端的登记**。选定实际客户端后再验证其登记方式。协议顺序是有预注册信息先用，随后 CIMD，再到兼容 DCR。OpenAI 文档说明可用 predefined、CIMD、DCR；自动识别时优先支持 CIMD，同时提供 DCR 的 builder 可以选择。授权服务器是否按 RFC 9207 公告和回送 iss、连接的创建时间/回调模式会影响稳定或 callback-ID 专属 URI；只复制目标连接管理页的精确回调。注册只产生客户端身份，不产生用户同意、资源绑定或组权限。 [MCP 注册](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration) · [OpenAI 注册及回调](https://developers.openai.com/plugins/build/auth)
 
@@ -111,7 +115,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 
 **会话和凭据**。密码采用带盐 Argon2id，部署时按内存与并发调参；随机 session/code/token、客户端及资源 secret 用强随机数，明文只交付一次，库存摘要。会话 cookie 用 `__Host-` 前缀、Secure、HttpOnly、SameSite=Lax、Path=/，无 Domain 属性。管理和项目分别命名，服务端再验会话类型、项目及当前绑定。同一父域的 HTTPS 子域可属于 same-site，SameSite=Lax 不能隔离其间的跨 origin 请求。托管页面及其会话 API 写入须使用 CSRF token 并精确核对相应主机的 Origin，统一托管页面不运行租户脚本；公开协议端点按协议使用客户端认证与事务校验。会话建议控制台空闲 12 小时/最长 7 天，业务空闲 7 天/最长 30 天。密码恢复或禁用可踢出该主体。单次挑战 5 分钟、code 90 秒、AT/ID token 初始 5 分钟。MCP 如需离线延续，客户端与同意显式授权后发绑定 grant 的 refresh 族（绝对 30 天）。刷新锁行、消费、复核、原子签发；已用 token 重放 revoke family，M0/M4 实测并发和网络重试，默认无静默宽限。并行刷新确有问题时再联调经认证的幂等策略。登录、注销、单台设备退出、撤某连接、禁用账号分为不同操作，界面告知影响。
 
-**签名与备份**。每项目独立 RS256 key，版本化 KEK 封装私钥，KEK 作为只读 secret 挂载且独立离线保管。JWKS 先发布 next 公钥，跨过公告缓存期后启签，旧公钥留至最后一个旧 token 过期加时钟偏差；紧急撤钥协调 RP 刷新缓存并更换信任。网站客户端、MCP 客户端和 MCP 资源自省 secret 由项目管理员在控制台近期认证后轮换。新值仅在签发时交付，旧值在 24 小时后失效，也可提前撤销。若新值未保存，可在原重叠期内替换新值，旧值到期时间保持不变。批准 CLI 包括 serve、migrate、bootstrap-token、recovery reset-console、recovery revoke-runtime、key rotate 与 key rewrap；长效密钥和链接不得进入镜像、日志、浏览器 referrer 或跟踪系统。认领/邀请/回调页面无第三方脚本、不缓存，日志剔除查询参数及敏感路径。
+**签名与备份**。每项目独立 RS256 key，版本化 KEK 封装私钥，KEK 作为只读 secret 挂载且独立离线保管。JWKS 先发布 next 公钥，跨过公告缓存期后启签，旧公钥留至最后一个旧 token 过期加时钟偏差；紧急撤钥协调 RP 刷新缓存并更换信任。网站客户端、MCP 客户端和 MCP 资源自省 secret 由项目管理员在项目后台近期认证后轮换。新值仅在签发时交付，旧值在 24 小时后失效，也可提前撤销。若新值未保存，可在原重叠期内替换新值，旧值到期时间保持不变。批准 CLI 包括 serve、migrate、bootstrap-token、recovery reset-console、recovery revoke-runtime、key rotate 与 key rewrap；长效密钥和链接不得进入镜像、日志、浏览器 referrer 或跟踪系统。认领/邀请/回调页面无第三方脚本、不缓存，日志剔除查询参数及敏感路径。
 
 **部署与恢复**。部署目录由操作者指定，用来保存 compose.yaml、配置、只读 secrets、PostgreSQL 数据卷与受限备份。Bun 构建两份 UI、Cargo 构建发布二进制、运行容器非 root。固定镜像版本，应用只发布至宿主机 loopback，数据库仅 Compose 内网。全新安装从空数据库开始。
 
@@ -124,7 +128,7 @@ PostgreSQL 为唯一持久状态来源。以下为逻辑 schema。所有项目�
 | 阶段 | 开发切片 | 可验证交付 |
 | --- | --- | --- |
 | M0 确定接入合同 | 在隔离环境用标准测试网站核对 OIDC 发现、登录回调、换码和重新登录。 | 记录版本、脱敏请求、观察和未知项。独立 MCP 测试使用合成数据。 |
-| M1/M2 身份、域名与管理 | 空库认领 → 一人建立个人项目 → 激活登录域 → 邀请自己的业务账号 → 直接授权、登录。另做管理员委派、组授权与成员门户。 | PostgreSQL 验并发认领、邀请和最后管理员。用临时第二项目、两个主机和同一邮箱验目录、cookie、Passkey、授权码、签名、授权和审计隔离。Playwright 跑完整流程；Chromium 虚拟认证器与至少一台真设备覆盖多枚、错选、重新登记；检查英文、简中、键盘、移动视口。 |
+| M1/M2 身份、域名与管理 | 空库认领 → 一人建立个人项目 → 激活登录域 → 邀请自己的业务账号 → 直接授权、登录。另做首位管理员交接、组授权与成员门户。 | PostgreSQL 验并发认领、邀请和最后管理员。用临时第二项目、两个主机和同一邮箱验目录、cookie、Passkey、授权码、签名、授权和审计隔离。Playwright 跑完整流程；Chromium 虚拟认证器与至少一台真设备覆盖多枚、错选、重新登记；检查英文、简中、键盘、移动视口。 |
 | 域名专项（M1/M2，M5 复验） | 真正不同的 FQDN，一组用实例受控子域，一组模拟外部所有者；在本地/CI 用测试 DNS 与受信测试 CA 验证，不依赖第二个真实组织。 | 验重复认领、错误/过期 TXT、错误探测响应、错证书/未知 Host、错面路由、域未激活及退役均不发凭据。演练草稿改域、同域暂停修复、不同域新建项目并行重接入、取消迁移和旧域退役。验并发刷新与停用、旧链接/cookie/code/grant/AT/RT 作废、不同项目主体与 RP ID、外部主体重绑、墓碑阻止新认领。 |
 | M3 网站登录 | OIDC、项目发现文档和密钥、UserInfo、静态客户端。使用标准测试网站和适用的 OIDC 协议用例。 | 获授权成员首次登录和再次登录对应同一账号及测试记录。未分配、跨项目同邮箱、移除最后一个授权来源和禁用账号分别验证拒绝新登录。核对回调、(iss, sub)、已建立的网站会话、退出后直接读取页面和数据。New API 版本兼容性另用隔离镜像验证换码、同邮箱冲突和注册开关。 |
 | M4 通用 MCP | 用独立测试客户端和合成工具服务验证资源发现、同意、scope、对象权限、续期和撤销。有实际工具接入需求时再确认客户端与资源地址。 | 本地验证允许和拒绝只读工具、拒绝越权访问、刷新和并发撤权。权限检查故障时返回 503，工具不执行。 |

@@ -1,22 +1,32 @@
 use crate::*;
-use axum::extract::Path;
+use axum::Extension;
 use security::{digest, equal, token};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct SecretDigests {
-    pub secret_digest: Vec<u8>,
+    pub secret_digest: Option<Vec<u8>>,
     pub previous_secret_digest: Option<Vec<u8>>,
 }
 
 impl SecretDigests {
     pub fn matches(&self, secret: &str) -> bool {
         let proof = digest(secret);
-        let current = equal(&self.secret_digest, &proof);
+        let current = self
+            .secret_digest
+            .as_ref()
+            .is_some_and(|expected| equal(expected, &proof));
         let previous = self
             .previous_secret_digest
             .as_ref()
             .is_some_and(|expected| equal(expected, &proof));
         current | previous
+    }
+
+    pub fn authenticates(&self, secret: Option<&str>) -> bool {
+        match secret {
+            Some(value) => self.matches(value),
+            None => self.secret_digest.is_none() && self.previous_secret_digest.is_none(),
+        }
     }
 }
 
@@ -47,12 +57,16 @@ pub(crate) struct Change {
 pub(crate) async fn change(
     State(app): State<App>,
     headers: HeaderMap,
-    Path(project): Path<Uuid>,
+    Extension(row): Extension<Project>,
     Json(input): Json<Change>,
 ) -> Result<Response> {
     // Runtime authentication also locks the project, so a completed revocation
     // separates requests using the old credential from subsequent requests.
-    let (mut tx, actor, _) = console::active_admin(&app, &headers, project, true).await?;
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    let project = row.id;
+    if !matches!(input.operation, Operation::RevokePrevious) {
+        actor.require_delivery(&headers)?;
+    }
     let (table, kind) = match input.kind {
         Kind::Website => ("clients", "website"),
         Kind::McpClient => ("mcp_clients", "mcp-client"),
@@ -61,7 +75,7 @@ pub(crate) async fn change(
     let (revision, has_previous, overlapping): (Uuid, bool, bool) = sqlx::query_as(&format!(
         "SELECT COALESCE(secret_revision,id),previous_secret_digest IS NOT NULL,
          COALESCE(previous_secret_expires_at > clock_timestamp(),false)
-         FROM {table} WHERE project_id=$1 AND id=$2"
+         FROM {table} WHERE project_id=$1 AND id=$2 AND secret_digest IS NOT NULL"
     ))
     .bind(project)
     .bind(input.id)
@@ -85,7 +99,7 @@ pub(crate) async fn change(
             audit(
                 &mut tx,
                 Some(project),
-                Some(actor),
+                actor.audit(project),
                 "secret.previous_revoked",
                 &target,
             )
@@ -118,7 +132,7 @@ pub(crate) async fn change(
     audit(
         &mut tx,
         Some(project),
-        Some(actor),
+        actor.audit(project),
         if replace {
             "secret.new_replaced"
         } else {

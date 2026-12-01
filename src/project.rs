@@ -18,6 +18,7 @@ pub fn router() -> Router<App> {
         .route("/api/project/login", post(login))
         .route("/api/project/logout", post(logout))
         .route("/api/project/account", get(account))
+        .merge(applications::member_router())
         .route("/api/project/profile", post(project_profile::update))
 }
 
@@ -45,11 +46,12 @@ pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> R
     } else if project.state != "active" {
         return Err(Error::missing());
     }
-    if req.method() == axum::http::Method::POST
-        && !matches!(
-            req.uri().path(),
-            "/oauth/token" | "/oauth/userinfo" | "/oauth/introspect" | "/oauth/revoke"
-        )
+    if security::requires_browser_guard(req.method())
+        && !(req.method() == axum::http::Method::POST
+            && matches!(
+                req.uri().path(),
+                "/oauth/token" | "/oauth/userinfo" | "/oauth/introspect" | "/oauth/revoke"
+            ))
     {
         security::guard(req.headers(), project.origin()?)?;
     }
@@ -128,12 +130,33 @@ struct Login {
     #[serde(flatten)]
     credentials: Credentials,
     website_transaction: Option<String>,
+    next: Option<String>,
 }
 const MEMBER_CREDENTIAL: &str =
     "SELECT id,password_hash,disabled_at IS NOT NULL,passkeys_valid_after::text
     FROM project_users WHERE project_id=$1 AND email=$2";
-const OPEN_INVITE: &str = "i.consumed_at IS NULL AND i.revoked_at IS NULL AND NOT i.replaced
+pub(crate) const OPEN_INVITE: &str =
+    "i.consumed_at IS NULL AND i.revoked_at IS NULL AND NOT i.replaced
     AND i.expires_at>clock_timestamp()";
+
+const VALID_INVITER: &str = "(
+    i.purpose IN ('bootstrap','emergency') AND EXISTS (
+        SELECT FROM console_users c WHERE c.id=i.issuer_instance_id AND c.disabled_at IS NULL)
+    OR i.purpose IN ('member','coadmin') AND EXISTS (
+        SELECT FROM project_users a WHERE (a.project_id,a.id)=(i.project_id,i.issuer_project_user_id)
+        AND a.role='admin' AND a.disabled_at IS NULL))";
+
+// Instance revocation takes the exclusive authority lock before touching project links.
+pub(crate) async fn authority_transaction(
+    app: &App,
+    project: &Project,
+    lock: &'static str,
+) -> Result<Tx<'static>> {
+    let mut tx = app.0.db.begin().await?;
+    console::authority_lock(&mut tx, false).await?;
+    require_active(&mut tx, project, lock).await?;
+    Ok(tx)
+}
 
 fn invalid_invite() -> Error {
     Error::bad("invalid_invite")
@@ -144,15 +167,15 @@ async fn preview(
     Extension(project): Extension<Project>,
     Json(input): Json<Invitation>,
 ) -> Result<Json<Value>> {
-    let mut tx = active(&app, &project).await?;
-    let (email, groups, existing): (String, Vec<String>, bool) = sqlx::query_as(&format!(
+    let mut tx = authority_transaction(&app, &project, "FOR SHARE").await?;
+    let (email, groups, existing, role): (String, Vec<String>, bool, String) = sqlx::query_as(&format!(
         "SELECT i.email, ARRAY(
             SELECT g.name FROM invite_groups ig JOIN project_groups g
               ON (g.project_id,g.id)=(ig.project_id,ig.group_id)
             WHERE ig.project_id=i.project_id AND ig.invite_digest=i.digest ORDER BY lower(g.name)),
-            u.id IS NOT NULL
+            u.id IS NOT NULL,i.role
          FROM invites i LEFT JOIN project_users u ON (u.project_id,u.email)=(i.project_id,i.email)
-         WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE} AND u.disabled_at IS NULL"
+         WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE} AND {VALID_INVITER} AND u.disabled_at IS NULL"
     ))
     .bind(project.id)
     .bind(digest(&input.token))
@@ -161,7 +184,7 @@ async fn preview(
     .ok_or_else(invalid_invite)?;
     tx.commit().await?;
     Ok(Json(
-        json!({"email":email,"groups":groups,"existing":existing}),
+        json!({"email":email,"groups":groups,"existing":existing,"role":role}),
     ))
 }
 
@@ -173,7 +196,7 @@ async fn accept(
 ) -> Result<Response> {
     let proof = digest(&input.token);
     let email: String = sqlx::query_scalar(&format!(
-        "SELECT i.email FROM invites i WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE}"
+        "SELECT i.email FROM invites i WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE} AND {VALID_INVITER}"
     ))
     .bind(project.id)
     .bind(&proof)
@@ -196,7 +219,7 @@ async fn accept(
         None if !input.existing => Some(new_password(&app, input.password).await?),
         _ => return Err(invalid_invite()),
     };
-    let mut tx = changing_session(&app, &project).await?;
+    let mut tx = authority_transaction(&app, &project, "FOR UPDATE").await?;
     let current: Option<MemberCredential> = sqlx::query_as(MEMBER_CREDENTIAL)
         .bind(project.id)
         .bind(&email)
@@ -205,32 +228,62 @@ async fn accept(
     if current != member {
         return Err(invalid_invite());
     }
-    let consumed = sqlx::query(&format!(
+    let role: String = sqlx::query_scalar(&format!(
         "UPDATE invites i SET consumed_at=clock_timestamp()
-        WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE}"
+        WHERE i.project_id=$1 AND i.digest=$2 AND {OPEN_INVITE} AND {VALID_INVITER} RETURNING i.role"
     ))
     .bind(project.id)
     .bind(&proof)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?
-    .rows_affected();
-    if consumed == 0 {
-        return Err(invalid_invite());
+    .ok_or_else(invalid_invite)?;
+    if role == "admin" {
+        member_management::revoke_bootstrap(&mut tx, project.id).await?;
     }
     let id = if let Some(hash) = new_hash {
         let id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO project_users (project_id,id,email,password_hash) VALUES ($1,$2,$3,$4)",
+            "INSERT INTO project_users (project_id,id,email,password_hash,role) VALUES ($1,$2,$3,$4,$5)",
         )
         .bind(project.id)
         .bind(id)
         .bind(email)
         .bind(hash)
+        .bind(&role)
         .execute(&mut *tx)
         .await?;
         id
     } else {
-        member.ok_or_else(invalid_invite)?.0
+        let id = member.ok_or_else(invalid_invite)?.0;
+        if role == "admin" {
+            let promoted = sqlx::query(
+                "UPDATE project_users SET role='admin'
+                WHERE project_id=$1 AND id=$2 AND role='member'",
+            )
+            .bind(project.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if promoted == 1 {
+                revoke_sessions(&mut tx, project.id, id).await?;
+                passkeys::invalidate(&mut tx, Some(project.id), id, false).await?;
+                sqlx::query("DELETE FROM project_recoveries WHERE project_id=$1 AND user_id=$2")
+                    .bind(project.id)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                audit(
+                    &mut tx,
+                    Some(project.id),
+                    AuditActor::project(project.id, id),
+                    "member.promoted",
+                    &id.to_string(),
+                )
+                .await?;
+            }
+        }
+        id
     };
     let groups: Vec<Uuid> = sqlx::query_scalar(
         "INSERT INTO group_members (project_id,group_id,user_id)
@@ -246,7 +299,7 @@ async fn accept(
         audit(
             &mut tx,
             Some(project.id),
-            Some(id),
+            AuditActor::project(project.id, id),
             "group.invite_membership_added",
             &format!("{group}/{id}"),
         )
@@ -255,7 +308,7 @@ async fn accept(
     audit(
         &mut tx,
         Some(project.id),
-        Some(id),
+        AuditActor::project(project.id, id),
         "member.accepted",
         &id.to_string(),
     )
@@ -300,19 +353,42 @@ async fn login(
     audit(
         &mut tx,
         Some(project.id),
-        Some(id),
+        AuditActor::project(project.id, id),
         "member.login",
         &id.to_string(),
     )
     .await?;
-    issue_login(
+    let destination =
+        if input.next.as_deref() == Some("/admin") && input.website_transaction.is_none() {
+            let admin: bool = sqlx::query_scalar(
+                "SELECT role='admin' FROM project_users WHERE project_id=$1 AND id=$2",
+            )
+            .bind(project.id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Some(if admin { "/admin" } else { "/account" })
+        } else {
+            None
+        };
+    issue_with_destination(
         tx,
         &headers,
         project.id,
         id,
         input.website_transaction.as_deref(),
+        destination,
     )
     .await
+}
+
+pub(crate) async fn revoke_sessions(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Result<()> {
+    sqlx::query("DELETE FROM project_sessions WHERE project_id=$1 AND user_id=$2")
+        .bind(project)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn clear(tx: &mut Tx<'_>, headers: &HeaderMap, project: Uuid) -> Result<()> {
@@ -335,11 +411,22 @@ pub(crate) async fn issue(
 }
 
 pub(crate) async fn issue_login(
+    tx: Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+    id: Uuid,
+    website_transaction: Option<&str>,
+) -> Result<Response> {
+    issue_with_destination(tx, headers, project, id, website_transaction, None).await
+}
+
+async fn issue_with_destination(
     mut tx: Tx<'_>,
     headers: &HeaderMap,
     project: Uuid,
     id: Uuid,
     website_transaction: Option<&str>,
+    destination: Option<&str>,
 ) -> Result<Response> {
     clear(&mut tx, headers, project).await?;
     let value = token();
@@ -354,11 +441,19 @@ pub(crate) async fn issue_login(
     if inserted.rows_affected() == 0 {
         return Err(Error::unauthorized());
     }
+    let website_transaction =
+        website_transaction.filter(|value| value.len() == 43 && oidc::pkce(value));
+    if let Some(transaction) = website_transaction {
+        oidc::bind_pending_member(&mut tx, project, headers, transaction, id).await?;
+    }
     tx.commit().await?;
-    let body = match website_transaction.filter(|value| value.len() == 43 && oidc::pkce(value)) {
+    let body = match website_transaction {
         Some(transaction) => {
             Json(json!({"review":security::authorization_review(transaction, &session)}))
                 .into_response()
+        }
+        None if let Some(location) = destination => {
+            Json(json!({"location":location})).into_response()
         }
         None => StatusCode::NO_CONTENT.into_response(),
     };
@@ -402,35 +497,58 @@ pub async fn session(
     .fetch_optional(&mut **tx)
     .await?)
 }
+pub(crate) async fn require_recent(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+) -> Result<()> {
+    let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_sessions s
+        WHERE s.project_id=$1 AND s.digest=$2 AND s.authenticated_at>clock_timestamp()-interval '10 minutes')")
+        .bind(project).bind(digest(&proof)).fetch_one(&mut **tx).await?;
+    if !recent {
+        return Err(Error::bad("recent_login_required"));
+    }
+    Ok(())
+}
+
 async fn account(
     State(app): State<App>,
     Extension(project): Extension<Project>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let mut tx = active(&app, &project).await?;
-    let (id, _) = session(&mut tx, &headers, project.id)
+    let (id, session) = session(&mut tx, &headers, project.id)
         .await?
         .ok_or_else(Error::unauthorized)?;
-    let email: String =
-        sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
-            .bind(project.id)
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (email, role, session_id): (String, String, Uuid) = sqlx::query_as(
+        "SELECT u.email,u.role,s.id FROM project_users u JOIN project_sessions s
+        ON (u.project_id,u.id)=(s.project_id,s.user_id) WHERE s.project_id=$1 AND s.digest=$2",
+    )
+    .bind(project.id)
+    .bind(session)
+    .fetch_one(&mut *tx)
+    .await?;
     let apps = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('id',c.id,'name',c.name,'login_uri',c.login_uri)
-        FROM clients c WHERE c.project_id=$1 AND EXISTS (
-            SELECT 1 FROM website_access_sources w
-            WHERE w.project_id=c.project_id AND w.client_id=c.id AND w.user_id=$2) ORDER BY c.name,c.id",
+        "SELECT jsonb_build_object('id',a.id,'name',a.name,'launch_url',a.launch_url,'login_uri',a.launch_url)
+        FROM applications a WHERE a.project_id=$1 AND a.enabled AND a.launch_url IS NOT NULL AND (
+            EXISTS (SELECT 1 FROM clients c JOIN website_access_sources w
+                ON (w.project_id,w.client_id)=(c.project_id,c.id)
+                WHERE (c.project_id,c.application_id)=(a.project_id,a.id) AND w.user_id=$2)
+            OR EXISTS (SELECT 1 FROM mcp_resources r JOIN mcp_user_scope_sources w
+                ON (w.project_id,w.resource_id)=(r.project_id,r.id)
+                WHERE (r.project_id,r.application_id)=(a.project_id,a.id) AND w.user_id=$2)
+        ) ORDER BY a.name,a.id",
     )
     .bind(project.id)
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
     let profile = project_profile::read(&mut tx, project.id, id).await?;
-    let connections = mcp::member_connections(&mut tx, project.id, id).await?;
+    let mut connections = mcp::member_connections(&mut tx, project.id, id).await?;
+    connections.extend(applications::website_connections(&mut tx, project.id, Some(id)).await?);
     tx.commit().await?;
     Ok(Json(
-        json!({"id":id,"email":email,"profile":profile,"apps":apps,"connections":connections}),
+        json!({"id":id,"email":email,"role":role,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections}),
     ))
 }
