@@ -57,7 +57,8 @@ test('native first focus refreshes an unfocused OIDC and MCP page',async()=>{
 async function verifyFirstFocus(page) {
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill('authorization-operator@example.test');
-  await page.getByLabel('Password').fill('synthetic administrator password');
+  await page.getByLabel('Password',{exact:true}).fill('synthetic administrator password');
+  await page.getByLabel('Confirm password',{exact:true}).fill('synthetic administrator password');
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 

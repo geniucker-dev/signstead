@@ -29,7 +29,8 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   test.skip(!focusDriver,'Requires headed Chromium and the private X11 focus driver');
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill('window-focus@example.test');
-  await page.getByLabel('Password').fill('synthetic native focus password');
+  await page.getByLabel('Password',{exact:true}).fill('synthetic native focus password');
+  await page.getByLabel('Confirm password',{exact:true}).fill('synthetic native focus password');
   await page.getByRole('button',{name:'Create administrator'}).click();
   await page.getByLabel('Project name').fill('Active fixture');
   await page.getByLabel('Reserved login host').selectOption(new URL(primary).host);

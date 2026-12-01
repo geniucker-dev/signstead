@@ -367,12 +367,19 @@ function Console() {
       {!claimPage && <PasskeyLogin base={base} zh={zh} done={()=>location.assign(consoleHome)}/>}
       <Form zh={zh} submit={claimPage ? t('Create administrator','创建管理员') : t('Sign in','登录')}
         action={async fields => {
-          await api(base + (claimPage ? '/claim' : '/login'), claimPage ? {...fields, token: claimToken} : fields);
+          if (claimPage) {
+            if (fields.password !== fields.confirm_password) throw new ApiError(400, 'password_mismatch');
+            await api(base + '/claim', {email: fields.email, password: fields.password, token: claimToken});
+          } else {
+            await api(base + '/login', fields);
+          }
           location.assign(consoleHome);
         }}>
         <Field name="email" type="email" label={t('Email','邮箱')} autocomplete="username"/>
         <Field name="password" type="password" label={t('Password','密码')}
           autocomplete={claimPage ? 'new-password' : 'current-password'} minLength={claimPage ? 12 : undefined}/>
+        {claimPage && <Field name="confirm_password" type="password" label={t('Confirm password','确认密码')}
+          autocomplete="new-password"/>}
       </Form>
     </section></main>}
     {listing && securityPage && <main className="center"><section className="panel auth-panel">

@@ -232,14 +232,29 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await expect(page.getByRole('heading',{name:'认领 Signstead'})).toBeVisible();
   await page.getByLabel('语言').selectOption('en');
   await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password').fill(consolePassword);
+  await page.getByLabel('Password',{exact:true}).fill(consolePassword);
+  const claims=[];
+  page.on('request',request=>{
+    if (request.method()==='POST' && request.url()===admin+'/api/console/claim') {
+      claims.push(Object.keys(request.postDataJSON()).sort());
+    }
+  });
+  await page.getByLabel('Confirm password',{exact:true}).fill('Different synthetic password');
+  await page.getByRole('button',{name:'Create administrator'}).click();
+  await expect(page.getByRole('alert')).toHaveText('The two passwords must match.');
+  await expect(page.getByLabel('Password',{exact:true})).toHaveValue(consolePassword);
+  await expect(page.getByLabel('Confirm password',{exact:true})).toHaveValue('Different synthetic password');
+  expect(claims).toEqual([]);
+  await page.getByLabel('Confirm password',{exact:true}).fill(consolePassword);
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+  expect(claims).toEqual([['email','password','token']]);
 
   await page.goto(admin + '/');
   await expect(page).toHaveURL(admin + '/console');
   await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+  await expect(page.getByLabel('Confirm password',{exact:true})).toHaveCount(0);
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password').fill('wrong password');
   await page.getByRole('button',{name:'Sign in',exact:true}).click();

@@ -77,7 +77,8 @@ test('stale account security forms cannot modify a replacement session or its pa
   test.setTimeout(135_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password').fill(oldPassword);
+  await page.getByLabel('Password',{exact:true}).fill(oldPassword);
+  await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const project=await activate(page,'Security context',primary);

@@ -82,7 +82,8 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
   page.setDefaultTimeout(12_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password').fill(password);
+  await page.getByLabel('Password',{exact:true}).fill(password);
+  await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const other=await activate(page,'Rotation B',secondary);

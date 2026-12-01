@@ -169,7 +169,8 @@ test('personal session management and password changes preserve account and proj
   page.setDefaultTimeout(15_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
   await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password').fill(oldPassword);
+  await page.getByLabel('Password',{exact:true}).fill(oldPassword);
+  await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const path=await activate(page,'Security A',primary);

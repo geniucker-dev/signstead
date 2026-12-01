@@ -168,7 +168,8 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   const claim=process.env.SIGNSTEAD_TEST_CLAIM;
   await page.goto(claim);
   await page.getByLabel('Email').fill(administrator);
-  await page.getByLabel('Password').fill(password);
+  await page.getByLabel('Password',{exact:true}).fill(password);
+  await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   await enroll(page,'Console recovery device');
