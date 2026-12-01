@@ -298,11 +298,10 @@ async fn register_start(
         return Err(Error::bad("passkey_limit"));
     }
     let display_name = match scope.project() {
-        Some(project) => {
-            project_profile::read(&mut tx, project, user)
-                .await?
-                .display_name
-        }
+        Some(project) => project_profile::read(&mut tx, project, user)
+            .await?
+            .display_name
+            .unwrap_or_else(|| email.clone()),
         None => email.clone(),
     };
     let (options, state) = scope

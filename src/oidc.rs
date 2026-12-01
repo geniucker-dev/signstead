@@ -866,12 +866,11 @@ async fn userinfo(
         user_id: Uuid,
         scope: String,
         email: String,
-        display_name: String,
-        username: String,
+        display_name: Option<String>,
+        username: Option<String>,
     }
     let row: Option<UserInfo> = sqlx::query_as(
-        "SELECT t.user_id,t.scope,u.email,COALESCE(u.display_name,'member-' || u.id::text) AS display_name,
-         COALESCE(u.username,'member-' || u.id::text) AS username FROM access_tokens t
+        "SELECT t.user_id,t.scope,u.email,u.display_name,u.username FROM access_tokens t
         JOIN project_users u ON u.project_id=t.project_id AND u.id=t.user_id
         JOIN project_sessions s ON s.project_id=t.project_id AND s.digest=t.session_digest
 
@@ -897,8 +896,12 @@ async fn userinfo(
     };
     let mut claims = json!({"sub":user_id});
     if scope.split(' ').any(|s| s == "profile") {
-        claims["preferred_username"] = json!(username);
-        claims["name"] = json!(display_name);
+        if let Some(username) = username {
+            claims["preferred_username"] = json!(username);
+        }
+        if let Some(display_name) = display_name {
+            claims["name"] = json!(display_name);
+        }
     }
     if scope.split(' ').any(|s| s == "email") {
         claims["email"] = json!(email);
