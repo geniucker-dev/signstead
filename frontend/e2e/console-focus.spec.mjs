@@ -1,10 +1,11 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {expect,test} from '@playwright/test';
 import {admin,external,fixtureFetch,primary} from './network.mjs';
 
 async function openProject(page,name) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
   await page.getByRole('button',{name,exact:true}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await expect(page.locator('.page-header')).toContainText(name);
 }
 
 async function recordForeground(page) {
@@ -28,23 +29,22 @@ async function focusWindow(page, title) {
 test('native Chromium window switching rechecks delivery and the DNS overview',async({page,browser})=>{
   test.skip(!focusDriver,'Requires headed Chromium and the private X11 focus driver');
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill('window-focus@example.test');
+  await page.getByLabel('Administrator email',{exact:true}).fill('window-focus@example.test');
   await page.getByLabel('Password',{exact:true}).fill('synthetic native focus password');
   await page.getByLabel('Confirm password',{exact:true}).fill('synthetic native focus password');
-  await page.getByRole('button',{name:'Create administrator'}).click();
-  await page.getByLabel('Project name').fill('Active fixture');
-  await page.getByLabel('Reserved login host').selectOption(new URL(primary).host);
-  await page.getByRole('button',{name:'Create project'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
+  await createDraft(page,'Active fixture',new URL(primary).host);
+  await openExternalCheck(page);
   await expect(page.getByLabel('Probe response')).toBeVisible();
   const proof=await (await fixtureFetch(primary+'/.well-known/signstead-domain-verify')).text();
   await page.getByLabel('Probe response').fill(proof);
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30_000});
 
   const other=await (await browser.newContext()).newPage();
   await other.goto(admin+'/console');
   await other.getByLabel('Email').fill('window-focus@example.test');
-  await other.getByLabel('Password').fill('synthetic native focus password');
+  await other.getByLabel('Password',{exact:true}).fill('synthetic native focus password');
   await other.getByRole('button',{name:'Sign in',exact:true}).click();
   await expect(other.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   for (const tab of [page,other]) {
@@ -52,9 +52,10 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
     await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false});
   }
   await focusWindow(page,'Signstead Focus A');
-  await page.getByRole('button',{name:'Members & invites'}).click();
-  await page.getByLabel('Member email').fill('foreground-fixture@example.test');
-  await page.getByRole('button',{name:'Create invitation'}).click();
+  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
+  await page.getByRole('button',{name:'Invite members',exact:true}).click();
+  await page.getByLabel('Member email addresses',{exact:true}).fill('foreground-fixture@example.test');
+  await page.getByRole('button',{name:'Generate invitation links'}).click();
   const credential=page.getByRole('dialog').getByLabel('Invitation link');
   await expect(credential).toBeVisible();
   const original=await credential.inputValue();
@@ -74,10 +75,9 @@ test('native Chromium window switching rechecks delivery and the DNS overview',a
   console.log('Delivery native events:',JSON.stringify(deliveryEvents));
   await page.getByRole('dialog').getByRole('button',{name:'Done'}).click();
 
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill('DNS fixture');
-  await page.getByLabel('Custom login host (optional)').fill(new URL(external).host);
-  await page.getByRole('button',{name:'Create project'}).click();
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,'DNS fixture',new URL(external).host);
+  await openExternalCheck(page);
   await page.getByRole('button',{name:'Reserve domain for 24 hours'}).click();
   const txt=page.getByLabel('TXT record value');
   await expect(txt).toBeVisible();

@@ -111,10 +111,10 @@ test('runtime recovery clears pending domain proofs and keeps domain ownership r
   expect(claim.exitCode).toBe(0);
   const url=claim.stdout.toString().trim().split(/\r?\n/).find(line=>line.startsWith('https://'));
   await page.goto(url);
-  await page.getByLabel('Email').fill('domains-recovery@example.test');
+  await page.getByLabel('Administrator email',{exact:true}).fill('domains-recovery@example.test');
   await page.getByLabel('Password',{exact:true}).fill('Synthetic recovery domain password');
   await page.getByLabel('Confirm password',{exact:true}).fill('Synthetic recovery domain password');
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 
   const project=base+'/'+after.waiting.id;

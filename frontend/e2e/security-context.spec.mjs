@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {admin,primary,fixtureFetch} from './network.mjs';
 
@@ -32,14 +33,13 @@ function sql(statement) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
@@ -59,13 +59,14 @@ async function enroll(page,name) {
     transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
 async function accept(operator,target,path,recipient) {
   const {url}=await ok(operator,path+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
+  await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await target.getByRole('button',{name:'Accept invitation',exact:true}).click();
   await expect(target).toHaveURL(new URL(url).origin+'/account');
   return ok(target,projectApi+'/account');
@@ -76,10 +77,10 @@ const proof=snapshot=>({account_id:snapshot.account.id,current_session_id:snapsh
 test('stale account security forms cannot modify a replacement session or its passkeys',async({page})=>{
   test.setTimeout(135_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(oldPassword);
   await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const project=await activate(page,'Security context',primary);
   const target=await page.context().newPage();
@@ -99,7 +100,7 @@ test('stale account security forms cannot modify a replacement session or its pa
       if(origin===admin){
         await otherTab.goto(admin+'/console');
         await otherTab.getByRole('button',{name:'Sign out',exact:true}).click();
-        await expect(otherTab.getByRole('heading',{name:'Sign in to the console',exact:true})).toBeVisible();
+        await expect(otherTab.getByRole('heading',{name:'Sign in to Signstead',exact:true})).toBeVisible();
       }
       await signIn(otherTab,origin,email,oldPassword);
     };
@@ -117,10 +118,11 @@ test('stale account security forms cannot modify a replacement session or its pa
     } else {
       await target.getByLabel('New passkey name').fill(keyName);
       await target.getByRole('button',{name:'Add passkey',exact:true}).click();
-      await expect(target.getByRole('heading',{name:keyName,exact:true})).toBeVisible();
+      await expect(target.getByText(keyName,{exact:true})).toBeVisible();
     }
     const old=await context();
     sql(`UPDATE ${table} SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${old.current_session_id}'`);
+    await target.getByRole('button',{name:'Rename',exact:true}).click();
     await rename();
     await expect(target.getByRole('heading',{name:'Confirm your identity',exact:true})).toBeVisible();
     await swap();
@@ -138,28 +140,32 @@ test('stale account security forms cannot modify a replacement session or its pa
     expect(timestamp()).not.toBe(before);
 
     await target.reload();
-    await expect(target.getByRole('heading',{name:keyName,exact:true})).toBeVisible();
+    await expect(target.getByText(keyName,{exact:true})).toBeVisible();
     await swap();
+    await target.getByRole('button',{name:'Rename',exact:true}).click();
     await target.getByLabel('Passkey name',{exact:true}).fill('Stale rename');
     await rename();
     await expect(alert).toBeVisible();
     expect(await state()).toEqual([keyName]);
 
     await target.reload();
-    await expect(target.getByRole('heading',{name:keyName,exact:true})).toBeVisible();
+    await expect(target.getByText(keyName,{exact:true})).toBeVisible();
     await swap();
+    await target.getByRole('button',{name:'Remove',exact:true}).click();
     await target.getByRole('checkbox',{name:'Confirm removal',exact:true}).check();
     await target.getByRole('button',{name:'Remove passkey',exact:true}).click();
     await expect(alert).toBeVisible();
     expect(await state()).toEqual([keyName]);
 
     await otherTab.goto(pageUrl);
+    await otherTab.getByRole('button',{name:'Rename',exact:true}).click();
     await otherTab.getByLabel('Passkey name',{exact:true}).fill('Confirmed rename');
     await otherTab.getByRole('button',{name:'Rename passkey',exact:true}).click();
-    await expect(otherTab.getByRole('heading',{name:'Confirmed rename',exact:true})).toBeVisible();
+    await expect(otherTab.getByText('Confirmed rename',{exact:true})).toBeVisible();
+    await otherTab.getByRole('button',{name:'Remove',exact:true}).click();
     await otherTab.getByRole('checkbox',{name:'Confirm removal',exact:true}).check();
     await otherTab.getByRole('button',{name:'Remove passkey',exact:true}).click();
-    await expect(otherTab.getByText('No passkeys registered yet.')).toBeVisible();
+    await expect(otherTab.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
 
     const current=proof(await ok(otherTab,base+'/passkeys'));
     const session=current.current_session_id;

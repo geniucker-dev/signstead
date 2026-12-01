@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -27,27 +28,27 @@ async function checked(page,path,body) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery'})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible({timeout:30_000});
   const {projects}=await api(page,'/api/console/projects');
   return '/api/console/projects/'+projects.find(item=>item.name===name).id;
 }
 
 async function openProject(page,name) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
   await page.getByRole('button',{name,exact:true}).click();
-  await page.getByRole('button',{name:'Members & invites',exact:true}).click();
+  await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
 }
 
 async function accept(page,url,existing=false) {
   await page.goto(url);
   await page.getByLabel(existing?'Current password':'New password',{exact:true}).fill(password);
+  if (!existing) await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Accept invitation',exact:true}).click();
   await expect(page).toHaveURL(url.split('/invite')[0]+'/account');
 }
@@ -75,10 +76,10 @@ async function exchange(website,flow) {
 test('batch invitations and member offboarding preserve account identity and isolate projects',async({page,browser})=>{
   test.setTimeout(240_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(owner);
+  await page.getByLabel('Administrator email',{exact:true}).fill(owner);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const a=await activate(page,'Personal',primary);
   const b=await activate(page,'Members B',secondary);
@@ -88,24 +89,25 @@ test('batch invitations and member offboarding preserve account identity and iso
   const readers=roster.groups.find(group=>group.name==='Readers').id;
   const returning=roster.groups.find(group=>group.name==='Returning').id;
   await openProject(page,'Personal');
-  const emails=page.getByRole('textbox',{name:'Member email',exact:true});
+  await page.getByRole('button',{name:'Invite members',exact:true}).click();
+  const emails=page.getByRole('textbox',{name:'Member email addresses',exact:true});
   await emails.fill(alice+'\nnot-an-email');
-  await page.getByRole('button',{name:'Create invitation',exact:true}).click();
+  await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('valid email address');
   expect((await api(page,a)).invites).toEqual([]);
   await emails.fill(alice+'\nreader@example.test:443');
-  await page.getByRole('button',{name:'Create invitation',exact:true}).click();
+  await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('valid email address');
   expect((await api(page,a)).invites).toEqual([]);
   await emails.fill(alice+'\n'+alice.toUpperCase());
-  await page.getByRole('button',{name:'Create invitation',exact:true}).click();
+  await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   await expect(page.getByRole('alert')).toContainText('appears more than once');
   expect((await api(page,a)).invites).toEqual([]);
   await emails.fill(alice+'\n'+bob);
-  await page.getByRole('combobox',{name:'Invitation validity',exact:true}).selectOption('3');
+  await page.getByRole('radio',{name:'3 days',exact:true}).click();
   await page.getByRole('checkbox',{name:'Readers',exact:true}).check();
   const sent=page.waitForRequest(req=>req.method()==='POST'&&req.url().endsWith(a+'/invite'));
-  await page.getByRole('button',{name:'Create invitation',exact:true}).click();
+  await page.getByRole('button',{name:'Generate invitation links',exact:true}).click();
   const batch=(await sent).postDataJSON();
   const dialog=page.getByRole('dialog');
   const aliceLink=await dialog.getByLabel('Invitation link for '+alice,{exact:true}).inputValue();
@@ -122,7 +124,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     expect(invite.groups).toEqual(['Readers']);
     expect(Date.parse(invite.expires_at)-Date.now()).toBeGreaterThan(2.99*86400000);
   }
+  await page.getByRole('tab',{name:/^Invitation history/}).click();
   const pendingBob=page.getByRole('listitem',{name:bob+' Pending',exact:true});
+  await pendingBob.getByRole('button',{name:'Replace & resend',exact:true}).click();
   await pendingBob.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
   await pendingBob.getByRole('button',{name:'Resend invitation',exact:true}).click();
   const secondBob=await dialog.getByLabel('Invitation link',{exact:true}).inputValue();
@@ -137,13 +141,17 @@ test('batch invitations and member offboarding preserve account identity and iso
   const peer=await browser.newPage();
   try {
     await peer.goto(adminLink);
-    await peer.getByLabel('New password').fill(password);
+    await peer.getByLabel('New password',{exact:true}).fill(password);
+    await peer.getByLabel('Confirm password',{exact:true}).fill(password);
     await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
     await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await openProject(peer,'Personal');
+    await peer.getByRole('tab',{name:/^Invitation history/}).click();
     const stale=peer.getByRole('listitem',{name:bob+' Pending',exact:true});
+    await stale.getByRole('button',{name:'Replace & resend',exact:true}).click();
     await stale.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
     await openProject(page,'Personal');
+    await page.getByRole('tab',{name:/^Invitation history/}).click();
     await pendingBob.getByRole('button',{name:'Revoke invitation',exact:true}).click();
     await expect(page.getByRole('listitem',{name:bob+' Revoked',exact:true})).toBeVisible();
     await stale.getByRole('button',{name:'Resend invitation',exact:true}).click();
@@ -151,6 +159,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     await expect(revoked).toBeVisible();
     const conflict=peer.getByRole('alert').filter({hasText:'This invitation has changed.'});
     await expect(conflict).toBeVisible();
+    if (await revoked.getByRole('button',{name:'Replace & resend',expanded:false}).isVisible()) {
+      await revoked.getByRole('button',{name:'Replace & resend',expanded:false}).click();
+    }
     await expect(revoked.getByRole('checkbox',{name:'Replace the old link',exact:true})).not.toBeChecked();
     await expect(revoked.getByRole('button',{name:'Resend invitation',exact:true})).toBeVisible();
     await expect(peer.getByRole('dialog')).toHaveCount(0);
@@ -174,6 +185,7 @@ test('batch invitations and member offboarding preserve account identity and iso
 
     // The other administrator still sees the revoked row after the replacement.
     const staleRevoked=page.getByRole('listitem',{name:bob+' Revoked',exact:true});
+    await staleRevoked.getByRole('button',{name:'Replace & resend',exact:true}).click();
     await staleRevoked.getByRole('checkbox',{name:'Replace the old link',exact:true}).check();
     await staleRevoked.getByRole('button',{name:'Resend invitation',exact:true}).click();
     const closed=page.getByRole('listitem',{name:bob+' Replaced or closed',exact:true});
@@ -207,7 +219,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.getByRole('link',{name:'Account security',exact:true}).click();
     await member.getByLabel('New passkey name').fill('Existing device');
     await member.getByRole('button',{name:'Add passkey',exact:true}).click();
-    await expect(member.getByRole('heading',{name:'Existing device',exact:true})).toBeVisible();
+    await expect(member.getByText('Existing device',{exact:true})).toBeVisible();
 
     const returnLink=await oneInvite(page,a,alice,[readers,returning]);
     await member.goto(returnLink);
@@ -219,7 +231,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     const groups=(await api(page,a)).groups.filter(group=>group.member_ids.includes(identity)).map(group=>group.name);
     expect(groups.sort()).toEqual(['Readers','Returning']);
     await member.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(member.getByRole('heading',{name:'Existing device',exact:true})).toBeVisible();
+    await expect(member.getByText('Existing device',{exact:true})).toBeVisible();
 
     const website=await checked(page,a+'/clients',{name:'Private test website',redirect_uri:rp+'/auth/callback',login_uri:rp+'/auth/login',trusted:true});
     await checked(page,a+'/grant',{user_id:identity,client_id:website.id,allow:true});
@@ -285,9 +297,9 @@ test('batch invitations and member offboarding preserve account identity and iso
     const oldInvite=await oneInvite(page,a,alice);
     await openProject(page,'Personal');
     const row=page.getByRole('listitem').filter({has:page.getByText(alice,{exact:true})});
-    await row.getByText('Membership status',{exact:true}).click();
-    await row.getByRole('checkbox',{name:'Confirm membership change',exact:true}).check();
     await row.getByRole('button',{name:'Disable member',exact:true}).click();
+    await row.getByRole('checkbox',{name:'Confirm membership change',exact:true}).check();
+    await row.locator('.row-action-panel').getByRole('button',{name:'Disable member',exact:true}).click();
     await expect(row.getByText(/Disabled$/)).toBeVisible();
 
     const ensureRevoked=async()=>{
@@ -316,16 +328,16 @@ test('batch invitations and member offboarding preserve account identity and iso
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member.getByRole('alert')).toContainText('could not be verified');
 
-    await row.getByText('Membership status',{exact:true}).click();
-    await row.getByRole('checkbox',{name:'Confirm membership change',exact:true}).check();
     await row.getByRole('button',{name:'Enable member',exact:true}).click();
+    await row.getByRole('checkbox',{name:'Confirm membership change',exact:true}).check();
+    await row.locator('.row-action-panel').getByRole('button',{name:'Enable member',exact:true}).click();
     await expect(row.getByText(/Disabled$/)).toHaveCount(0);
     await ensureRevoked();
     await member.goto(primary+'/login');
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     expect((await api(member,'/api/project/account')).id).toBe(identity);
-    await expect(member.getByRole('link',{name:'Private test website',exact:true})).toBeVisible();
+    await expect(member.getByRole('link',{name:/^Private test website(?: |$)/})).toBeVisible();
     const state=await api(page,a);
     expect(state.events.map(event=>event.action)).toEqual(expect.arrayContaining(['member.enabled','member.disabled','member.invite_resent','member.invite_revoked']));
   } finally {

@@ -56,10 +56,10 @@ test('native first focus refreshes an unfocused OIDC and MCP page',async()=>{
 
 async function verifyFirstFocus(page) {
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill('authorization-operator@example.test');
+  await page.getByLabel('Administrator email',{exact:true}).fill('authorization-operator@example.test');
   await page.getByLabel('Password',{exact:true}).fill('synthetic administrator password');
   await page.getByLabel('Confirm password',{exact:true}).fill('synthetic administrator password');
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 
   const {id}=await consoleCall(page,'/projects',{host:new URL(primary).host,name:'Authorization fixture'});
@@ -68,11 +68,12 @@ async function verifyFirstFocus(page) {
   await consoleCall(page,path+'/activate',{probe:proof},204);
   const invite=await consoleCall(page,path+'/invite',{email:address});
   await page.goto(invite.url);
-  await page.getByLabel('New password').fill(password);
+  await page.getByLabel('New password',{exact:true}).fill(password);
+  await page.getByLabel('Confirm password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Accept invitation'}).click();
   await expect(page).toHaveURL(primary+'/account');
   const user=await page.evaluate(async()=>(await (await fetch('/api/project/account')).json()).id);
-  await page.getByRole('button',{name:'Sign out of this project'}).click();
+  await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await expect(page).toHaveURL(primary+'/login');
   await page.goto(admin+'/console');
   const website=await consoleCall(page,path+'/clients',{name:'Native website',trusted:true,
@@ -134,7 +135,7 @@ async function verifyFirstFocus(page) {
     if (kind==='OIDC') {
       await expect(page).toHaveURL(rp+'/');
       await focusWindow(other,'Signstead Focus B');
-      await other.getByRole('button',{name:'Sign out of this project'}).click();
+      await other.getByRole('button',{name:'Sign out',exact:true}).click();
       await expect(other).toHaveURL(primary+'/login');
     } else {
       await expect(page).toHaveURL(rp+'/mcp-client');

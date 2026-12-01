@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Signstead 为网站提供按项目隔离的 OIDC 登录服务，并为 MCP 资源提供 OAuth 授权。每个项目使用独立的 HTTPS 登录域名，并拥有各自的成员目录、OIDC 客户端和签名密钥。
+Signstead 为网站提供按项目隔离的统一登录与成员权限管理，并可选为 MCP 工具服务提供 OAuth 授权。每个项目使用独立的 HTTPS 登录域名，并拥有各自的成员目录、OIDC 客户端和签名密钥。
 
 ## 快速开始
 
@@ -12,7 +12,7 @@ Signstead 为网站提供按项目隔离的 OIDC 登录服务，并为 MCP 资�
 
 ## 常用任务
 
-- **域名与生命周期**：[预留或验证自定义项目域名](docs/administration.zh-CN.md#自定义登录主机名) · [暂停或恢复项目](docs/administration.zh-CN.md#暂停或恢复项目)
+- **域名与生命周期**：[绑定或验证项目域名](docs/administration.zh-CN.md#自定义登录主机名) · [暂停或恢复项目](docs/administration.zh-CN.md#暂停或恢复项目)
 - **管理员与成员**：[委派项目或邀请管理员](docs/administration.zh-CN.md#管理员与委派) · [邀请与停用成员](docs/administration.zh-CN.md#成员邀请与停用) · [通行密钥与账号恢复](docs/administration.zh-CN.md#通行密钥与账号恢复)
 - **集成接入**：[接入 OIDC 网站](docs/integrations.zh-CN.md#第一方-oidc-网站) · [配置 New API rc.52](docs/integrations.zh-CN.md#new-api-rc52) · [配置预注册 MCP 访问](docs/integrations.zh-CN.md#预注册-mcp-访问)
 - **实例运维**：[重置控制台管理员](docs/operations.zh-CN.md#重置控制台管理员) · [轮换项目签名密钥](docs/operations.zh-CN.md#轮换项目签名密钥) · [使用新 KEK 版本重加密存储](docs/operations.zh-CN.md#使用新-kek-版本重加密存储) · [备份与隔离恢复](docs/operations.zh-CN.md#从备份恢复实例) · [审计事件与保留策略](docs/operations.zh-CN.md#审计事件与保留策略)
@@ -23,7 +23,7 @@ Signstead 为网站提供按项目隔离的 OIDC 登录服务，并为 MCP 资�
 
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context; do
+for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery console-focus authorization-native operator-domain-binding operator-domain-upgrade; do
   CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
 done
 ```

@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -35,14 +36,13 @@ function sql(statement) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
@@ -50,6 +50,7 @@ async function accept(operator,target,path,recipient) {
   const {url}=await ok(operator,path+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(password);
+  await target.getByLabel('Confirm password',{exact:true}).fill(password);
   await target.getByRole('button',{name:'Accept invitation',exact:true}).click();
   await expect(target).toHaveURL(new URL(url).origin+'/account');
   return ok(target,projectApi+'/account');
@@ -59,10 +60,10 @@ async function accept(operator,target,path,recipient) {
 test('audit history, correlation, redacted exports, pagination and delegated access',async({page,browser})=>{
   test.setTimeout(125_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill('audit-owner@example.test');
+  await page.getByLabel('Administrator email',{exact:true}).fill('audit-owner@example.test');
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const first=await activate(page,'Audit A',primary);
   const second=await activate(page,'Audit B',secondary);
@@ -178,6 +179,7 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
     }
     await peer.goto(role.url);
     await peer.getByLabel('New password',{exact:true}).fill(password);
+    await peer.getByLabel('Confirm password',{exact:true}).fill(password);
     await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
     await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await expect(peer.getByRole('link',{name:'Instance events',exact:true})).toHaveCount(0);
@@ -190,18 +192,18 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
     }
 
     await peer.getByRole('button',{name:'Audit A',exact:true}).click();
-    await peer.getByRole('button',{name:'Audit',exact:true}).click();
+    await peer.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Audit log/}).click();
     const prefix=peer.getByLabel('Action prefix',{exact:true});
     const filter=peer.getByRole('button',{name:'Filter events',exact:true});
     const older=peer.getByRole('button',{name:'Load older events',exact:true});
-    const exportEvents=peer.getByRole('button',{name:'Export redacted events',exact:true});
+    const exportEvents=peer.getByRole('button',{name:'Export redacted JSON',exact:true});
     const synthetic=peer.getByText('legacy.synthetic',{exact:true});
     const alternate=peer.getByText('legacy.alternate',{exact:true});
     await prefix.fill('mcp.scope_');
     await filter.click();
     await expect(peer.getByText('sample.write',{exact:true})).toHaveCount(3);
-    await expect(peer.getByText('Group ID',{exact:true})).toHaveCount(2);
-    await expect(peer.getByText('Member ID',{exact:true})).toHaveCount(3);
+    await expect(peer.getByText(/^Group ID:/)).toHaveCount(2);
+    await expect(peer.getByText(/^Member ID:/)).toHaveCount(3);
     await prefix.fill('legacy.synthetic');
     await filter.click();
     await expect(synthetic).toHaveCount(50);

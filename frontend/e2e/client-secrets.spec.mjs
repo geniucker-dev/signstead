@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -32,15 +33,14 @@ async function ok(page,path,body) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   const probe=await fixtureFetch(origin+'/.well-known/signstead-domain-verify');
   await page.getByLabel('Probe response').fill(await probe.text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   return (await ok(page,consolePath)).projects.find(project=>project.name===name).id;
 }
 
@@ -81,10 +81,10 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
   test.setTimeout(180_000);
   page.setDefaultTimeout(12_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const other=await activate(page,'Rotation B',secondary);
   const project=await activate(page,'Rotation A',primary);
@@ -102,7 +102,8 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
   const member=await browser.newPage();
   try {
     await member.goto(invite);
-    await member.getByLabel('New password').fill(password);
+    await member.getByLabel('New password',{exact:true}).fill(password);
+    await member.getByLabel('Confirm password',{exact:true}).fill(password);
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     const {id:subject}=await ok(member,'/api/project/account');
@@ -153,15 +154,16 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     // The browser reuses the existing password confirmation and one-time dialog.
     await page.reload();
     await page.getByRole('button',{name:'Rotation A',exact:true}).click();
-    await page.getByRole('button',{name:'Applications',exact:true}).click();
-    const websiteRow=page.locator('li').filter({has:page.getByText(names.website,{exact:true})});
+    await page.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
+    const websiteRow=page.locator('section.card').filter({has:page.getByRole('heading',{name:names.website,exact:true})});
     const rotate=websiteRow.getByRole('button',{name:'Rotate secret',exact:true});
+    await websiteRow.locator('summary').filter({hasText:'Rotate secret'}).click();
     await websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
     sql("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'");
     await rotate.click();
-    await page.getByLabel('Current password').fill(password);
+    await page.getByLabel('Current password',{exact:true}).fill(password);
     await page.getByRole('button',{name:'Confirm password',exact:true}).click();
-    await expect(page.getByText('Password confirmed. Retry the change.',{exact:true})).toBeVisible();
+    await expect(page.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
     await expect(websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/})).toBeChecked();
     await rotate.click();
     const dialog=page.getByRole('dialog');
@@ -190,10 +192,11 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     expect(await unsupported(primary,freshPost)).toEqual(invalidClient);
     expect(await unsupported(primary,post,'client_secret_post')).toEqual(validClient);
 
-    await page.getByRole('button',{name:'MCP resources',exact:true}).click();
+    await page.getByRole('button',{name:'MCP authorization',exact:true}).click();
     const resourcePanel=page.getByRole('region',{name:names.resource,exact:true});
-    const clientRow=resourcePanel.getByRole('listitem').filter({has:page.getByRole('heading',{name:names.client,exact:true})});
+    const clientRow=resourcePanel.locator('.surface-inset').filter({has:page.getByRole('heading',{name:names.client,exact:true})});
     const rotateFromConsole=async (panel,secretLabel,id)=>{
+      await panel.locator(':scope > details > summary').filter({hasText:'Rotate secret'}).click();
       await panel.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
       await panel.getByRole('button',{name:'Rotate secret',exact:true}).click();
       const input=dialog.getByLabel(secretLabel,{exact:true});
@@ -203,9 +206,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
       return {id,secret};
     };
     const freshClient=await rotateFromConsole(clientRow,'MCP client secret',client.id);
-    const freshResource=await rotateFromConsole(resourcePanel.locator('form').filter({
-      has:page.getByRole('button',{name:'Rotate secret',exact:true}),
-    }),'Resource secret',resource.id);
+    const freshResource=await rotateFromConsole(resourcePanel.locator(':scope > .card-body'),'Resource secret',resource.id);
     const introspect=(cred)=>oauth(primary,'introspect',cred,{token:'invalid'});
     const revoke=(cred)=>oauth(primary,'revoke',cred,{token:'invalid'});
     expect(await introspect(resource)).toEqual([200,{active:false}]);
@@ -237,7 +238,7 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     const clientRevoke=request('mcp-client',active.mcp.clients[0],'revoke_previous');
     await clientRow.getByRole('checkbox',{name:'Stop accepting the previous secret immediately.'}).check();
     await clientRow.getByRole('button',{name:'Revoke previous secret',exact:true}).click();
-    await expect(clientRow.getByRole('button',{name:'Rotate secret',exact:true})).toBeVisible();
+    await expect(clientRow.locator('summary').filter({hasText:'Rotate secret'})).toBeVisible();
     expect((await api(page,base+'/secrets',clientRevoke)).status).toBe(204);
     expect(await revoke(client)).toEqual(invalidClient);
     expect(await unsupported(primary,client)).toEqual(invalidClient);
@@ -290,8 +291,8 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
   const peer=await browser.newPage();
   peer.setDefaultTimeout(12_000);
   const selectProject=async(current,id,name)=>{
-    await current.getByLabel('Current project').selectOption(id);
-    await expect(current.locator('.page-heading')).toContainText(name);
+    await current.getByRole('combobox',{name:'Switch project'}).selectOption(id);
+    await expect(current.locator('.page-header')).toContainText(name);
   };
   const rotate='Rotate secret';
   const replace='Replace new secret';
@@ -300,16 +301,18 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
   const confirmReplace=/Invalidate the new secret just issued/;
   const conflict=peer.getByRole('alert').filter({hasText:'The rotation state changed.'});
   const targetRow=(current,kind)=>{
-    if(kind==='website') return current.getByRole('listitem').filter({has:current.getByText(names.website,{exact:true})});
+    if(kind==='website') return current.locator('section.card').filter({
+      has:current.getByRole('heading',{name:names.website,exact:true}),
+    }).locator(':scope > .card-body');
     const region=current.getByRole('region',{name:names.resource,exact:true});
-    if(kind==='mcp-resource') return region;
-    return region.getByRole('listitem').filter({has:current.getByRole('heading',{name:names.client,exact:true})});
+    if(kind==='mcp-resource') return region.locator(':scope > .card-body');
+    return region.locator('.surface-inset').filter({has:current.getByRole('heading',{name:names.client,exact:true})});
   };
   function controls(current,kind) {
     const root=targetRow(current,kind);
-    const rotateForm=root.locator(':scope > form').filter({has:current.getByRole('button',{name:rotate,exact:true})});
-    const replacePanel=root.locator(':scope > details');
-    return {rotateForm,replacePanel,deadline:root.locator(':scope > p > time')};
+    const rotatePanel=root.locator(':scope > details').filter({has:current.locator('summary').filter({hasText:rotate})});
+    const replacePanel=root.locator(':scope > .surface-inset > details').filter({hasText:showReplace});
+    return {rotatePanel,replacePanel,deadline:root.locator(':scope > .surface-inset time')};
   }
   async function deliver(current,label,id) {
     const dialog=current.getByRole('dialog');
@@ -325,13 +328,14 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
   let confirmedResource;
   try {
     await peer.goto(invite.url);
-    await peer.getByLabel('New password').fill(password);
+    await peer.getByLabel('New password',{exact:true}).fill(password);
+    await peer.getByLabel('Confirm password',{exact:true}).fill(password);
     await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
     await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await page.reload();
     for(const current of [page,peer]){
       await current.getByRole('button',{name:'Rotation A',exact:true}).click();
-      await expect(current.locator('.page-heading')).toContainText('Rotation A');
+      await expect(current.locator('.page-header')).toContainText('Rotation A');
     }
 
     for(const [kind,registration,label,authenticate,valid] of [
@@ -339,18 +343,20 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
       ['mcp-client',client,'MCP client secret',credential=>unsupported(primary,credential),validClient],
       ['mcp-resource',resource,'Resource secret',introspect,[200,{active:false}]],
     ]){
-      const section=kind==='website'?'Applications':'MCP resources';
-      for(const current of [page,peer]) await current.getByRole('button',{name:section,exact:true}).click();
+      const section=kind==='website'?/^Applications/:/^MCP authorization/;
+      for(const current of [page,peer]) await current.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:section}).click();
       const a=controls(page,kind);
       const b=controls(peer,kind);
       const before=await auditCount(kind,registration.id);
-      await b.rotateForm.getByRole('checkbox',{name:confirmRotate}).check();
-      await a.rotateForm.getByRole('checkbox',{name:confirmRotate}).check();
-      await a.rotateForm.getByRole('button',{name:rotate,exact:true}).click();
+      await b.rotatePanel.locator('summary').click();
+      await a.rotatePanel.locator('summary').click();
+      await b.rotatePanel.getByRole('checkbox',{name:confirmRotate}).check();
+      await a.rotatePanel.getByRole('checkbox',{name:confirmRotate}).check();
+      await a.rotatePanel.getByRole('button',{name:rotate,exact:true}).click();
       await deliver(page,label,registration.id);
       const deadline=await a.deadline.getAttribute('datetime');
-      await b.rotateForm.getByRole('button',{name:rotate,exact:true}).click();
-      await expect(b.rotateForm).toHaveCount(0);
+      await b.rotatePanel.getByRole('button',{name:rotate,exact:true}).click();
+      await expect(b.rotatePanel).toHaveCount(0);
       await expect(b.deadline).toHaveAttribute('datetime',deadline);
       await expect(conflict).toBeVisible();
       await expect(peer.getByRole('dialog')).toHaveCount(0);
@@ -360,7 +366,7 @@ async function verifyRotationConfirmation({page,browser,project,other,base,main,
         await selectProject(peer,other,'Rotation B');
         await expect(conflict).toHaveCount(0);
         await selectProject(peer,project,'Rotation A');
-        await peer.getByRole('button',{name:section,exact:true}).click();
+        await peer.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:section}).click();
         await expect(conflict).toHaveCount(0);
       }
       for(const controls of [a,b]){

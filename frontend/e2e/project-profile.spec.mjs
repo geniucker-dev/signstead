@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -35,14 +36,13 @@ function sql(statement) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
@@ -55,20 +55,23 @@ async function signIn(page,origin,recipient,password) {
   else await expect(page).toHaveURL(origin+'/account');
 }
 
-async function enroll(page,name) {
+async function enroll(page,name,email,displayName) {
   const cdp=await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
     transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
   await page.getByLabel('New passkey name').fill(name);
+  const options=page.waitForResponse(response=>response.url().endsWith('/passkeys/register/start')&&response.ok());
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  expect((await (await options).json()).publicKey.user).toMatchObject({name:email,displayName});
+  await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
 async function accept(operator,target,path,recipient) {
   const {url}=await ok(operator,path+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(password);
+  await target.getByLabel('Confirm password',{exact:true}).fill(password);
   await target.getByRole('button',{name:'Accept invitation',exact:true}).click();
   await expect(target).toHaveURL(new URL(url).origin+'/account');
   return ok(target,projectApi+'/account');
@@ -96,10 +99,10 @@ async function claims(page,client,scope) {
 test('project profiles preserve legacy identity and disclose only the requested claims',async({page,browser})=>{
   test.setTimeout(120_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const path=await activate(page,'Profile A',primary);
   const otherPath=await activate(page,'Profile B',secondary);
@@ -112,8 +115,11 @@ test('project profiles preserve legacy identity and disclose only the requested 
     const initial=await accept(page,member,path,email);
     const secondProject=await accept(page,separate,otherPath,email);
     const peerInitial=await accept(page,peer,path,otherEmail);
+    expect(initial.profile).toMatchObject({display_name:null,username:null});
+    await expect(member.getByLabel('Display name',{exact:true})).toHaveValue('');
+    await expect(member.getByLabel('Username',{exact:true})).toHaveValue('');
     await member.goto(primary+'/account/security');
-    await enroll(member,'Existing project passkey');
+    await enroll(member,'Existing project passkey',email,email);
     const app=await ok(page,path+'/clients',{name:'Local profile website',trusted:true,login_uri:rp+'/auth/login',redirect_uri:rp+'/auth/callback'});
     await ok(page,path+'/grant',{client_id:app.id,user_id:initial.id,allow:true});
     expect((await fixtureFetch(rp+'/fixture/config',{method:'POST',headers:fixtureHeaders,
@@ -126,11 +132,15 @@ test('project profiles preserve legacy identity and disclose only the requested 
     expect((await fixtureFetch(rp+'/fixture/restart?keep-hosts=1',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
     await member.goto(primary+'/account');
     const legacy=await account(member);
-    expect(legacy.profile).toMatchObject({display_name:'member-'+initial.id,username:'member-'+initial.id});
-    expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id,name:legacy.profile.display_name,preferred_username:legacy.profile.username});
+    expect(legacy.profile).toMatchObject({display_name:null,username:null});
+    expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id});
+    const oldDefault='member-'+initial.id;
+    expect(await ok(member,projectApi+'/profile',update(legacy.profile,initial.id,{
+      display_name:oldDefault,username:oldDefault,
+    }))).toEqual(legacy.profile);
     const peerProfile=(await account(peer)).profile;
     expect((await api(peer,projectApi+'/profile',update(peerProfile,peerInitial.id,{
-      display_name:'Peer',username:legacy.profile.username.toUpperCase(),
+      display_name:'Peer',username:oldDefault.toUpperCase(),
     }))).body.error).toBe('profile_username_reserved');
     expect((await api(member,projectApi+'/profile',update(legacy.profile,initial.id,{
       display_name:'Member',username:'bad/name',
@@ -163,6 +173,8 @@ test('project profiles preserve legacy identity and disclose only the requested 
     expect(await claims(member,app,'openid profile email')).toEqual({
       sub:initial.id,email,email_verified:false,name:'更新后的显示名',preferred_username:'changed.name',
     });
+    await separate.goto(secondary+'/account/security');
+    await enroll(separate,'Named project passkey',email,'Second project');
 
     await signIn(peer,primary,email,password);
     await expect(peer.getByLabel('Username',{exact:true})).toHaveValue('changed.name');
@@ -172,13 +184,35 @@ test('project profiles preserve legacy identity and disclose only the requested 
     await expect(peer.getByRole('alert')).toContainText('The signed-in account changed');
     expect((await account(peerTab)).profile.display_name).not.toBe('Stale tab edit');
 
-    await member.getByRole('button',{name:'Sign out of this project',exact:true}).click();
+    await member.getByRole('button',{name:'Sign out',exact:true}).click();
     await member.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     expect((await account(member)).id).toBe(initial.id);
     await member.goto(rp+'/auth/login');
     await expect(member).toHaveURL(rp+'/');
     expect(await ok(member,rp+'/')).toEqual(site);
+
+    await member.goto(primary+'/account');
+    const display=member.getByLabel('Display name',{exact:true});
+    const username=member.getByLabel('Username',{exact:true});
+    async function save() {
+      await member.getByRole('button',{name:'Save profile',exact:true}).click();
+      await expect(member.getByRole('status').filter({hasText:'Profile saved.'})).toBeVisible();
+    }
+    await display.fill('');
+    await save();
+    expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id,preferred_username:'changed.name'});
+    await display.fill(oldDefault);
+    await username.fill('');
+    await save();
+    expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id,name:oldDefault});
+    const stored=await account(member);
+    expect(await ok(member,projectApi+'/profile',update(stored.profile,initial.id,{
+      display_name:oldDefault,username:oldDefault,
+    }))).toEqual(stored.profile);
+    await display.fill('');
+    await save();
+    expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id});
     expect((await fixtureFetch(admin+'/console')).status).toBe(200);
   } finally {
     await peerContext.close();

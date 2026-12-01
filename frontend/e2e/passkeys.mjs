@@ -17,7 +17,7 @@ async function signInPassword(page, origin, email, password) {
 async function add(page,name) {
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible({timeout:12000});
+  await expect(page.getByText(name,{exact:true})).toBeVisible({timeout:12000});
 }
 
 async function jsonInPage(page,path,body) {
@@ -41,7 +41,7 @@ async function challengeAssertion(page) {
 }
 
 async function issueRecovery(operator, email, revoke, effectiveRevocation = revoke) {
-  await operator.getByRole('button',{name:'Members & invites',exact:true}).click();
+  await operator.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
   const row=operator.getByRole('listitem').filter({has:operator.getByText(email,{exact:true})});
   if (!(await row.getByRole('button',{name:'Create recovery link',exact:true}).isVisible())) {
     await row.getByText('Recover account',{exact:true}).click();
@@ -57,6 +57,7 @@ async function issueRecovery(operator, email, revoke, effectiveRevocation = revo
     ? 'Existing passkeys and sessions were revoked immediately.'
     : 'Existing passkeys were kept. Sessions will end when the password is reset.',{exact:true})).toBeVisible();
   await dialog.getByRole('button',{name:'Done'}).click();
+  await row.getByRole('button',{name:'Recover account',exact:true,expanded:false}).click();
   await expect(revocation).not.toBeChecked();
   return url;
 }
@@ -87,30 +88,32 @@ export async function exercisePasskeys({operator,browser,email,memberPassword,ag
     expect(second.credentialId).not.toBe(first.credentialId);
 
     ageRecords("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE project_id=(SELECT id FROM projects WHERE name='Personal')");
-    const portable=page.getByRole('listitem').filter({has:page.getByRole('heading',{name:'Primary portable',exact:true})});
+    const portable=page.getByRole('listitem').filter({has:page.getByText('Primary portable',{exact:true})});
+    await portable.getByRole('button',{name:'Rename',exact:true}).click();
     await portable.getByLabel('Passkey name').fill('Primary spare');
     await portable.getByRole('button',{name:'Rename passkey'}).click();
     await expect(page.getByRole('heading',{name:'Confirm your identity'})).toBeVisible();
     await page.getByRole('button',{name:'Confirm with a passkey',exact:true}).click();
     await expect(page.getByText('Identity confirmed. Retry the change.')).toBeVisible();
     await portable.getByRole('button',{name:'Rename passkey'}).click();
-    const spare=page.getByRole('listitem').filter({has:page.getByRole('heading',{name:'Primary spare',exact:true})});
+    const spare=page.getByRole('listitem').filter({has:page.getByText('Primary spare',{exact:true})});
+    await spare.getByRole('button',{name:'Remove',exact:true}).click();
     await spare.getByLabel('Confirm removal').check();
     await spare.getByRole('button',{name:'Remove passkey'}).click();
-    await expect(page.getByRole('heading',{name:'Primary spare',exact:true})).toHaveCount(0);
+    await expect(page.getByText('Primary spare',{exact:true})).toHaveCount(0);
 
     await signInPassword(page,secondary,email,memberPassword+' second');
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByText('No passkeys registered yet.')).toBeVisible();
+    await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
     await add(page,'Secondary device');
     await page.goto(secondary+'/account');
-    await page.getByRole('button',{name:'Sign out of this project'}).click();
+    await page.getByRole('button',{name:'Sign out',exact:true}).click();
     await page.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(page).toHaveURL(secondary+'/account');
 
     await signInPassword(page,admin,email,'recovered private administrator password');
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByText('No passkeys registered yet.')).toBeVisible();
+    await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
     await add(page,'Management device');
     const credentials=(await cdp.send('WebAuthn.getCredentials',{authenticatorId:device})).credentials;
     expect(new Set(credentials.map(key=>key.rpId))).toEqual(
@@ -120,16 +123,16 @@ export async function exercisePasskeys({operator,browser,email,memberPassword,ag
     await page.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
     await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 
-    await operator.getByLabel('Current project').selectOption({label:'Personal'});
-    await expect(operator.locator('.page-heading')).toContainText('Personal');
+    await operator.getByRole('combobox',{name:'Switch project'}).selectOption({label:'Personal'});
+    await expect(operator.locator('.page-header')).toContainText('Personal');
     await register(operator,primary,rp+'/auth/login',{name:'Passkey test website'});
-    const app=operator.getByRole('listitem').filter({has:operator.getByText('Passkey test website',{exact:true})});
+    const app=operator.locator('section.card').filter({has:operator.getByRole('heading',{name:'Passkey test website',exact:true})});
     await app.getByLabel('Member',{exact:true}).selectOption({label:email});
     await app.getByRole('button',{name:'Assign website',exact:true}).click();
     await expect(app.getByRole('button',{name:'Remove access',exact:true})).toBeVisible();
 
     await page.goto(primary+'/account');
-    await page.getByRole('button',{name:'Sign out of this project'}).click();
+    await page.getByRole('button',{name:'Sign out',exact:true}).click();
     await expect(page).toHaveURL(primary+'/login');
     await page.goto(rp+'/auth/login');
     await expect(page).toHaveURL(new RegExp('^'+primary+'/login'));
@@ -142,28 +145,27 @@ export async function exercisePasskeys({operator,browser,email,memberPassword,ag
     // Finish a normal authenticator ceremony after the project was paused and restored.
     await page.goto(primary+'/login');
     const pending=await challengeAssertion(page);
-    await operator.getByRole('button',{name:'Overview',exact:true}).click();
-    await operator.getByRole('checkbox',{name:/Pause sign-in/}).check();
+    await operator.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
+    await operator.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
     await operator.getByRole('button',{name:'Pause login domain'}).click();
-    await expect(operator.getByText('Paused',{exact:true})).toBeVisible();
-    await operator.getByRole('button',{name:'Start same-domain review'}).click();
-    await expect(operator.getByRole('link',{name:'Open HTTPS probe'})).toBeVisible();
-    await operator.getByLabel('Probe response').fill(await (await fixtureFetch(primary+probe)).text());
-    await operator.getByRole('button',{name:'Confirm and resume'}).click();
-    await expect(operator.getByRole('link',{name:'OIDC discovery'})).toBeVisible();
+    await expect(operator.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
+    await operator.getByRole('checkbox',{name:/still points to this Signstead instance/}).check();
+    await operator.getByRole('button',{name:'Confirm & resume domain',exact:true}).click();
+    await expect(operator.getByRole('link',{name:'Open OIDC discovery'})).toBeVisible();
     expect((await jsonInPage(page,'/api/project/passkeys/assert/finish',pending)).body.error).toBe('passkey_invalid');
     await page.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
-    await expect(page.getByRole('heading',{name:'Your account',exact:true})).toBeVisible();
+    await expect(page.getByRole('heading',{name:email,exact:true})).toBeVisible();
 
     const password='member recovered password for passkey test';
     const ordinary=await issueRecovery(operator,email,false);
     await page.goto(ordinary);
     await expect(page.getByText(/keeps registered passkeys/)).toBeVisible();
-    await page.getByLabel('New password').fill(password);
+    await page.getByLabel('New password',{exact:true}).fill(password);
+    await page.getByLabel('Confirm new password',{exact:true}).fill(password);
     await page.getByRole('button',{name:'Reset password',exact:true}).click();
     await expect(page).toHaveURL(primary+'/account');
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByRole('heading',{name:'Primary laptop',exact:true})).toBeVisible();
+    await expect(page.getByText('Primary laptop',{exact:true})).toBeVisible();
     await page.goto(ordinary);
     await expect(page.getByRole('alert')).toContainText('already used');
 
@@ -174,31 +176,33 @@ export async function exercisePasskeys({operator,browser,email,memberPassword,ag
     await expect(page.getByRole('alert')).toContainText('already used');
     await page.goto(compromise);
     await expect(page.getByText(/sessions and passkeys are revoked/)).toBeVisible();
-    await page.getByLabel('New password').fill(password+' again');
+    await page.getByLabel('New password',{exact:true}).fill(password+' again');
+    await page.getByLabel('Confirm new password',{exact:true}).fill(password+' again');
     await page.getByRole('button',{name:'Reset password',exact:true}).click();
     await expect(page).toHaveURL(primary+'/account');
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByText('No passkeys registered yet.')).toBeVisible();
+    await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
     await page.goto(primary+'/account');
-    await page.getByRole('button',{name:'Sign out of this project'}).click();
+    await page.getByRole('button',{name:'Sign out',exact:true}).click();
     await expect(page).toHaveURL(primary+'/login');
     await signInPassword(page,primary,email,password+' again');
     await page.goto(secondary+'/account/security');
-    await expect(page.getByRole('heading',{name:'Secondary device',exact:true})).toBeVisible();
+    await expect(page.getByText('Secondary device',{exact:true})).toBeVisible();
     await page.goto(admin+'/console/security');
-    await expect(page.getByRole('heading',{name:'Management device',exact:true})).toBeVisible();
+    await expect(page.getByText('Management device',{exact:true})).toBeVisible();
 
     const reset=Bun.spawnSync(['script','-qec','../target/debug/signstead recovery reset-console '+email+' --revoke-passkeys','/dev/null']);
     expect(reset.exitCode).toBe(0);
     await page.goto(reset.stdout.toString().trim());
     await expect(page.getByText('Existing console sessions and passkeys are revoked.')).toBeVisible();
-    await page.getByLabel('New password').fill('console recovered again for passkey test');
+    await page.getByLabel('New password',{exact:true}).fill('console recovered again for passkey test');
+    await page.getByLabel('Confirm password',{exact:true}).fill('console recovered again for passkey test');
     await page.getByRole('button',{name:'Reset password',exact:true}).click();
     await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByText('No passkeys registered yet.')).toBeVisible();
+    await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
     await page.goto(secondary+'/account/security');
-    await expect(page.getByRole('heading',{name:'Secondary device',exact:true})).toBeVisible();
+    await expect(page.getByText('Secondary device',{exact:true})).toBeVisible();
     await signInPassword(operator,admin,email,'console recovered again for passkey test');
   } finally {
     await context.close();

@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Signstead provides project-scoped OIDC sign-in for websites and OAuth authorization for MCP resources. Each project runs on its own HTTPS login domain with its own member directory, OIDC clients, and signing keys.
+Signstead provides project-scoped sign-in and member permission management for websites, with optional OAuth authorization for MCP tool services. Each project runs on its own HTTPS login domain with its own member directory, OIDC clients, and signing keys.
 
 ## Quick start
 
@@ -12,7 +12,7 @@ To deploy Signstead and sign in to your first website, you need Docker Compose, 
 
 ## Tasks
 
-- **Domains and lifecycle**: [Reserve or verify a custom project domain](docs/administration.md#custom-login-domains) · [Pause or resume a project](docs/administration.md#pause-or-resume-a-project)
+- **Domains and lifecycle**: [Bind or verify a project domain](docs/administration.md#custom-login-domains) · [Pause or resume a project](docs/administration.md#pause-or-resume-a-project)
 - **Administrators and members**: [Delegate projects or invite administrators](docs/administration.md#administrators-and-delegation) · [Invite and offboard members](docs/administration.md#member-invitations-and-offboarding) · [Passkeys and member recovery](docs/administration.md#passkeys-and-recovery)
 - **Integrations**: [Connect an OIDC website](docs/integrations.md#first-party-oidc-websites) · [Configure New API rc.52](docs/integrations.md#new-api-rc52) · [Set up pre-registered MCP access](docs/integrations.md#pre-registered-mcp-access)
 - **Operations**: [Reset a console administrator](docs/operations.md#reset-a-console-administrator) · [Rotate a project's signing key](docs/operations.md#rotate-a-projects-signing-key) · [Rewrap encrypted storage with a new KEK](docs/operations.md#rewrap-encrypted-storage-with-a-new-kek-version) · [Back up and restore an instance](docs/operations.md#restore-an-instance-from-backup) · [Audit events and retention](docs/operations.md#audit-events-and-retention)
@@ -23,7 +23,7 @@ The browser test suite requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, 
 
 ```sh
 (cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context; do
+for suite in website members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery console-focus authorization-native operator-domain-binding operator-domain-upgrade; do
   CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
 done
 ```

@@ -6,14 +6,15 @@
 
 Compose builds Signstead from source. Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
 
-Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and any pre-reserved project hostnames (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
+Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and your project login hostname (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
 
-Set `SIGNSTEAD_ADMIN_HOST` and `SIGNSTEAD_PROJECT_HOSTS` in `.env` (separate multiple project hostnames with commas):
+Set `SIGNSTEAD_ADMIN_HOST` in `.env`:
 
 ```env
 SIGNSTEAD_ADMIN_HOST=admin.example.org
-SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 ```
+
+`SIGNSTEAD_PROJECT_HOSTS` is optional (for example, as a comma-separated suggestion list for self-managed domains). `SIGNSTEAD_DOMAIN_DNS` (set to `IP:TCP_PORT`, using brackets for IPv6, of a trusted recursive resolver reachable from Signstead) is only needed if you verify a domain owned by someone else via DNS TXT.
 
 Both application ports bind to host loopback (`127.0.0.1`) by default: `SIGNSTEAD_ADMIN_PORT` defaults to `8080` (console) and `SIGNSTEAD_AUTH_PORT` defaults to `8081` (project sign-in). If those default ports are already in use on the host, you can optionally add custom host ports to `.env`:
 
@@ -21,8 +22,6 @@ Both application ports bind to host loopback (`127.0.0.1`) by default: `SIGNSTEA
 SIGNSTEAD_ADMIN_PORT=18080
 SIGNSTEAD_AUTH_PORT=18081
 ```
-
-Domains you manage yourself can be pre-confirmed in `SIGNSTEAD_PROJECT_HOSTS`. For domains provided by someone else, the person who controls DNS adds a project-specific TXT record to confirm binding. Both modes can be used at the same time, and both still finish with an HTTPS check. If you plan to use a custom domain verified by DNS TXT, also set `SIGNSTEAD_DOMAIN_DNS` to the IP address and TCP port of a trusted recursive resolver reachable from Signstead (use brackets for IPv6).
 
 Make sure Docker Compose (with `!reset`/`!override` and JSON config support), Bash, OpenSSL, Python 3 (with `os.link` and `os.unlink`), GNU-compatible `stat -c`, `mkdir`, `chmod`, `cat`, `wc`, and `tr` are available on the host, then initialize the database credentials and key encryption key (KEK) once from the repository root:
 
@@ -70,11 +69,11 @@ id.example1.com {
 }
 ```
 
-For an existing deployment, after changing ports in `.env`, run `docker compose up -d signstead` from the original project directory to apply the new port mapping, then reload the updated Caddy sites using your existing method. For a custom project domain, you can prepare the Caddy site and verify the DNS TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
+For an existing deployment, after changing ports in `.env`, run `docker compose up -d signstead` from the original project directory (passing the same `-f` files or `-p` project name if your deployment uses them) to apply the new port mapping, then reload the updated Caddy sites using your existing method. For an independent-owner domain using DNS TXT, you can prepare the Caddy site and verify the TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
 
 ## 3. Claim the console
 
-Run the bootstrap command in a terminal, open the one-time URL, and enter the administrator email and password to claim the console:
+Run the bootstrap command in a terminal, open the one-time URL, enter the administrator email, and set and confirm the password to claim the console:
 
 ```sh
 docker compose exec signstead signstead bootstrap-token
@@ -86,8 +85,8 @@ Signing in to the console completes the instance setup.
 
 Each project uses the exact login hostname you configure—for example, `id.example1.com` for one project and `id.example2.com` for a second. The first project's issuer is `https://id.example1.com`.
 
-- **Pre-reserved host**: Create a project in the console and select `id.example1.com`. Open its probe URL over HTTPS, verify the certificate and exact hostname in the address bar, copy the probe value, and submit it in the console to activate the issuer.
-- **Custom domain via DNS**: Follow [Custom login domains](administration.md#custom-login-domains) to reserve the name, publish the TXT record, verify it, configure HTTPS, and activate the issuer, then return to the next step.
+- **Self-managed domain (default)**: Create and enable the project in the console as an instance administrator by entering your login hostname (`id.example1.com`) and confirming that you control it and have configured its HTTPS routing and certificate. No DNS TXT record or manual HTTPS probe is required for self-managed domains (real DNS, TLS certificate, and reverse proxy routing must still be in place).
+- **Independent domain owner**: Follow [Custom login domains](administration.md#custom-login-domains) to reserve the name, publish and verify the TXT record, confirm the HTTPS probe, and activate the issuer, then return to the next step.
 
 ## 5. Invite yourself and sign in to your first website
 

@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,createPublicKey,randomBytes,randomUUID,verify} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
@@ -26,16 +27,15 @@ async function checked(page,path,body) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   const response=await fixtureFetch(origin+probe);
   expect(response.status).toBe(200);
   await page.getByLabel('Probe response').fill(await response.text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   const {projects}=await api(page,'/api/console/projects');
   return projects.find(project=>project.name===name).id;
 }
@@ -92,10 +92,10 @@ function signedBy(jwt,keys) {
 test('signing rotation, KEK rewrap and project isolation',async({page,browser})=>{
   test.setTimeout(180_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const project=await activate(page,'Rotation A',primary);
   const other=await activate(page,'Rotation B',secondary);
@@ -105,7 +105,8 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
   const member=await browser.newPage();
   try {
     await member.goto(invite);
-    await member.getByLabel('New password').fill(password);
+    await member.getByLabel('New password',{exact:true}).fill(password);
+    await member.getByLabel('Confirm password',{exact:true}).fill(password);
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     const account=await api(member,'/api/project/account');
@@ -179,7 +180,7 @@ async function exerciseKek({page,browserMember,project,path,account,website,issu
     hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
   await browserMember.getByLabel('New passkey name').fill('Rotation test passkey');
   await browserMember.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(browserMember.getByRole('heading',{name:'Rotation test passkey',exact:true})).toBeVisible();
+  await expect(browserMember.getByText('Rotation test passkey',{exact:true})).toBeVisible();
   const padding=async()=>{
     const options=await checked(browserMember,'/api/project/passkeys/assert/start',{email});
     return options.publicKey.allowCredentials;
@@ -233,7 +234,7 @@ async function exerciseKek({page,browserMember,project,path,account,website,issu
   delete versioned.SIGNSTEAD_KEK_FILE;
   expect(cli(['rewrap','1','2','0'],undefined,versioned)).toEqual({...wrapped,changed:false});
   expect(await padding()).toEqual(originalOptions);
-  await browserMember.getByRole('button',{name:'Sign out of this project',exact:true}).click();
+  await browserMember.getByRole('button',{name:'Sign out',exact:true}).click();
   await browserMember.getByRole('button',{name:'Use email with a passkey',exact:true}).click();
   await browserMember.getByLabel('Passkey email').fill(email);
   await browserMember.getByRole('button',{name:'Continue with passkey',exact:true}).click();

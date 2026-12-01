@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -38,14 +39,13 @@ function sql(statement) {
 }
 
 async function activate(page,name,origin) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
-  await page.getByLabel('Project name').fill(name);
-  await page.getByLabel('Reserved login host').selectOption(new URL(origin).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
+  await createDraft(page,name,new URL(origin).hostname);
+  await openExternalCheck(page);
+  await expect(page.locator('.page-header')).toContainText(name);
   await page.getByLabel('Probe response').fill(await (await fixtureFetch(origin+'/.well-known/signstead-domain-verify')).text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   return '/api/console/projects/'+(await ok(page,consoleApi+'/projects')).projects.find(project=>project.name===name).id;
 }
 
@@ -65,13 +65,14 @@ async function enroll(page,name) {
     transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
 async function accept(operator,target,path,recipient) {
   const {url}=await ok(operator,path+'/invite',{email:recipient});
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
+  await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
   await target.getByRole('button',{name:'Accept invitation',exact:true}).click();
   await expect(target).toHaveURL(new URL(url).origin+'/account');
   return ok(target,projectApi+'/account');
@@ -118,6 +119,7 @@ async function exerciseProjectCsrf({page,browser,path,first}) {
     const statuses=posts(target,endpoint);
     const field=target.getByLabel('New password',{exact:true});
     await field.fill(password);
+    await target.getByLabel(label==='Reset password'?'Confirm new password':'Confirm password',{exact:true}).fill(password);
     await clearCsrf();
     await target.getByRole('button',{name:label,exact:true}).click();
     await expect(refreshed).toBeVisible();
@@ -168,10 +170,10 @@ test('personal session management and password changes preserve account and proj
   test.setTimeout(180_000);
   page.setDefaultTimeout(15_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
-  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Administrator email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(oldPassword);
   await page.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   const path=await activate(page,'Security A',primary);
   const pathB=await activate(page,'Security B',secondary);
@@ -236,7 +238,7 @@ test('personal session management and password changes preserve account and proj
     await expect(remote).toHaveURL(rp+'/');
     const site=await ok(remote,rp+'/');
     const oldTokens=await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(primary),{headers:fixtureHeaders})).json();
-    await expect(member.getByRole('heading',{name:'This session',exact:true})).toHaveCount(1);
+    await expect(member.getByText('This session',{exact:true})).toHaveCount(1);
     await member.getByRole('button',{name:'End this session',exact:true}).click();
     await expect(member.getByRole('button',{name:'End this session',exact:true})).toHaveCount(0);
     expect((await ok(remote,rp+'/')).id).toBe(site.id);
@@ -316,7 +318,7 @@ test('personal session management and password changes preserve account and proj
 
     await signIn(remote,admin,email,oldPassword);
     await page.reload();
-    await expect(page.getByRole('heading',{name:'This session',exact:true})).toBeVisible();
+    await expect(page.getByText('This session',{exact:true})).toBeVisible();
     await page.getByRole('button',{name:'End this session',exact:true}).click();
     await expect(page.getByRole('button',{name:'End this session',exact:true})).toHaveCount(0);
     expect((await api(remote,consoleApi+'/projects')).status).toBe(401);

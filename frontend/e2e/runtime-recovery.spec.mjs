@@ -1,3 +1,4 @@
+import {createDraft,openExternalCheck} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
@@ -132,7 +133,7 @@ async function enroll(page,name) {
   await page.getByRole('link',{name:'Account security',exact:true}).click();
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  await expect(page.getByText(name,{exact:true})).toBeVisible();
 }
 
 const basic=credential=>'Basic '+Buffer.from(credential.id+':'+credential.secret).toString('base64');
@@ -167,10 +168,10 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   page.setDefaultTimeout(12_000);
   const claim=process.env.SIGNSTEAD_TEST_CLAIM;
   await page.goto(claim);
-  await page.getByLabel('Email').fill(administrator);
+  await page.getByLabel('Administrator email',{exact:true}).fill(administrator);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByLabel('Confirm password',{exact:true}).fill(password);
-  await page.getByRole('button',{name:'Create administrator'}).click();
+  await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   await enroll(page,'Console recovery device');
   const reset=command(['script','-qec','exec "$SIGNSTEAD_TEST_APP" recovery reset-console restore-admin@example.test','/dev/null']);
@@ -179,13 +180,12 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   const adminRecovery=reset.out;
   await ok(page,'/api/console/login',{email:administrator,password});
   await page.goto(admin+'/console');
-  await page.getByLabel('Project name').fill('Restore drill');
-  await page.getByLabel('Reserved login host').selectOption(new URL(primary).hostname);
-  await page.getByRole('button',{name:'Create project'}).click();
+  await createDraft(page,'Restore drill',new URL(primary).hostname);
+  await openExternalCheck(page);
   const probe=await fixtureFetch(primary+'/.well-known/signstead-domain-verify');
   await page.getByLabel('Probe response').fill(await probe.text());
   await page.getByRole('button',{name:'Confirm and activate'}).click();
-  await expect(page.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
+  await expect(page.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible({timeout:30_000});
   const project=(await ok(page,consolePath)).projects[0];
   const path=consolePath+'/'+project.id;
   const adminId=(await ok(page,'/api/console/administrators')).users[0].id;
@@ -216,11 +216,13 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   guest.setDefaultTimeout(12_000);
   try {
     await guest.goto(acceptedAdmin);
-    await guest.getByLabel('New password').fill(password);
+    await guest.getByLabel('New password',{exact:true}).fill(password);
+    await guest.getByLabel('Confirm password',{exact:true}).fill(password);
     await guest.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
     await expect(guest.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     await member.goto(memberLink);
-    await member.getByLabel('New password').fill(password);
+    await member.getByLabel('New password',{exact:true}).fill(password);
+    await member.getByLabel('Confirm password',{exact:true}).fill(password);
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
     await expect(member).toHaveURL(primary+'/account');
     const account=await ok(member,'/api/project/account');

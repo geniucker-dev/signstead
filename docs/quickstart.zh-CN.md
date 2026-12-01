@@ -6,14 +6,15 @@
 
 当前 Compose 从源码构建。在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
 
-先将控制台主机名（`admin.example.org`）和预留的项目主机名（`id.example1.com`）的 DNS A、AAAA 或 CNAME 记录指向部署入口，确保后续可签发可用的 HTTPS 证书。
+先将控制台主机名（`admin.example.org`）和项目登录主机名（`id.example1.com`）的 DNS A、AAAA 或 CNAME 记录指向部署入口，确保后续可签发可用的 HTTPS 证书。
 
-在 `.env` 中设置 `SIGNSTEAD_ADMIN_HOST` 和 `SIGNSTEAD_PROJECT_HOSTS`（多个项目主机名用英文逗号分隔）：
+在 `.env` 中设置 `SIGNSTEAD_ADMIN_HOST`：
 
 ```env
 SIGNSTEAD_ADMIN_HOST=admin.example.org
-SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 ```
+
+`SIGNSTEAD_PROJECT_HOSTS` 为可选项（例如作为自管域名的逗号分隔建议列表）。仅当通过 DNS TXT 验证独立域名所有者提供的域名时，才需设置 `SIGNSTEAD_DOMAIN_DNS`（Signstead 可访问的可信递归解析器 `IP:TCP端口`，IPv6 用方括号括起来）。
 
 两个应用端口默认仅绑定宿主机回环地址（`127.0.0.1`）：`SIGNSTEAD_ADMIN_PORT`（控制台宿主端口）默认为 `8080`，`SIGNSTEAD_AUTH_PORT`（项目登录宿主端口）默认为 `8081`。如果默认端口已被占用，可在 `.env` 中按需添加一组自选宿主端口：
 
@@ -21,8 +22,6 @@ SIGNSTEAD_PROJECT_HOSTS=id.example1.com
 SIGNSTEAD_ADMIN_PORT=18080
 SIGNSTEAD_AUTH_PORT=18081
 ```
-
-部署者自己管理的域名可预先列入 `SIGNSTEAD_PROJECT_HOSTS` 直接确认；其他人提供的域名则由能修改 DNS 的人添加项目专属 TXT 记录来确认绑定。两种方式可同时使用，最后都需要完成 HTTPS 检查。如果打算使用 DNS TXT 验证自定义域名，同时在 `.env` 中将 `SIGNSTEAD_DOMAIN_DNS` 设为 Signstead 可访问的可信递归解析器 IP 地址和 TCP 端口（IPv6 地址用方括号括起来）。
 
 确认宿主机已安装 Docker Compose（支持 `!reset`/`!override` 和 JSON 配置输出）、Bash、OpenSSL、Python 3（含 `os.link` 与 `os.unlink`）、GNU 兼容的 `stat -c` 以及 `mkdir`、`chmod`、`cat`、`wc`、`tr`，然后在仓库根目录初始化一次数据库凭据和密钥加密密钥（KEK）：
 
@@ -70,11 +69,11 @@ id.example1.com {
 }
 ```
 
-对于已有部署，修改 `.env` 中的端口后，在原项目目录运行 `docker compose up -d signstead` 使新的端口映射生效，并按现有方式重新加载改过的 Caddy 站点。对于自定义项目域名，配置 Caddy 站点和验证 DNS TXT 可以分别准备；TXT 验证成功后，Signstead 才会提供用于 HTTPS 激活的探测值。
+对于已有部署，修改 `.env` 中的端口后，在原项目目录沿用当前部署相同的 Compose 参数（如使用了显式 `-f` 覆盖文件或 `-p` 项目名则一并带上）运行 `docker compose up -d signstead` 使新的端口映射生效，并按现有方式重新加载改过的 Caddy 站点。对于使用 DNS TXT 的独立所有者域名，配置 Caddy 站点和验证 TXT 可以分别准备；TXT 验证成功后，Signstead 才会提供用于 HTTPS 激活的探测值。
 
 ## 3. 认领控制台
 
-在终端运行引导命令，打开一次性 URL，填写管理员邮箱和密码完成控制台认领：
+在终端运行引导命令，打开一次性 URL，填写管理员邮箱并设置、确认密码以完成控制台认领：
 
 ```sh
 docker compose exec signstead signstead bootstrap-token
@@ -86,8 +85,8 @@ docker compose exec signstead signstead bootstrap-token
 
 每个项目使用你填写的确切登录主机名，例如第一个项目填 `id.example1.com`，第二个项目填 `id.example2.com`。第一个项目的签发方（issuer）是 `https://id.example1.com`。
 
-- **使用预留主机名**：在控制台创建项目并选择 `id.example1.com`。通过公网 HTTPS 访问探测地址，在浏览器中核对证书和确切主机名，复制探测响应值并提交到控制台以激活签发方。
-- **使用自定义域名**：按[自定义登录主机名](administration.zh-CN.md#自定义登录主机名)完成名称预留、TXT 发布与验证、HTTPS 配置和激活，然后继续下一步。
+- **自管域名（默认）**：由实例管理员在控制台创建并启用项目，直接填写自己的登录主机名（`id.example1.com`）并确认由自己控制且已配置好 HTTPS 路由与证书即可，无需 DNS TXT 或手工复制 HTTPS 探针（仍需在外部完成真实 DNS 指向、证书与反向代理配置）。
+- **独立域名所有者**：按[自定义登录主机名](administration.zh-CN.md#自定义登录主机名)完成名称预留、TXT 发布与验证、HTTPS 探测和激活，然后继续下一步。
 
 ## 5. 邀请自己并登录第一个网站
 

@@ -24,7 +24,7 @@ async function login(page, origin, email, password) {
   await page.getByLabel('Email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill(password);
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
-  await expect(page.getByRole('heading',{name:origin===admin?'Projects':'Your account',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:origin===admin?'Projects':email,exact:true})).toBeVisible();
 }
 
 async function invite(owner, peer, {instance,projects=[],existing}) {
@@ -34,10 +34,11 @@ async function invite(owner, peer, {instance,projects=[],existing}) {
   expect(response.status).toBe(200);
   await peer.goto(response.body.url);
   if (existing) {
-    await peer.getByLabel('Current password').fill(peerPassword);
+    await peer.getByLabel('Current password',{exact:true}).fill(peerPassword);
     await peer.getByRole('button',{name:'Confirm password',exact:true}).click();
   } else {
-    await peer.getByLabel('New password').fill(peerPassword);
+    await peer.getByLabel('New password',{exact:true}).fill(peerPassword);
+    await peer.getByLabel('Confirm password',{exact:true}).fill(peerPassword);
   }
   await peer.getByRole('button',{name:'Accept administrator invitation',exact:true}).click();
   await expect(peer.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
@@ -69,7 +70,8 @@ async function staleSecurity(browser,{origin,from,to}) {
     const switcher=await context.newPage();
     await login(stale,origin,...from);
     await stale.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(stale.getByText(from[0],{exact:true})).toBeVisible();
+    const securityAccount=stale.locator('.page-header .page-subtitle');
+    await expect(securityAccount).toContainText(from[0]);
     await stale.evaluate(()=>{
       window.registrationStarted=0;
       const create=navigator.credentials.create.bind(navigator.credentials);
@@ -78,17 +80,17 @@ async function staleSecurity(browser,{origin,from,to}) {
     if(origin===admin){
       await switcher.goto(admin+'/console');
       await switcher.getByRole('button',{name:'Sign out',exact:true}).click();
-      await expect(switcher.getByRole('heading',{name:'Sign in to the console'})).toBeVisible();
+      await expect(switcher.getByRole('heading',{name:'Sign in to Signstead'})).toBeVisible();
     }
     await login(switcher,origin,...to);
     await stale.getByLabel('New passkey name').fill('Must not register on stale account');
     await stale.getByRole('button',{name:'Add passkey',exact:true}).click();
     await expect(stale.getByRole('alert')).toContainText('signed-in account changed');
-    await expect(stale.getByText(to[0],{exact:true})).toBeVisible();
-    await expect(stale.getByText(from[0],{exact:true})).toHaveCount(0);
+    await expect(securityAccount).toContainText(to[0]);
+    await expect(securityAccount).not.toContainText(from[0]);
     await expect(stale.getByRole('button',{name:'Add passkey',exact:true})).toBeDisabled();
     expect(await stale.evaluate(()=>window.registrationStarted)).toBe(0);
-    await stale.getByLabel('Current password').fill(to[1]);
+    await stale.getByLabel('Current password',{exact:true}).fill(to[1]);
     await stale.getByRole('button',{name:'Confirm password',exact:true}).click();
     await expect(stale.getByRole('button',{name:'Add passkey',exact:true})).toBeEnabled();
     await expect(stale.getByLabel('New passkey name')).toHaveValue('');
@@ -147,7 +149,8 @@ export async function exercisePasskeyReview({owner,browser,email,memberPassword}
     const resetPage=await browser.newPage();
     try {
       await resetPage.goto(recovery.stdout.toString().trim());
-      await resetPage.getByLabel('New password').fill(peerPassword);
+      await resetPage.getByLabel('New password',{exact:true}).fill(peerPassword);
+      await resetPage.getByLabel('Confirm password',{exact:true}).fill(peerPassword);
       await resetPage.getByRole('button',{name:'Reset password',exact:true}).click();
       await expect(resetPage.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     } finally {

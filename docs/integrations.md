@@ -31,7 +31,7 @@ New API requests `openid profile email` and reads the email address from UserInf
 
 ## Pre-registered MCP access
 
-1. In a project's **MCP resources**, register the exact HTTPS resource URI along with the scope identifiers and action descriptions it implements. Record the resource ID and one-time introspection secret.
+1. Under **Optional integrations → MCP authorization** in the project sidebar, register the exact HTTPS resource URI along with the scope identifiers and action descriptions it implements. Record the resource ID and one-time introspection secret.
 2. Register a dedicated confidential client under that resource with its exact HTTPS callback and permitted scope ceiling. MCP clients use `client_secret_basic`.
 3. Grant each intended member or group explicit permission for each operation. A client scope ceiling and a scope definition alone do not grant access.
 4. Configure the resource to publish RFC 9728 protected resource metadata on its own host, advertising the exact resource URI, Signstead project issuer, and supported scopes.

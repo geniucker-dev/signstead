@@ -4,7 +4,9 @@
 
 ## Custom login domains
 
-Make sure the custom hostname is not listed in `SIGNSTEAD_PROJECT_HOSTS` (other pre-reserved hostnames can remain in that list), and configure `SIGNSTEAD_DOMAIN_DNS` in `.env` with the `IP:TCP_PORT` (use brackets for IPv6) of a trusted recursive resolver reachable from Signstead. If you edit `.env`, recreate the Signstead container using the same Compose files as your current deployment (including any KEK override file if adopted); see [Configure `.env` and generate secrets](quickstart.md#1-configure-env-and-generate-secrets).
+For a self-managed domain, an instance administrator creates or activates the project directly by entering the login hostname and confirming control and HTTPS configuration (preconfigured hosts in `SIGNSTEAD_PROJECT_HOSTS` are available as suggestions; requires recent password or passkey authentication). No DNS TXT record or probe is needed.
+
+For an independent domain owner, use the DNS TXT and HTTPS probe flow below. Make sure the custom hostname is not listed in `SIGNSTEAD_PROJECT_HOSTS` (other pre-reserved hostnames can remain in that list), and configure `SIGNSTEAD_DOMAIN_DNS` in `.env` with the `IP:TCP_PORT` (use brackets for IPv6) of a trusted recursive resolver reachable from Signstead. If you edit `.env`, recreate the Signstead container using the same Compose files as your current deployment (including any KEK override file if adopted); see [Configure `.env` and generate secrets](quickstart.md#1-configure-env-and-generate-secrets).
 
 For a custom login host, create a draft with the full DNS name or delegate the draft to a project administrator who can propose it. A candidate alone does not reserve the name; an instance administrator reserves the proposed name for 24 hours and can release a draft reservation to change its candidate.
 
@@ -27,16 +29,16 @@ If you are following the initial setup, continue to [Invite yourself and sign in
 
 Pause a project in its overview to stop sign-in and revoke its Signstead sessions, pending member invitations, codes, and access tokens.
 
-To resume, start a fresh review and repeat its ownership and HTTPS checks:
+To resume a paused project:
 
-- A previously preconfigured host removed from `SIGNSTEAD_PROJECT_HOSTS` now requires TXT verification.
-- A host previously verified by TXT keeps that requirement.
+- A self-managed project can be resumed directly by an instance administrator confirming control and HTTPS configuration (requires recent authentication).
+- A project previously verified by an independent owner (TXT and HTTPS probe) must repeat its TXT and HTTPS checks.
 
 Resuming keeps the frozen issuer, members, website grants, and signing keys. Existing relying-party sessions are managed by each website. Permanent retirement retains the host reservation.
 
 ## Administrators and delegation
 
-From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more projects that have not been retired to a console account. Existing console accounts sign in and confirm their password before accepting.
+From **Administrators**, an instance administrator can invite another instance administrator or delegate one or more projects that have not been retired to a console account. Existing console accounts sign in and confirm their password before accepting. Delegated administrators can propose a project hostname, but only an instance administrator can bind or activate it.
 
 If instance administrators lose access, see [Reset a console administrator](operations.md#reset-a-console-administrator).
 
@@ -47,6 +49,8 @@ Open **Members & invites** in an active project. Enter up to 50 addresses, choos
 Use the invitation history to revoke or explicitly replace a pending, expired, or revoked link. Resending requires confirming the status shown in the invitation list. Existing members confirm their current password before accepting additional group membership with the same account.
 
 Disabling a member preserves the account, passkeys, group membership, and assignments. It immediately ends Signstead sessions, the member's pending invitations and recovery links, website authorization credentials, and MCP connections, including offline access. Enabling the account restores sign-in and its saved assignments. Websites manage local sessions they have already established.
+
+Member display name and username (`preferred_username`) are both optional. Signstead does not substitute a member UUID for a missing name, OIDC responses include only the profile fields that are set and authorized, and the `(issuer, sub)` identity remains stable.
 
 ## Passkeys and recovery
 

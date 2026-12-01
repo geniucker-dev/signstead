@@ -12,15 +12,15 @@ async function fixture(path,body) {
 }
 
 async function openProject(page,name) {
-  await page.getByRole('button',{name:'Projects',exact:true}).click();
+  await page.getByRole('button',{name:/^Projects(?: |$)/}).click();
   await page.getByRole('button',{name,exact:true}).click();
-  await expect(page.locator('.page-heading')).toContainText(name);
+  await expect(page.locator('.page-header')).toContainText(name);
 }
 
 async function delivery(page,label) {
   const dialog=page.getByRole('dialog');
   await expect(dialog.getByLabel(label)).toBeVisible();
-  const result={id:await dialog.locator('code').innerText(),secret:await dialog.getByLabel(label).inputValue()};
+  const result={id:await dialog.locator('code:not([data-token-authentication])').innerText(),secret:await dialog.getByLabel(label).inputValue()};
   if(label==='MCP client secret') {
     result.token_auth_method=await dialog.locator('[data-token-authentication]').innerText();
     expect(result.token_auth_method).toBe('client_secret_basic');
@@ -30,7 +30,8 @@ async function delivery(page,label) {
 }
 
 async function registerResource(page,name,uri) {
-  await page.getByRole('button',{name:'MCP resources',exact:true}).click();
+  await page.getByRole('button',{name:'MCP authorization',exact:true}).click();
+  await page.locator('.page-header').getByRole('button',{name:'Register MCP resource',exact:true}).click();
   await page.getByLabel('Resource name',{exact:true}).fill(name);
   await page.getByLabel('Exact MCP resource URI',{exact:true}).fill(uri);
   await page.getByLabel('Scopes and descriptions',{exact:true}).fill(definitions);
@@ -91,6 +92,7 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
   const other=await registerResource(owner,'Secondary sample resource',otherResourceURI);
   const secondUser=await directory(owner,'Second',email);
   const otherPanel=owner.getByRole('region',{name:'Secondary sample resource',exact:true});
+  await otherPanel.locator('summary').filter({hasText:'Register MCP client'}).click();
   await otherPanel.getByLabel('MCP client name',{exact:true}).fill('Secondary read-only client');
   await otherPanel.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
   await otherPanel.getByRole('checkbox',{name:/sample.read /}).check();
@@ -119,13 +121,15 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
   await openProject(owner,'Personal');
   const resource=await registerResource(owner,resourceName,resourceURI);
   await openProject(owner,'Second');
-  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
-  await expect(owner.getByText(resource.id,{exact:true})).toHaveCount(0);
+  await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
+  await expect(owner.locator('main')).not.toContainText(resource.id);
   await openProject(owner,'Personal');
-  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+  await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
   const region=owner.getByRole('region',{name:resourceName,exact:true});
-  const resourceID=await region.getByText(resource.id,{exact:true}).innerText();
+  const resourceID=resource.id;
+  await expect(region).toContainText(resourceID);
   await expect(owner.getByLabel('Resource secret')).toHaveCount(0);
+  await region.locator('summary').filter({hasText:'Register MCP client'}).click();
   await region.getByLabel('MCP client name',{exact:true}).fill('Local sample reader');
   await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
   await region.getByRole('checkbox',{name:/sample.read /}).check();
@@ -164,24 +168,26 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     expect(unknown.status).toBe(200);
     if(endpoint==='introspect')expect(await unknown.json()).toEqual({active:false});
   }
+  await owner.locator('.page-header').getByRole('button',{name:'Register MCP resource',exact:true}).click();
   await owner.getByLabel('Resource name',{exact:true}).fill(resourceName);
   await owner.getByLabel('Exact MCP resource URI',{exact:true}).fill(resourceURI);
   await owner.getByLabel('Scopes and descriptions',{exact:true}).fill(definitions);
   await owner.getByRole('button',{name:'Register resource',exact:true}).click();
-  await expect(owner.getByRole('alert')).toContainText('This resource URI is already registered in this project.');
-
+  const registration=owner.getByRole('dialog',{name:'Register an MCP resource',exact:true});
+  await expect(registration.getByRole('alert')).toContainText('This resource URI is already registered in this project.');
+  await registration.getByRole('button',{name:'Cancel',exact:true}).click();
 
   await applyPermission(region,email);
   const direct=region.getByRole('listitem').filter({hasText:'Member '+email});
   await expect(direct).toBeVisible();
-  await owner.getByRole('button',{name:'Groups',exact:true}).click();
-  await owner.getByLabel('Group name',{exact:true}).first().fill('Sample readers');
+  await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
+  await owner.getByLabel('Create a group',{exact:true}).fill('Sample readers');
   await owner.getByRole('button',{name:'Create group',exact:true}).click();
   const group=owner.getByRole('region',{name:'Sample readers',exact:true});
-  await group.getByRole('combobox',{name:'Member',exact:true}).selectOption({label:email});
+  await group.getByRole('combobox',{name:'Add member to group',exact:true}).selectOption({label:email});
   await group.getByRole('button',{name:'Add member',exact:true}).click();
   await expect(group.getByRole('button',{name:'Remove member',exact:true})).toBeVisible();
-  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+  await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
   await applyPermission(region,'Group Sample readers');
   const grouped=region.getByRole('listitem').filter({hasText:'Group Sample readers'});
   await expect(grouped).toBeVisible();
@@ -213,7 +219,8 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     await expect(browserClient).toHaveURL(pendingConsent);
     await expect(browserClient.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
     await expect(browserClient.getByText('Read a synthetic sample',{exact:false})).toBeVisible();
-    await expect(browserClient.getByText(resourceName+' · '+resourceURI,{exact:true})).toBeVisible();
+    await expect(browserClient.getByText(resourceName,{exact:true})).toBeVisible();
+    await expect(browserClient.getByText(resourceURI,{exact:true})).toBeVisible();
     const transaction=new URL(pendingConsent).searchParams.get('transaction');
     await backgroundAuthorization(browserClient,loginTab);
     await loginTab.goto(primary+'/login');
@@ -249,11 +256,11 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     await direct.getByRole('button',{name:'Remove resource permission',exact:true}).click();
     await expect(direct).toHaveCount(0);
     expect((await call(browserClient)).status).toBe(200);
-    await owner.getByRole('button',{name:'Groups',exact:true}).click();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Groups/}).click();
     await group.getByRole('button',{name:'Remove member',exact:true}).click();
     await expect(group.getByRole('button',{name:'Remove member',exact:true})).toHaveCount(0);
     expect(await call(browserClient)).toMatchObject({status:401,body:{error:'invalid_token'}});
-    await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+    await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
     await applyPermission(region,email);
     await expect(direct).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
@@ -262,14 +269,14 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     await allow(browserClient);
     await browserClient.goto(primary+'/account');
     await browserClient.getByRole('button',{name:'Disconnect',exact:true}).click();
-    await expect(browserClient.getByText('No active connections.',{exact:true})).toBeVisible();
+    await expect(browserClient.getByRole('heading',{name:'Connected MCP tools',exact:true})).toHaveCount(0);
     await browserClient.goto(rp+'/mcp-client');
     expect((await call(browserClient)).status).toBe(401);
 
     await connect(browserClient);
     await allow(browserClient);
     await openProject(owner,'Personal');
-    await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+    await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
     await region.getByRole('button',{name:'Disconnect member',exact:true}).click();
     await expect(region.getByText('No member connections.',{exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
@@ -286,24 +293,25 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     expect((await fixture('/fixture/mcp/online',{online:true})).status).toBe(204);
     expect((await call(browserClient)).status).toBe(200);
 
+    await region.locator('summary').filter({hasText:'Disable resource'}).click();
     await region.getByRole('checkbox',{name:/Disconnect existing grants for this resource/}).check();
     await region.getByRole('button',{name:'Disable resource',exact:true}).click();
     await expect(region.getByRole('button',{name:'Enable resource',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     await region.getByRole('button',{name:'Enable resource',exact:true}).click();
-    await expect(region.getByRole('button',{name:'Disable resource',exact:true})).toBeVisible();
+    await expect(region.locator('summary').filter({hasText:'Disable resource'})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     await connect(browserClient);
     await allow(browserClient);
 
     for(const disabled of [true,false]) {
-      await owner.getByRole('button',{name:'Members & invites',exact:true}).click();
+      await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
       const member=owner.getByRole('listitem').filter({has:owner.getByText(email,{exact:true})});
-      await member.getByText('Membership status',{exact:true}).click();
-      await member.getByRole('checkbox',{name:'Confirm membership change'}).check();
       await member.getByRole('button',{name:disabled?'Disable member':'Enable member',exact:true}).click();
-      await expect(member.getByText(/· Disabled/)).toHaveCount(disabled?1:0);
-      await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+      await member.getByRole('checkbox',{name:'Confirm membership change'}).check();
+      await member.locator('.row-action-panel').getByRole('button',{name:disabled?'Disable member':'Enable member',exact:true}).click();
+      await expect(member.getByText('Disabled',{exact:true})).toHaveCount(disabled?1:0);
+      await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
       await expect(direct).toBeVisible();
       await expect(direct.getByText('Unavailable: member disabled',{exact:true})).toHaveCount(disabled?1:0);
       expect((await call(browserClient)).status).toBe(401);
@@ -312,27 +320,25 @@ export async function exerciseMcp({owner,browser,email,memberPassword,reviewedMe
     await signInForConsent(browserClient,email);
     await allow(browserClient);
     expect((await call(browserClient)).status).toBe(200);
-    await owner.getByRole('button',{name:'Overview',exact:true}).click();
-    await owner.getByRole('checkbox',{name:/Pause sign-in/}).check();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
+    await owner.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
     await owner.getByRole('button',{name:'Pause login domain',exact:true}).click();
-    await expect(owner.getByText('Paused',{exact:true})).toBeVisible();
-    await owner.getByRole('button',{name:'Applications',exact:true}).click();
+    await expect(owner.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Applications/}).click();
     await expect(owner.getByText('Project sign-in is unavailable. Saved assignments are shown below.')).toBeVisible();
-    await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+    await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
     await expect(owner.getByText('MCP is unavailable for this project. Saved permissions are shown below.')).toBeVisible();
     await expect(direct).toBeVisible();
-    await owner.getByRole('button',{name:'Overview',exact:true}).click();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
     expect(await call(browserClient)).toEqual({status:503,body:{error:'introspection_unavailable'},challenge:null});
-    await owner.getByRole('button',{name:'Start same-domain review',exact:true}).click();
-    await expect(owner.getByRole('link',{name:'Open HTTPS probe',exact:true})).toBeVisible();
-    await owner.getByLabel('Probe response',{exact:true}).fill(await (await fixtureFetch(primary+'/.well-known/signstead-domain-verify')).text());
-    await owner.getByRole('button',{name:'Confirm and resume',exact:true}).click();
-    await expect(owner.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible();
+    await owner.getByRole('checkbox',{name:/still points to this Signstead instance/}).check();
+    await owner.getByRole('button',{name:'Confirm & resume domain',exact:true}).click();
+    await expect(owner.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
     await exerciseOffline({owner,browser,email,region,ageRecords,memberPassword,reviewedMember});
     await exerciseRootResource({owner,browser,email,subject});
-    await owner.getByRole('button',{name:'Projects',exact:true}).click();
+    await owner.getByRole('button',{name:/^Projects(?: |$)/}).click();
   } finally {
     await clientContext.close();
   }
@@ -369,6 +375,7 @@ async function exerciseRootResource({owner,browser,email,subject}) {
   const trailingSlash=await registerResource(owner,'Root with slash',rootResourceURI+'/');
   expect(resource.id).not.toBe(trailingSlash.id);
   const region=owner.getByRole('region',{name,exact:true});
+  await region.locator('summary').filter({hasText:'Register MCP client'}).click();
   await region.getByLabel('MCP client name',{exact:true}).fill('Root sample client');
   await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
   await region.getByRole('checkbox',{name:/sample.read /}).check();
@@ -383,7 +390,8 @@ async function exerciseRootResource({owner,browser,email,subject}) {
   try {
     await connect(page,scope,{client:'root',offline:'1'});
     await signInForConsent(page,email);
-    await expect(page.getByText(name+' · '+rootResourceURI,{exact:true})).toBeVisible();
+    await expect(page.getByText(name,{exact:true})).toBeVisible();
+    await expect(page.getByText(rootResourceURI,{exact:true})).toBeVisible();
     await page.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
     await allow(page,true);
     expect((await call(page)).status).toBe(200);
@@ -451,16 +459,20 @@ async function verifyOfflineReview({browser,region,email,reviewedMember,memberPa
     await approveOffline(consent,slot);
     expect(await refresh(consent)).toMatchObject({status:200,body:{scope}});
     await consent.goto(primary+'/account');
-    const connection=consent.getByRole('listitem').filter({has:consent.getByRole('heading',{name:'Offline review client',exact:true})});
+    const connection=consent.getByRole('listitem').filter({has:consent.getByText('Offline review client',{exact:true})});
     await connection.getByRole('button',{name:'Disconnect',exact:true}).click();
     await expect(connection).toHaveCount(0);
   } finally { await context.close(); }
 }
 
 async function exerciseOffline({owner,browser,email,region,ageRecords,memberPassword,reviewedMember}) {
-  await owner.getByRole('button',{name:'MCP resources',exact:true}).click();
+  await owner.getByRole('button',{name:'MCP authorization',exact:true}).click();
   async function register(name,slot,allowOffline) {
-    await region.getByLabel('MCP client name',{exact:true}).fill(name);
+    const formToggle=region.locator('summary').filter({hasText:'Register MCP client'});
+    const clientName=region.getByLabel('MCP client name',{exact:true});
+    await expect(formToggle).toBeVisible();
+    if (!(await clientName.isVisible())) await formToggle.click();
+    await clientName.fill(name);
     await region.getByLabel('MCP callback URL',{exact:true}).fill(clientCallback);
     await region.getByRole('checkbox',{name:/sample.read /}).check();
     await region.getByRole('checkbox',{name:/sample.summary /}).check();
@@ -476,7 +488,7 @@ async function exerciseOffline({owner,browser,email,region,ageRecords,memberPass
   const metadata=async()=> (await (await fixtureFetch(primary+'/.well-known/oauth-authorization-server')).json()).grant_types_supported;
   expect(await metadata()).toEqual(['authorization_code']);
   const id=await register('Offline sample reader','offline',false);
-  const client=region.getByRole('listitem').filter({has:owner.getByRole('heading',{name:'Offline sample reader',exact:true})});
+  const client=region.locator('.surface-inset').filter({has:owner.getByRole('heading',{name:'Offline sample reader',exact:true})});
   await applyPermission(region,email,'sample.summary');
   const summarySource=region.getByRole('listitem').filter({hasText:'Member '+email}).filter({hasText:'sample.summary'});
   await expect(summarySource).toBeVisible();
@@ -533,7 +545,7 @@ async function exerciseOffline({owner,browser,email,region,ageRecords,memberPass
     await first.goto(primary+'/account');
     await expect(first.getByText(/while you are away until/)).toBeVisible();
     await expect(first.getByText(bothScopes.replace(' ',' · '),{exact:true})).toBeVisible();
-    await first.getByRole('button',{name:'Sign out of this project'}).click();
+    await first.getByRole('button',{name:'Sign out',exact:true}).click();
     await expect(first).toHaveURL(primary+'/login');
     await first.goto(rp+'/mcp-client');
     // Join by the connection id. Its deadline must survive every rotation unchanged.
@@ -576,7 +588,7 @@ async function exerciseOffline({owner,browser,email,region,ageRecords,memberPass
     await first.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
     await allow(first,true);
     await first.goto(primary+'/account');
-    const connection=first.getByRole('listitem').filter({has:first.getByRole('heading',{name:'Offline sample reader',exact:true})});
+    const connection=first.getByRole('listitem').filter({has:first.getByText('Offline sample reader',{exact:true})});
     await connection.getByRole('button',{name:'Disconnect',exact:true}).click();
     await expect(connection).toHaveCount(0);
     await first.goto(rp+'/mcp-client');
@@ -633,36 +645,33 @@ async function exerciseOffline({owner,browser,email,region,ageRecords,memberPass
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await approveOffline(first,'offline');
+    await region.locator('summary').filter({hasText:'Disable resource'}).click();
     await region.getByRole('checkbox',{name:/Disconnect existing grants for this resource/}).check();
     await region.getByRole('button',{name:'Disable resource',exact:true}).click();
     await expect(region.getByRole('button',{name:'Enable resource',exact:true})).toBeVisible();
     expect(await metadata()).toEqual(['authorization_code']);
     await region.getByRole('button',{name:'Enable resource',exact:true}).click();
-    await expect(region.getByRole('button',{name:'Disable resource',exact:true})).toBeVisible();
+    await expect(region.locator('summary').filter({hasText:'Disable resource'})).toBeVisible();
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await approveOffline(first,'offline');
-    await owner.getByRole('button',{name:'Overview',exact:true}).click();
-    await owner.getByRole('checkbox',{name:/Pause sign-in/}).check();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Overview/}).click();
+    await owner.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
     await owner.getByRole('button',{name:'Pause login domain',exact:true}).click();
-    await expect(owner.getByText('Paused',{exact:true})).toBeVisible();
+    await expect(owner.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
     expect((await refresh(first)).status).toBe(404);
-    await owner.getByRole('button',{name:'Start same-domain review',exact:true}).click();
-    await expect(owner.getByRole('link',{name:'Open HTTPS probe',exact:true})).toBeVisible();
-    const probe=await fixtureFetch(primary+'/.well-known/signstead-domain-verify');
-    expect(probe.status).toBe(200);
-    await owner.getByLabel('Probe response',{exact:true}).fill(await probe.text());
-    await owner.getByRole('button',{name:'Confirm and resume',exact:true}).click();
-    await expect(owner.getByRole('link',{name:'OIDC discovery',exact:true})).toBeVisible();
+    await owner.getByRole('checkbox',{name:/still points to this Signstead instance/}).check();
+    await owner.getByRole('button',{name:'Confirm & resume domain',exact:true}).click();
+    await expect(owner.getByRole('link',{name:'Open OIDC discovery',exact:true})).toBeVisible();
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await connect(first,scope,{client:'offline',offline:'1'});
     await signInForConsent(first,email);
     await first.getByRole('checkbox',{name:offlineConsent,exact:true}).check();
     await allow(first,true);
-    await owner.getByRole('button',{name:'Members & invites',exact:true}).click();
+    await owner.getByRole('navigation',{name:'Console navigation'}).getByRole('button',{name:/^Members & invites/}).click();
     const member=owner.getByRole('listitem').filter({has:owner.getByText(email,{exact:true})});
-    await member.getByText('Recover account',{exact:true}).click();
+    await member.getByRole('button',{name:'Recover account',exact:true}).click();
     await member.getByRole('checkbox',{name:'Revoke existing passkeys and sessions now',exact:true}).check();
     await member.getByRole('button',{name:'Create recovery link',exact:true}).click();
     const recovery=owner.getByRole('dialog');
@@ -776,7 +785,7 @@ async function verifyAccountSnapshot({browser,region,email,memberPassword}) {
     await expect(old.getByText('sample.read',{exact:true})).toHaveCount(0);
     expect((await snapshot(old)).connections).toEqual(b.connections);
     await old.getByRole('button',{name:'Disconnect',exact:true}).click();
-    await expect(old.getByText('No active connections.',{exact:true})).toBeVisible();
+    await expect(old.getByRole('heading',{name:'Connected MCP tools',exact:true})).toHaveCount(0);
     expect((await snapshot(swapped)).connections).toEqual([]);
 
     await signIn(swapped,email,aPassword);
