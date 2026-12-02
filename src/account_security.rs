@@ -42,19 +42,26 @@ pub(super) struct SessionContext {
     current_session_id: Uuid,
 }
 
-async fn authorize(
-    scope: &Scope,
-    tx: &mut Tx<'_>,
-    headers: &HeaderMap,
-    input: &SessionContext,
-    recent: bool,
-) -> Result<Uuid> {
-    let (user, _) = scope.actor(tx, headers, recent).await?;
-    input.check(scope, tx, headers, user).await?;
-    Ok(user)
-}
-
 impl SessionContext {
+    pub(super) async fn actor(
+        &self,
+        scope: &Scope,
+        tx: &mut Tx<'_>,
+        headers: &HeaderMap,
+        recent: bool,
+    ) -> Result<(Uuid, String)> {
+        let actor = match scope.actor(tx, headers, recent).await {
+            Err(error) if error.1 == "recent_login_required" => {
+                let (user, _) = scope.actor(tx, headers, false).await?;
+                self.check(scope, tx, headers, user).await?;
+                return Err(error);
+            }
+            result => result?,
+        };
+        self.check(scope, tx, headers, actor.0).await?;
+        Ok(actor)
+    }
+
     pub(super) async fn check(
         &self,
         scope: &Scope,
@@ -104,7 +111,10 @@ pub(super) async fn revoke_session(
 ) -> Result<Response> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let user = authorize(&scope, &mut tx, &headers, &input.context, false).await?;
+    let (user, _) = input
+        .context
+        .actor(&scope, &mut tx, &headers, false)
+        .await?;
     let (table, filter, _) = scope.session_table();
     let removed: Option<Vec<u8>> = sqlx::query_scalar(&format!(
         "DELETE FROM {table} WHERE user_id=$1 AND {filter} AND id=$3 RETURNING digest"
@@ -151,7 +161,7 @@ pub(super) async fn change_password(
 ) -> Result<Response> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let user = authorize(&scope, &mut tx, &headers, &input.context, true).await?;
+    let (user, _) = input.context.actor(&scope, &mut tx, &headers, true).await?;
     app.limit(
         scope.project(),
         "account.change_password",
@@ -183,7 +193,7 @@ pub(super) async fn change_password(
     // Recheck the same account and session under the normal authentication lock.
     // A login, logout or competing password change may have happened while hashing.
     let mut tx = scope.lock(&app).await?;
-    let user = authorize(&scope, &mut tx, &headers, &input.context, true).await?;
+    let (user, _) = input.context.actor(&scope, &mut tx, &headers, true).await?;
     match scope.project() {
         Some(project) => {
             for statement in [

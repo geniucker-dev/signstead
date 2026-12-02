@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
-  api, ApiError, Callout, CopyValueField, Field, Form, Icon, init, PasswordField, StatusBadge, Topbar, useLinkToken,
+  api, ApiError, Callout, CopyValueField, Field, Form, Icon, PasswordField, StatusBadge, Topbar, useLinkToken,
 } from './shared';
 
 const base = '/api/console';
@@ -143,7 +143,6 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
     setReady(false);
     setConfirmed(false);
     void (async () => {
-      await init(base + '/csrf');
       if (recovery) {
         const result = await api<{ email: string; revoke_passkeys: boolean }>(
           base + '/recovery/preview',

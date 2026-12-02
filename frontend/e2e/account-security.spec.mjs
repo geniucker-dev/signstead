@@ -161,6 +161,9 @@ test('personal session management and password changes preserve account and proj
     const second=await accept(secondaryAdmin,secondaryMember,email);
     const other=await accept(projectAdmin,swap,otherEmail);
     await member.goto(primary+'/account/security');
+    await expect(member.getByRole('button',{name:'Add passkey',exact:true})).toBeVisible();
+    await member.evaluate(()=>{location.hash='token=security-regression';});
+    await expect(member).toHaveURL(primary+'/account/security');
     await enroll(member,'Project security key');
     await page.goto(admin+'/console/security');
     await enroll(page,'Console security key');

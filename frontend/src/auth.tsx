@@ -1,10 +1,12 @@
-import { I18nProvider, useI18n } from './i18n/context';
+import { I18nProvider, preloadInitialLocale, useI18n } from './i18n/context';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { McpConnections, McpConsent, type McpConnection } from './mcp';
+import { McpConnections, type McpConnection } from './mcp';
+import type { Consent } from './mcp_consent';
+import type { InitialSecurity, Security } from './account_security';
 import { ConsentTrust, Monogram } from './consent-trust';
-import { AccountSecurity, ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
-import { usePendingAuthorization } from './pending-authorization';
+import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { preloadPendingAuthorization, usePendingAuthorization } from './pending-authorization';
 import {
   api,
   ApiError,
@@ -24,11 +26,30 @@ import {
 } from './shared';
 
 const base = '/api/project';
-const ProjectAdmin = lazy(() => import('./project_admin'));
+const adminPage = location.pathname === '/admin';
+const consentPage = location.pathname === '/consent';
+preloadInitialLocale();
+const csrf = init(base + '/csrf');
+void csrf.catch(() => {});
+const workspace = adminPage ? api<import('./project_admin').Details>(base + '/admin/workspace') : undefined;
+void workspace?.catch(() => {});
+const loadAdmin = () => import('./project_admin');
+const loadConsent = () => import('./mcp_consent');
+const loadSecurity = () => import('./account_security');
+if (adminPage) void loadAdmin().catch(() => {});
+if (consentPage) void loadConsent().catch(() => {});
+const ProjectAdmin = lazy(loadAdmin);
+const McpConsent = lazy(loadConsent);
+const AccountSecurity = lazy(loadSecurity);
 const invite = location.pathname === '/invite';
 const recovery = location.pathname === '/recover';
 const securityPage = location.pathname === '/account/security';
 const account = location.pathname === '/account' || securityPage;
+const initialAccount = location.pathname === '/account' ? api<Account>(base + '/account') : undefined;
+const initialSecurity = securityPage ? api<Security>(base + '/passkeys') : undefined;
+void initialAccount?.catch(() => {});
+void initialSecurity?.catch(() => {});
+if (securityPage) void loadSecurity().catch(() => {});
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
@@ -37,8 +58,13 @@ const authorizationPath =
   location.pathname === '/login' && transaction && !problem
     ? base + '/authorization?transaction=' + encodeURIComponent(transaction)
     : undefined;
+const consentPath = consentPage
+  ? base + '/mcp/consent?transaction=' + encodeURIComponent(transaction ?? '')
+  : undefined;
+const initialAuthorization = preloadPendingAuthorization<Authorization>(authorizationPath);
+const initialConsent = preloadPendingAuthorization<Consent>(consentPath);
 
-type Authorization = { email?: string; client: string } & (
+type Authorization = { email?: string; client: string; project: string } & (
   | { status: 'login' | 'denied' }
   | { status: 'ready' | 'consent_required'; review: string; scopes: string[]; callback: string }
 );
@@ -47,6 +73,7 @@ type Account = {
   id: string;
   email: string;
   role: 'member' | 'admin';
+  project: string;
   current_session_id: string;
   profile: Profile;
   apps: { id: string; name: string; launch_url: string; kind: 'website' | 'resource' }[];
@@ -65,19 +92,20 @@ function Auth() {
   const { formatError, formatRich, t } = useI18n();
   const token = useLinkToken();
   const [project, setProject] = useState('');
-  const [pageReady, setReady] = useState(false);
+  const [pageReady, setReady] = useState(!account && !invite && !recovery);
   const [pageError, setError] = useState<unknown>();
   const [revokedPasskeys, setRevokedPasskeys] = useState(false);
   const [existingInviteMember, setExistingInviteMember] = useState(false);
   const [inviteRole, setInviteRole] = useState<'member' | 'admin'>('member');
   const [inviteGroups, setInviteGroups] = useState<string[]>([]);
   const [email, setEmail] = useState('');
-  const pending = usePendingAuthorization<Authorization>(authorizationPath);
+  const pending = usePendingAuthorization(authorizationPath, initialAuthorization);
   const authorization = pending.request;
   const ready = authorizationPath ? Boolean(authorization) : pageReady;
   const error = authorizationPath ? pending.error : pageError;
 
   const [member, setMember] = useState<Account>();
+  const [security, setSecurity] = useState<InitialSecurity>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -96,10 +124,10 @@ function Auth() {
     setProfileUsername(member.profile.username ?? '');
   }, [member?.id, member?.profile.revision]);
 
-  async function readMember(expected?: string) {
+  async function readMember(expected?: string, request = api<Account>(base + '/account')) {
     const version = ++memberVersion.current;
     try {
-      const snapshot = await api<Account>(base + '/account');
+      const snapshot = await request;
       if (version !== memberVersion.current) return;
       if (expected && snapshot.id !== expected) setAccountChanged(true);
       setMember(snapshot);
@@ -182,44 +210,66 @@ function Auth() {
   }
 
   useEffect(() => {
-    if (authorizationPath) return;
     let current = true;
-    setReady(false);
+    void csrf.then(name => {
+      if (current) setProject(name);
+    }).catch(err => {
+      if (current && !account && !authorizationPath && !invite && !recovery) setError(err);
+    });
+    return () => { current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!account && !invite && !recovery) return;
+    let current = true;
     setError(undefined);
-    void init(base + '/csrf')
-      .then(async name => {
+    if (invite || recovery) setReady(false);
+    void (async () => {
+      if (invite) {
+        const {
+          email: invitedEmail,
+          groups,
+          existing, role,
+        } = await api<{ email: string; groups: string[]; existing: boolean; role: 'member' | 'admin' }>(base + '/invite', {
+          token,
+        });
         if (!current) return;
-        setProject(name);
-        if (invite) {
-          const {
-            email: invitedEmail,
-            groups,
-            existing, role,
-          } = await api<{ email: string; groups: string[]; existing: boolean; role: 'member' | 'admin' }>(base + '/invite', {
-            token,
-          });
-          if (!current) return;
-          setEmail(invitedEmail);
-          setInviteGroups(groups);
-          setInviteRole(role);
-          setExistingInviteMember(existing);
-        }
-        if (recovery) {
-          const result = await api<{ email: string; revoke_passkeys: boolean }>(
-            base + '/recover',
-            { token },
-          );
-          if (!current) return;
-          setEmail(result.email);
-          setRevokedPasskeys(result.revoke_passkeys);
-        }
-        if (account) await readMember();
+        setEmail(invitedEmail);
+        setInviteGroups(groups);
+        setInviteRole(role);
+        setExistingInviteMember(existing);
+      }
+      if (recovery) {
+        const result = await api<{ email: string; revoke_passkeys: boolean }>(
+          base + '/recover',
+          { token },
+        );
         if (!current) return;
-        setReady(true);
-      })
-      .catch(err => {
-        if (current) setError(err);
-      });
+        setEmail(result.email);
+        setRevokedPasskeys(result.revoke_passkeys);
+      }
+      if (initialAccount) await readMember(undefined, initialAccount);
+      if (initialSecurity) {
+        try {
+          const snapshot = await initialSecurity;
+          if (current) setSecurity({ snapshot });
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) throw err;
+          // Preserve the account navigation if the security read fails independently.
+          const account = await api<Account>(base + '/account');
+          if (current) {
+            setMember(account);
+            setSecurity({ error: err });
+          }
+        }
+      }
+      if (!current) return;
+      setReady(true);
+    })().catch(err => {
+      if (!current) return;
+      if (securityPage && err instanceof ApiError && err.status === 401) location.replace('/login');
+      else setError(err);
+    });
     return () => {
       current = false;
       memberVersion.current++;
@@ -235,15 +285,18 @@ function Auth() {
     } else pending.refresh();
   };
 
-  const projectName = pending.project || project;
+  const projectName = authorization?.project || member?.project || project;
   const failed = Boolean(problem) || pending.failed;
   const denied = authorization?.status === 'denied';
 
   // ======================== MEMBER PORTAL & SECURITY (/account, /account/security) ========================
   if (account) {
+    const role = security && 'snapshot' in security ? security.snapshot.role : member?.role;
+    const isAdmin = role === 'admin';
+    const fromAdmin = isAdmin && params.get('from') === 'admin';
     return (
       <>
-        <Topbar projectName={projectName || undefined} rightSlot={member?.role === 'admin' && (
+        <Topbar projectName={projectName || undefined} rightSlot={isAdmin && (
           <a className="btn btn-primary btn-sm" href="/admin">{t('manageProject')}</a>
         )} />
         <main className={securityPage ? 'portal-stage' : 'portal-stage portal-account'}>
@@ -260,14 +313,16 @@ function Auth() {
             </div>
           )}
 
-          {member && securityPage && (
+          {security && securityPage && (
             <>
               <div>
-                <a href={member.role === 'admin' && params.get('from') === 'admin' ? '/admin' : '/account'} className="btn btn-ghost btn-sm">
-                  ← {t(member.role === 'admin' && params.get('from') === 'admin' ? 'manageProject' : 'backToYourAccount')}
+                <a href={fromAdmin ? '/admin' : '/account'} className="btn btn-ghost btn-sm">
+                  ← {t(fromAdmin ? 'manageProject' : 'backToYourAccount')}
                 </a>
               </div>
-              <AccountSecurity base={base} />
+              <Suspense fallback={<Loading />}>
+                <AccountSecurity base={base} initial={security} />
+              </Suspense>
             </>
           )}
 
@@ -627,6 +682,7 @@ function Auth() {
                     const result = await api<{ review?: string; location?: string } | undefined>(
                       base + '/login',
                       authorizationPath ? { ...fields, website_transaction: transaction } : nextAdmin ? { ...fields, next: '/admin' } : fields,
+                      { isCurrent: pending.canSubmit },
                     );
                     complete(result);
                   }}
@@ -688,7 +744,7 @@ function Auth() {
                       try {
                         const { location: destination } = await api<{ location: string }>(base + '/authorization/decision', {
                           transaction, review: authorization.review, decision: fields.deny ? 'deny' : 'approve',
-                        });
+                        }, { isCurrent: pending.canSubmit });
                         location.assign(destination);
                       } catch (err) {
                         if (err instanceof ApiError && err.message === 'invalid_authorization') pending.fail(err);
@@ -735,7 +791,7 @@ function Auth() {
                     submit={t('switchAccount')}
                     action={async () => {
                       if (!pending.canSubmit()) return;
-                      await api(base + '/logout', {});
+                      await api(base + '/logout', {}, { isCurrent: pending.canSubmit });
                       pending.refresh();
                     }}
                   />
@@ -755,6 +811,7 @@ function Auth() {
                         const result = await api<{ location: string }>(
                           base + '/authorization/cancel',
                           { transaction },
+                          { isCurrent: pending.canSubmit },
                         );
                         location.assign(result.location);
                       } catch (err) {
@@ -774,13 +831,17 @@ function Auth() {
   );
 }
 
-function AdminLoading() {
+function Loading() {
   const { t } = useI18n();
-  return <main className="portal-stage" role="status">{t('loading')}</main>;
+  return <p role="status">{t('loading')}</p>;
 }
 
 createRoot(document.getElementById('root')!).render(
-  <I18nProvider>{location.pathname === '/admin' ? (
-    <Suspense fallback={<AdminLoading />}><ProjectAdmin /></Suspense>
-  ) : location.pathname === '/consent' ? <McpConsent /> : <Auth />}</I18nProvider>,
+  <I18nProvider>{adminPage || consentPage ? (
+    <Suspense fallback={<main className="portal-stage"><Loading /></main>}>
+      {adminPage ? <ProjectAdmin initialWorkspace={workspace} /> : consentPath && (
+        <McpConsent projectName={csrf} transaction={transaction} requestPath={consentPath} preload={initialConsent} />
+      )}
+    </Suspense>
+  ) : <Auth />}</I18nProvider>,
 );

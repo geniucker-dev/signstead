@@ -1,16 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { AuditPanel } from './audit';
-import { AdministratorLink, Administrators } from './console_administrators';
-import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
-import { DomainPanel, type DomainProject, type DomainRecord } from './console_domains';
+import type { DeliveryAttempt, DeliverySession } from './console_delivery';
+import type { DomainProject, DomainRecord } from './console_domains';
 import type { ClientType } from './applications';
 import { I18nProvider, useI18n } from './i18n/context';
-import { AccountSecurity, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
 import {
   api, ApiError, Callout, CopyValueField, EmptyState, Field, Form, Icon, init,
-  ModalDialog, PasswordField, SingleLoginDomainField, StatusBadge, Topbar, useLinkToken,
+  PasswordField, shouldRefreshAfterWrite, SingleLoginDomainField, StatusBadge, Topbar, useLinkToken,
 } from './shared';
 
 type Project = DomainProject & { active_admin_count: number; needs_admin_bootstrap: boolean };
@@ -35,6 +33,23 @@ type Page = 'projects' | 'administrators' | 'events' | 'security';
 const base = '/api/console';
 const entry = location.pathname;
 const claimPage = entry === '/console/claim';
+const linkPage = entry === '/console/invite' || entry === '/console/recovery';
+const AuditPanel = lazy(() => import('./audit').then(module => ({ default: module.AuditPanel })));
+const AdministratorLink = lazy(() => import('./console_administrators').then(module => ({ default: module.AdministratorLink })));
+const Administrators = lazy(() => import('./console_administrators').then(module => ({ default: module.Administrators })));
+const ReviewedDelivery = lazy(() => import('./console_delivery').then(module => ({ default: module.ReviewedDelivery })));
+const DomainPanel = lazy(() => import('./console_domains').then(module => ({ default: module.DomainPanel })));
+const ModalDialog = lazy(() => import('./dialog').then(module => ({ default: module.ModalDialog })));
+const AccountSecurity = lazy(() => import('./account_security'));
+
+void init(base + '/csrf').catch(() => {});
+const initialListing = linkPage ? undefined : api<Listing>(base + '/projects');
+void initialListing?.catch(() => {});
+
+function Loading() {
+  const { t } = useI18n();
+  return <p role="status">{t('loading')}</p>;
+}
 
 function InitialAdminFields({ enabled, email, onToggle, onEmail }: {
   enabled: boolean; email: string; onToggle: (value: boolean) => void; onEmail: (value: string) => void;
@@ -100,10 +115,10 @@ function Console() {
     setError(undefined);
   }
 
-  async function refreshListing() {
+  async function refreshListing(initial?: Promise<Listing>) {
     const version = ++listingVersion.current;
     const isCurrent = () => version === listingVersion.current;
-    const value = await api<Listing>(base + '/projects', undefined, { isCurrent });
+    const value = await (initial ?? api<Listing>(base + '/projects', undefined, { isCurrent }));
     if (!isCurrent()) return;
     if (previousEmail.current !== value.email) {
       previousEmail.current = value.email;
@@ -169,18 +184,28 @@ function Console() {
         setCreate(false);
       }
     };
+    let lastFocus: { id: string; time: number } | undefined;
+    let pending: { id: string } | undefined;
     const focus = () => {
-      if (!document.hidden && selectedRef.current) void refreshDetails();
+      const id = selectedRef.current;
+      const now = performance.now();
+      if (!id || document.hidden || pending?.id === id || (lastFocus?.id === id && now - lastFocus.time < 150)) return;
+      lastFocus = { id, time: now };
+      const request = { id };
+      pending = request;
+      void refreshDetails(id).finally(() => { if (pending === request) pending = undefined; });
     };
+    const resetFocus = () => { lastFocus = undefined; pending = undefined; };
     window.addEventListener('signstead-auth', auth);
     window.addEventListener('focus', focus);
-    void init(base + '/csrf')
-      .then(refreshListing)
+    window.addEventListener('blur', resetFocus);
+    void refreshListing(initialListing)
       .catch(err => { if (!(err instanceof ApiError && err.status === 401)) setError(err); })
       .finally(() => setReady(true));
     return () => {
       window.removeEventListener('signstead-auth', auth);
       window.removeEventListener('focus', focus);
+      window.removeEventListener('blur', resetFocus);
     };
   }, []);
 
@@ -239,9 +264,11 @@ function Console() {
         : await api<T>(path + action, body);
       if (action === '/draft/cancel') selectProject('');
       setReauthenticated(false);
-      return result as T;
-    } finally {
       refresh();
+      return result as T;
+    } catch (err) {
+      if (shouldRefreshAfterWrite(err)) refresh();
+      throw err;
     }
   }
 
@@ -259,19 +286,24 @@ function Console() {
   async function prepareDraft(name: string, host: string, updateProposal: boolean) {
     if (!project) return;
     if (updateProposal && (name !== project.name || host !== (project.candidate_host ?? ''))) {
-      await api(path + '/domain/proposal', { name, host });
-      const fresh = await api<Details>(path);
+      const { domain_revision } = await api<{ domain_revision: string }>(
+        path + '/domain/proposal', { name, host }, { returnRepresentation: true },
+      );
       if (selectedRef.current !== project.id) return;
-      return fresh.project.domain_revision;
+      return domain_revision;
     }
     return project.domain_revision;
   }
 
   async function bindDraft(name: string, host: string) {
-    const revision = await prepareDraft(name, host, true);
-    if (revision && project) {
-      try { await activate(path + '/domain/bind', { host, revision }, name, project.id); }
-      finally { refresh(); }
+    try {
+      const revision = await prepareDraft(name, host, true);
+      if (!revision || !project) return;
+      await activate(path + '/domain/bind', { host, revision }, name, project.id);
+      refresh();
+    } catch (err) {
+      if (shouldRefreshAfterWrite(err)) refresh();
+      throw err;
     }
   }
 
@@ -469,9 +501,9 @@ function Console() {
       <main className="workspace-main">
         {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
         {page !== 'security' && !create && !handoff && reauth()}
-        {page === 'administrators' && <Administrators session={listing} beginDelivery={beginDelivery} />}
-        {page === 'events' && <><h1>{t('instanceEvents')}</h1><AuditPanel path={base + '/audit'} /></>}
-        {page === 'security' && <AccountSecurity base={base} />}
+        {page === 'administrators' && <Suspense fallback={<Loading />}><Administrators session={listing} beginDelivery={beginDelivery} /></Suspense>}
+        {page === 'events' && <><h1>{t('instanceEvents')}</h1><Suspense fallback={<Loading />}><AuditPanel path={base + '/audit'} /></Suspense></>}
+        {page === 'security' && <Suspense fallback={<Loading />}><AccountSecurity base={base} /></Suspense>}
         {page === 'projects' && !selected && <>
           <header className="page-header">
             <div className="page-header-copy"><h1>{t('projects')}</h1></div>
@@ -514,18 +546,18 @@ function Console() {
               <button type="button" className="tab-btn" role="tab" aria-selected={tab === 'overview'} onClick={() => setTab('overview')}>{t('infrastructureAndHandoff')}</button>
               <button type="button" className="tab-btn" role="tab" aria-selected={tab === 'audit'} onClick={() => setTab('audit')}>{t('auditLog')}</button>
             </div>
-            {tab === 'audit' ? <AuditPanel key={project.id} path={path + '/audit'} /> : <>
+            {tab === 'audit' ? <Suspense fallback={<Loading />}><AuditPanel key={project.id} path={path + '/audit'} /></Suspense> : <>
               {needsAdmin && <Callout tone="warning" title={t('noActiveProjectAdmin')}>
                 <p>{t(pendingBootstrap ? 'pendingBootstrapHelp' : 'noActiveProjectAdminHelp')}</p>
                 <button className="btn btn-primary btn-sm" type="button" disabled={pendingBootstrap || deliveryBusy}
                   onClick={() => setHandoff('invite')}>{t('issueFirstProjectAdminInvite')}</button>
               </Callout>}
               {project.state === 'draft' && initialFields}
-              <DomainPanel key={project.id} project={project}
+              <Suspense fallback={<Loading />}><DomainPanel key={project.id} project={project}
                 change={changeProject} bindDraft={bindDraft} reserveDraft={reserveDraft}
                 integrations={[...details.summary.applications, ...details.summary.resources]}
                 preconfiguredHosts={listing.hosts}
-                record={details.domain_record} recordStatus="ready" refresh={refresh} />
+                record={details.domain_record} recordStatus="ready" refresh={refresh} /></Suspense>
               <section className="card">
                 <div className="card-header">
                   <div className="card-header-copy"><h2>{t('adminEmergencyAccess')}</h2></div>
@@ -655,11 +687,12 @@ function Console() {
         </>}
       </main>
     </div>}
-    <ModalDialog open={create} onClose={() => setCreate(false)} title={t('createProject')}>
+    <Suspense fallback={null}>
+    {create && <ModalDialog open onClose={() => setCreate(false)} title={t('createProject')}>
       {reauth(true)}
       {createForm}
-    </ModalDialog>
-    <ModalDialog open={Boolean(handoff)} onClose={() => setHandoff(undefined)}
+    </ModalDialog>}
+    {handoff && <ModalDialog open onClose={() => setHandoff(undefined)}
       title={t(handoff === 'invite' ? 'inviteProjectAdmin' : 'emergencyPasswordRecovery')}>
       {handoff && project && <>
         {reauth(true)}
@@ -685,7 +718,7 @@ function Console() {
           </>}
         </Form>
       </>}
-    </ModalDialog>
+    </ModalDialog>}
     {delivery && listing?.current_session_id === delivery.session.current_session_id && <ReviewedDelivery
       key={delivery.attempt.id} path={base + '/projects/' + delivery.project + '/delivery-status'}
       session={delivery.session} attempt={delivery.attempt} issued requiresActive
@@ -697,10 +730,12 @@ function Console() {
       {!delivery.link.recovery && <a className="btn btn-primary" href={delivery.link.url} target="_blank" rel="noreferrer">
         {t('openActivationLink')} <Icon name="external" /></a>}
     </ReviewedDelivery>}
+    </Suspense>
   </>;
 }
 
 createRoot(document.getElementById('root')!).render(
-  <I18nProvider>{entry === '/console/invite' || entry === '/console/recovery'
-    ? <AdministratorLink recovery={entry === '/console/recovery'} /> : <Console />}</I18nProvider>,
+  <I18nProvider>{linkPage
+    ? <Suspense fallback={<Loading />}><AdministratorLink recovery={entry === '/console/recovery'} /></Suspense>
+    : <Console />}</I18nProvider>,
 );

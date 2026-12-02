@@ -1,6 +1,7 @@
+import { ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
 import { useId, useState, type ReactNode } from 'react';
-import { Callout, CopyValueField, Field, Form, Icon, ModalDialog, SegmentedControl, StatusBadge } from './shared';
+import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl, StatusBadge } from './shared';
 import type { SecretState } from './secret_rotation';
 
 export type ClientType = 'confidential_web' | 'native_public';

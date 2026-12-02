@@ -277,10 +277,18 @@ async fn list(
     .fetch_all(&mut *tx)
     .await?;
     let sessions = account_security::sessions(&scope, &mut tx, &headers, id).await?;
+    let mut result = json!({"account":{"id":id,"email":email},"keys":keys,"sessions":sessions});
+    if let Some(project) = scope.project() {
+        let role: String =
+            sqlx::query_scalar("SELECT role FROM project_users WHERE (project_id,id)=($1,$2)")
+                .bind(project)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        result["role"] = json!(role);
+    }
     tx.commit().await?;
-    Ok(Json(
-        json!({"account":{"id":id,"email":email},"keys":keys,"sessions":sessions}),
-    ))
+    Ok(Json(result))
 }
 
 pub(crate) fn check_account(actual: Uuid, expected: Uuid) -> Result<()> {
@@ -298,8 +306,7 @@ async fn register_start(
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let (user, email) = scope.actor(&mut tx, &headers, true).await?;
-    input.check(&scope, &mut tx, &headers, user).await?;
+    let (user, email) = input.actor(&scope, &mut tx, &headers, true).await?;
     app.limit(scope.project(), "passkey.register", &user.to_string())?;
     let existing = keys(&mut tx, scope.id(), scope.rp(&app)?, user).await?;
     if existing.len() >= MAX_KEYS {
@@ -520,8 +527,7 @@ async fn register_finish(
 ) -> Result<StatusCode> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let (user, _) = scope.actor(&mut tx, &headers, true).await?;
-    input.context.check(&scope, &mut tx, &headers, user).await?;
+    let (user, _) = input.context.actor(&scope, &mut tx, &headers, true).await?;
     let pending = take(&mut tx, &scope, &app, &headers, &input.id, true).await?;
     if pending.user_id != Some(user) {
         return refuse(tx, invalid()).await;
@@ -829,8 +835,7 @@ async fn change(
 ) -> Result<StatusCode> {
     let scope = Scope::from(scope);
     let mut tx = scope.lock(&app).await?;
-    let (user, _) = scope.actor(&mut tx, &headers, true).await?;
-    input.context.check(&scope, &mut tx, &headers, user).await?;
+    let (user, _) = input.context.actor(&scope, &mut tx, &headers, true).await?;
     let rp = scope.rp(&app)?;
     let (updated, event) = if let Some(label) = input.name {
         (

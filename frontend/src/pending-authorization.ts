@@ -1,9 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, ApiError, init } from './shared';
+import { api, ApiError } from './shared';
 
-export function usePendingAuthorization<T>(path?: string) {
+export type PendingAuthorizationPreload<T> = () => Promise<T> | undefined;
+
+function isForeground() {
+  return !document.hidden && document.hasFocus();
+}
+
+export function preloadPendingAuthorization<T>(path?: string): PendingAuthorizationPreload<T> | undefined {
+  if (!path || !isForeground()) return undefined;
+  let pending: Promise<T> | undefined;
+  const invalidate = () => {
+    pending = undefined;
+    window.removeEventListener('blur', invalidate);
+    document.removeEventListener('visibilitychange', visibility);
+  };
+  const visibility = () => {
+    if (!isForeground()) invalidate();
+  };
+  window.addEventListener('blur', invalidate);
+  document.addEventListener('visibilitychange', visibility);
+  pending = api<T>(path);
+  void pending.catch(() => {});
+  return () => {
+    const request = isForeground() ? pending : undefined;
+    invalidate();
+    return request;
+  };
+}
+
+export function usePendingAuthorization<T>(path?: string, preload?: PendingAuthorizationPreload<T>) {
   const [request, setRequest] = useState<T>();
-  const [project, setProject] = useState('');
   const [error, setError] = useState<unknown>();
   const [checking, setChecking] = useState(Boolean(path));
   const checkedRequest = useRef<T>(undefined);
@@ -14,31 +41,23 @@ export function usePendingAuthorization<T>(path?: string) {
     let generation = 0;
     let checked = false;
     let expired = false;
-    let away = document.hidden || !document.hasFocus();
-    let initialized: Promise<string> | undefined;
+    let away = !isForeground();
     const invalidate = () => {
       generation++;
       checked = false;
       checkedRequest.current = undefined;
       if (!expired) setChecking(true);
     };
-    const read = async () => {
+    const read = async (initial?: Promise<T>) => {
       if (checked || expired) return;
       checked = true;
       const current = ++generation;
       setChecking(true);
       setError(undefined);
       try {
-        initialized ??= init('/api/project/csrf').catch(error => {
-          initialized = undefined;
-          throw error;
-        });
-        const project = await initialized;
-        if (current !== generation) return;
-        const request = await api<T>(path);
+        const request = await (initial ?? api<T>(path));
         if (current !== generation) return;
         checkedRequest.current = request;
-        setProject(project);
         setRequest(request);
       } catch (error) {
         if (current === generation) {
@@ -59,7 +78,7 @@ export function usePendingAuthorization<T>(path?: string) {
       invalidate();
     };
     const visibility = () => {
-      if (document.hidden || !document.hasFocus()) background();
+      if (!isForeground()) background();
       else foreground();
     };
     controls.current = {
@@ -74,7 +93,8 @@ export function usePendingAuthorization<T>(path?: string) {
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('blur', background);
     window.addEventListener('focus', foreground);
-    if (!away) foreground();
+    const initial = preload?.();
+    if (!away) void read(initial);
     return () => {
       generation++;
       controls.current = undefined;
@@ -82,10 +102,10 @@ export function usePendingAuthorization<T>(path?: string) {
       window.removeEventListener('blur', background);
       window.removeEventListener('focus', foreground);
     };
-  }, [path]);
+  }, [path, preload]);
 
   return {
-    request, project, error, checking,
+    request, error, checking,
     failed: error instanceof ApiError && error.message === 'invalid_authorization',
     blocked: Boolean(path) && (checking || Boolean(error) || !request),
     canSubmit: () => !path || (request !== undefined && checkedRequest.current === request),

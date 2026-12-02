@@ -263,7 +263,7 @@ async fn propose(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(input): Json<Draft>,
-) -> Result<StatusCode> {
+) -> Result<Response> {
     let name = label(&input.name)?;
     let candidate = candidate(&app, input.host.as_deref())?;
     let mut tx = app.0.db.begin().await?;
@@ -276,17 +276,17 @@ async fn propose(
     if project.domain_live && candidate != project.candidate_host {
         return Err(Error::bad("release_domain_first"));
     }
-    sqlx::query(
+    let revision: Uuid = sqlx::query_scalar(
         "UPDATE projects SET domain_revision=gen_random_uuid(),name=$2,candidate_host=$3,
         domain_external=CASE WHEN candidate_host IS NOT DISTINCT FROM $3 THEN domain_external ELSE false END,
         host=CASE WHEN domain_expires_at>statement_timestamp() THEN host END,
         domain_expires_at=CASE WHEN domain_expires_at>statement_timestamp() THEN domain_expires_at END
-        WHERE id=$1",
+        WHERE id=$1 RETURNING domain_revision",
     )
     .bind(id)
     .bind(name)
     .bind(&candidate)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     // The single UPDATE above releases only expired holds. Clear their proofs
     // so the new candidate cannot inherit a check from the old host.
@@ -301,7 +301,14 @@ async fn propose(
     )
     .await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    if headers
+        .get("prefer")
+        .is_some_and(|value| value == "return=representation")
+    {
+        Ok(Json(json!({"domain_revision":revision})).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
 }
 
 async fn begin_check(

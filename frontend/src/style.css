@@ -20,6 +20,9 @@ html {
   color: var(--ink-primary);
   background: var(--bg-canvas);
   -webkit-font-smoothing: antialiased;
+}
+
+h1, h2 {
   text-rendering: optimizeLegibility;
 }
 
@@ -205,9 +208,15 @@ svg {
   gap: var(--space-4);
   min-height: var(--topbar-height);
   padding: 0.25rem clamp(1rem, 2.5vw, 1.75rem);
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(10px);
+  background: #fff;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .topbar {
+    background: rgba(255, 255, 255, 0.92);
+    backdrop-filter: blur(10px);
+  }
 }
 
 .topbar-left,
@@ -1834,7 +1843,6 @@ a.card-description {
   inset: 0;
   z-index: 60;
   background: var(--bg-overlay);
-  backdrop-filter: blur(2px);
 }
 
 .dialog-content {

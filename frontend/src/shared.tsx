@@ -1,27 +1,43 @@
 import { useI18n } from './i18n/context';
 import { LanguageMenu } from './i18n/LanguageMenu';
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
 import * as Label from '@radix-ui/react-label';
 import './style.css';
 
 /* ==========================================================================
    API, CSRF, Error Handling & Link Token
    ========================================================================== */
-let csrf = '';
-type RequestOptions = { deliverySession?: string; isCurrent?: () => boolean; method?: "PATCH" | "DELETE" };
+const csrfTokens = new Map<string, string>();
+const csrfRequests = new Map<string, Promise<string>>();
+type RequestOptions = {
+  deliverySession?: string;
+  isCurrent?: () => boolean;
+  method?: 'PATCH' | 'DELETE';
+  returnRepresentation?: boolean;
+};
 
 export async function api<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T> {
   return send<T>(path, body, true, options);
 }
 
 async function send<T>(path: string, body: unknown, refresh: boolean, options?: RequestOptions): Promise<T> {
+  const isConsole = path.startsWith('/api/console/');
+  const isProject = path.startsWith('/api/project/');
+  const csrfPath = isConsole ? '/api/console/csrf' : '/api/project/csrf';
+  if (body !== undefined && (isConsole || isProject)) {
+    const pending = csrfRequests.get(csrfPath);
+    if (pending || !csrfTokens.has(csrfPath)) {
+      await (pending ?? init(csrfPath));
+      if (options?.isCurrent?.() === false) throw new ApiError(409, 'security_session_changed');
+    }
+  }
   const response = await fetch(path, body === undefined ? {} : {
     method: options?.method ?? 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-CSRF-Token': csrf,
+      'X-CSRF-Token': csrfTokens.get(csrfPath) ?? '',
       ...(options?.deliverySession ? { 'X-Signstead-Delivery-Session': options.deliverySession } : {}),
+      ...(options?.returnRepresentation ? { Prefer: 'return=representation' } : {}),
     },
     body: JSON.stringify(body),
   });
@@ -29,10 +45,8 @@ async function send<T>(path: string, body: unknown, refresh: boolean, options?: 
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';
     if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
-    const isConsole = path.startsWith('/api/console/');
-    const isProject = path.startsWith('/api/project/');
-    if (refresh && code === 'csrf_expired' && (isConsole || isProject)) {
-      await init(isConsole ? '/api/console/csrf' : '/api/project/csrf');
+    if (body !== undefined && refresh && code === 'csrf_expired' && (isConsole || isProject)) {
+      await init(csrfPath);
       if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
       if (
         path === '/api/console/login' ||
@@ -56,19 +70,29 @@ async function send<T>(path: string, body: unknown, refresh: boolean, options?: 
   return response.status === 204 ? (undefined as T) : response.json();
 }
 
-export async function init(path: string) {
-  const initialize = () => api<{ csrf: string; project?: string }>(path);
-  const result = await (navigator.locks
+export function init(path: string) {
+  const pending = csrfRequests.get(path);
+  if (pending) return pending;
+  const initialize = async () => {
+    const result = await api<{ csrf: string; project?: string }>(path);
+    csrfTokens.set(path, result.csrf);
+    return result.project ?? '';
+  };
+  const request = Promise.resolve(navigator.locks
     ? navigator.locks.request('signstead-csrf', initialize)
-    : initialize());
-  csrf = result.csrf;
-  return result.project ?? '';
+    : initialize()).finally(() => csrfRequests.delete(path));
+  csrfRequests.set(path, request);
+  return request;
 }
 
 export class ApiError extends Error {
   constructor(public status: number, code: string) {
     super(code);
   }
+}
+
+export function shouldRefreshAfterWrite(error: unknown): error is ApiError {
+  return error instanceof ApiError && [409, 401, 403].includes(error.status) && error.message !== 'csrf_refreshed';
 }
 
 function readLinkToken() {
@@ -1137,108 +1161,5 @@ export function MemberProfileFields({
         </p>
       </div>
     </div>
-  );
-}
-
-/* ==========================================================================
-   7. Radix Dialog Wrapper (Standard Modal + Guarded Delivery Modal)
-   ========================================================================== */
-export function ModalDialog({
-  open,
-  onClose,
-  title,
-  description,
-  locked = false,
-  wide = false,
-
-  footer,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  title: string;
-  description?: string;
-  locked?: boolean;
-  wide?: boolean;
-
-  footer?: ReactNode;
-  children: ReactNode;
-}) {
-  const { t } = useI18n();
-  return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={next => {
-        if (!next && !locked) onClose();
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay" />
-        <Dialog.Content
-          className={wide ? 'dialog-content dialog-content-wide' : 'dialog-content'}
-          {...(description ? {} : { 'aria-describedby': undefined })}
-          onEscapeKeyDown={locked ? e => e.preventDefault() : undefined}
-          onPointerDownOutside={locked ? e => e.preventDefault() : undefined}
-          onInteractOutside={locked ? e => e.preventDefault() : undefined}
-        >
-          <div className="dialog-header">
-            <div className="card-header-copy">
-              <Dialog.Title className="dialog-title">{title}</Dialog.Title>
-              {description && <Dialog.Description className="card-description">{description}</Dialog.Description>}
-            </div>
-            {!locked && (
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-icon btn-sm"
-                  aria-label={t('close')}
-                >
-                  <Icon name="x" size={18} />
-                </button>
-              </Dialog.Close>
-            )}
-          </div>
-          <div className="dialog-body">{children}</div>
-          {footer && <div className="dialog-footer">{footer}</div>}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-export function Delivery({
-  title,
-  description,
-  children,
-  close,
-  closeLabel,
-  primaryClose = false,
-}: {
-  title: string;
-  description?: string;
-  children: ReactNode;
-  close: () => void;
-  closeLabel: string;
-  primaryClose?: boolean;
-}) {
-  return (
-    <ModalDialog
-      open
-      locked
-      onClose={close}
-      title={title}
-      description={description}
-      footer={
-        <button
-          type="button"
-          className={primaryClose ? 'btn btn-primary' : 'btn btn-secondary'}
-          onClick={close}
-        >
-          {closeLabel}
-        </button>
-      }
-    >
-      <div className="form-stack reviewed-delivery">{children}</div>
-    </ModalDialog>
   );
 }

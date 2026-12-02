@@ -573,6 +573,6 @@ async fn account(
     connections.extend(applications::website_connections(&mut tx, project.id, Some(id)).await?);
     tx.commit().await?;
     Ok(Json(
-        json!({"id":id,"email":email,"role":role,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections}),
+        json!({"id":id,"email":email,"role":role,"project":project.name,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections}),
     ))
 }

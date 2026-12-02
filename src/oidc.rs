@@ -699,6 +699,7 @@ async fn authorization_context(
         "status": status,
         "email": email,
         "client": website.name,
+        "project": project.name,
         "application": website.name,
         "scopes": request.scopes(),
         "review": review,

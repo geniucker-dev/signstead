@@ -1,6 +1,7 @@
+import { Delivery } from './dialog';
 import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError, Callout, Delivery, Icon } from './shared';
+import { api, ApiError, Callout, Icon } from './shared';
 
 export type DeliverySession = { email: string; current_session_id: string };
 export type DeliveryAttempt = { id: number; isCurrent: () => boolean; close: () => void };
@@ -42,6 +43,7 @@ export function ReviewedDelivery({
     let generation = 0;
     let busy = false;
     let unavailable = false;
+    let waking = false;
 
     const invalidate = () => {
       generation++;
@@ -81,6 +83,7 @@ export function ReviewedDelivery({
 
     const background = () => {
       away.current = true;
+      waking = false;
       invalidate();
       if (!unavailable) setPhase('checking');
     };
@@ -90,13 +93,20 @@ export function ReviewedDelivery({
         return;
       }
       away.current = false;
+      if (waking) return;
+      waking = true;
+      queueMicrotask(() => { waking = false; });
       void check(true);
     };
-    const timer = issued ? window.setInterval(() => void check(), 2000) : undefined;
+    const timer = issued ? window.setInterval(() => {
+      if (away.current || document.hidden) return;
+      void check();
+    }, 2000) : undefined;
     window.addEventListener('focus', checkForeground);
     window.addEventListener('blur', background);
     document.addEventListener('visibilitychange', checkForeground);
     if (!windowIsFocused()) background();
+    else away.current = false;
     void check();
     return () => {
       invalidate();

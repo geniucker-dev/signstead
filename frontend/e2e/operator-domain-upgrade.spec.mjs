@@ -26,7 +26,7 @@ function sql(statement) {
   return result.stdout.toString().trim();
 }
 
-test('0022–0026 preserve domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
+test('0022–0027 preserve domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
   test.setTimeout(220_000);
   page.setDefaultTimeout(15_000);
   await page.goto(admin+'/console/claim');
@@ -252,7 +252,7 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
   expect(sql("SELECT to_regclass('public.applications') IS NULL")).toBe('t');
 
   expect((await fixture('/fixture/restart?keep-hosts=1')).status).toBe(200);
-  expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('26');
+  expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('27');
   expect((await userinfo()).status).toBe(200);
   await member.goto(rp+'/mcp-client');
   await callMcp();

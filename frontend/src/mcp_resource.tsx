@@ -7,12 +7,12 @@ import {
 } from './applications';
 
 export function ResourceCard({
-  resource, issuer, members, groups, active, actions, addClient, editClient, change, changeSecret,
+  resource, issuer, memberById, groupById, active, actions, addClient, editClient, change, changeSecret,
 }: {
   resource: Resource;
   issuer: string;
-  members: { id: string; email: string; disabled: boolean }[];
-  groups: { id: string; name: string }[];
+  memberById: ReadonlyMap<string, { id: string; email: string; disabled: boolean }>;
+  groupById: ReadonlyMap<string, { id: string; name: string }>;
   active: boolean;
   actions: ReactNode;
   addClient: () => void;
@@ -63,12 +63,12 @@ export function ResourceCard({
               {sources.map(source => {
                 const member =
                   source.kind === 'member'
-                    ? members.find(user => user.id === source.subject)
+                    ? memberById.get(source.subject)
                     : undefined;
                 const name =
                   source.kind === 'member'
                     ? member?.email
-                    : groups.find(group => group.id === source.subject)?.name;
+                    : groupById.get(source.subject)?.name;
                 return (
                   <li
                     className="item-row item-row-compact"
@@ -109,7 +109,7 @@ export function ResourceCard({
             </ul>
           )}
 
-          {active && (members.length > 0 || groups.length > 0) && (
+          {active && (memberById.size > 0 || groupById.size > 0) && (
             <Form
               variant="secondary"
               size="sm"
@@ -135,12 +135,12 @@ export function ResourceCard({
                 <option value="" disabled>
                   {t('chooseAMemberOrGroup')}
                 </option>
-                {members.map(user => (
+                {[...memberById.values()].map(user => (
                   <option key={user.id} value={'member:' + user.id}>
                     {user.email}
                   </option>
                 ))}
-                {groups.map(group => (
+                {[...groupById.values()].map(group => (
                   <option key={group.id} value={'group:' + group.id}>
                     {t('group2')} {group.name}
                   </option>

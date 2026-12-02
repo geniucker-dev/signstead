@@ -1,8 +1,7 @@
-import { createContext, Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { LANGUAGE_STORAGE_KEY, localeDetails, type LocalePreference } from './locales';
+import { createContext, Fragment, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { LANGUAGE_STORAGE_KEY, loadMessages, localeDetails, type LocaleCode, type LocalePreference } from './locales';
 import { resolveLocaleState } from './negotiate';
-import en from './messages/en';
-import type { MessageArguments, MessageKey, MessageValue, PluralMessages, Translate } from './types';
+import type { MessageArguments, MessageCatalog, MessageKey, MessageValue, PluralMessages, Translate } from './types';
 
 type I18n = ReturnType<typeof resolveLocaleState> & {
   t: Translate;
@@ -14,6 +13,25 @@ type I18n = ReturnType<typeof resolveLocaleState> & {
 };
 
 const I18nContext = createContext<I18n | null>(null);
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const dateTimeFields = [
+  'weekday', 'year', 'month', 'day', 'dayPeriod', 'hour', 'minute', 'second',
+  'fractionalSecondDigits', 'dateStyle', 'timeStyle',
+] as const;
+
+function dateFormatter(locale: LocaleCode, options?: Intl.DateTimeFormatOptions) {
+  const key = JSON.stringify([locale, Object.entries(options ?? {}).sort(([a], [b]) => a.localeCompare(b))]);
+  const cached = dateFormatters.get(key);
+  if (cached) return cached;
+  // Match Date.prototype.toLocaleString when neither date nor time fields are specified.
+  const settings = dateTimeFields.some(field => options?.[field] !== undefined)
+    ? options
+    : { ...options, year: 'numeric', month: 'numeric', day: 'numeric',
+        hour: 'numeric', minute: 'numeric', second: 'numeric' } as const;
+  const formatter = new Intl.DateTimeFormat(locale, settings);
+  dateFormatters.set(key, formatter);
+  return formatter;
+}
 
 function readPreference() {
   try {
@@ -27,10 +45,40 @@ function systemLanguages(): readonly string[] {
   return navigator.languages?.length ? navigator.languages : [navigator.language];
 }
 
+function resolveBrowserLocale(stored: string | null, languages: readonly string[], query: string) {
+  const params = new URLSearchParams(query);
+  return resolveLocaleState({
+    stored, lang: params.get('lang'), uiLocales: params.get('ui_locales'), languages,
+  });
+}
+
+export function preloadInitialLocale() {
+  const { locale } = resolveBrowserLocale(readPreference(), systemLanguages(), location.search);
+  void loadMessages(locale).catch(() => {});
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [stored, setStored] = useState(readPreference);
   const [languages, setLanguages] = useState(systemLanguages);
   const [query, setQuery] = useState(() => location.search);
+  const [loaded, setLoaded] = useState<{ locale: LocaleCode; messages: MessageCatalog }>();
+  const [loadError, setLoadError] = useState<unknown>();
+
+  const state = useMemo(
+    () => resolveBrowserLocale(stored, languages, query),
+    [stored, languages, query],
+  );
+
+  useEffect(() => {
+    let current = true;
+    setLoadError(undefined);
+    void loadMessages(state.locale).then(messages => {
+      if (current) setLoaded({ locale: state.locale, messages });
+    }).catch(error => {
+      if (current) setLoadError(error);
+    });
+    return () => { current = false; };
+  }, [state.locale]);
 
   useEffect(() => {
     function storageChanged(event: StorageEvent) {
@@ -48,13 +96,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const context = useMemo<I18n>(() => {
-    const params = new URLSearchParams(query);
-    const state = resolveLocaleState({
-      stored, lang: params.get('lang'), uiLocales: params.get('ui_locales'), languages,
-    });
-    const { locale } = state;
-    const { messages } = localeDetails(locale);
+  const context = useMemo<I18n | null>(() => {
+    if (!loaded) return null;
+    const { locale, messages } = loaded;
     const pluralRules = new Intl.PluralRules(locale);
     const render = (key: MessageKey, parameters?: Record<string, MessageValue>) =>
       messages[key].replace(/{{(\w+)}}/g, (placeholder, name) => String(parameters?.[name] ?? placeholder));
@@ -66,13 +110,17 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
     return {
       ...state,
+      locale,
       t,
       formatRich: (key, ...[parameters]) => formatRich(key, parameters),
       formatError(error) {
         const key = error instanceof Error ? `error.${error.message}` : '';
-        return Object.hasOwn(en, key) ? render(key as MessageKey) : t('error.server_error');
+        return Object.hasOwn(messages, key) ? render(key as MessageKey) : t('error.server_error');
       },
-      formatDateTime: (value, options) => new Date(value).toLocaleString(locale, options),
+      formatDateTime(value, options) {
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? date.toString() : dateFormatter(locale, options).format(date);
+      },
       formatPlural: (count, keys) => render(keys[pluralRules.select(count)] ?? keys.other, { count }),
       setPreference(preference) {
         try {
@@ -83,14 +131,18 @@ export function I18nProvider({ children }: { children: ReactNode }) {
         setStored(preference);
       },
     };
-  }, [stored, languages, query]);
+  }, [loaded, state]);
 
-  useEffect(() => {
-    const details = localeDetails(context.locale);
+  const locale = context?.locale;
+  useLayoutEffect(() => {
+    if (!locale) return;
+    const details = localeDetails(locale);
     document.documentElement.lang = details.htmlLang;
     document.documentElement.dir = details.dir;
-  }, [context.locale]);
+  }, [locale]);
 
+  if (loadError && !loaded) throw loadError;
+  if (!context) return null;
   return <I18nContext.Provider value={context}>{children}</I18nContext.Provider>;
 }
 

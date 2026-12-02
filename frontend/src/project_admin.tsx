@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { ModalDialog } from './dialog';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from './i18n/context';
 import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
 import * as Label from '@radix-ui/react-label';
@@ -19,10 +20,9 @@ import {
   Form,
   Icon,
   type IconName,
-  init,
 
-  ModalDialog,
   SegmentedControl,
+  shouldRefreshAfterWrite,
   SelectField,
   StatusBadge,
   Topbar,
@@ -39,7 +39,7 @@ type Grant = { client_id: string; user_id: string };
 type Group = { id: string; name: string; member_ids: string[] };
 type GroupGrant = { client_id: string; group_id: string };
 type AccessSource = Grant & { group_id: string | null };
-type Details = DeliverySession & {
+export type Details = DeliverySession & {
   current_account_id: string;
   applications: Application[];
   clients: Application[];
@@ -91,7 +91,7 @@ function inviteTone(status: InviteStatus): BadgeTone {
   }
 }
 
-export default function ProjectAdmin() {
+export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: Promise<Details> }) {
   const { t, formatDateTime, formatError, formatPlural } = useI18n();
   const [details, setDetails] = useState<Details>();
   const [error, setError] = useState<unknown>();
@@ -132,7 +132,69 @@ export default function ProjectAdmin() {
   const project = details?.project;
   const listing = details;
   const credential = delivery?.credential;
-  const activeAdminCount = details?.members.filter(member => member.role === 'admin' && !member.disabled).length;
+  const {
+    memberById, groupById, groupsByMemberId, membersByGroupId, memberIdsByGroupId, disabledEmails,
+    applicationById, applicationsByGroupId, directGrantsByClient, groupGrantsByClient, accessByClientUser, activeAdminCount,
+  } = useMemo(() => {
+    const memberById = new Map<string, Member>();
+    const groupById = new Map<string, Group>();
+    const groupsByMemberId = new Map<string, Group[]>();
+    const membersByGroupId = new Map<string, Member[]>();
+    const memberIdsByGroupId = new Map<string, Set<string>>();
+    const disabledEmails = new Set<string>();
+    const applicationById = new Map<string, Application>();
+    const applicationsByGroupId = new Map<string, string[]>();
+    const directGrantsByClient = new Map<string, Set<string>>();
+    const groupGrantsByClient = new Map<string, Set<string>>();
+    const accessByClientUser = new Map<string, Map<string, AccessSource[]>>();
+    let activeAdminCount = 0;
+
+    for (const group of details?.groups ?? []) {
+      groupById.set(group.id, group);
+      memberIdsByGroupId.set(group.id, new Set(group.member_ids));
+      membersByGroupId.set(group.id, []);
+      applicationsByGroupId.set(group.id, []);
+      for (const id of group.member_ids) {
+        const groups = groupsByMemberId.get(id);
+        if (groups) groups.push(group);
+        else groupsByMemberId.set(id, [group]);
+      }
+    }
+    for (const member of details?.members ?? []) {
+      memberById.set(member.id, member);
+      if (member.disabled) disabledEmails.add(member.email);
+      else if (member.role === 'admin') activeAdminCount++;
+      for (const group of groupsByMemberId.get(member.id) ?? []) membersByGroupId.get(group.id)?.push(member);
+    }
+    for (const application of details?.applications ?? []) applicationById.set(application.id, application);
+    for (const { client_id, user_id } of details?.grants ?? []) {
+      const users = directGrantsByClient.get(client_id);
+      if (users) users.add(user_id);
+      else directGrantsByClient.set(client_id, new Set([user_id]));
+    }
+    for (const { client_id, group_id } of details?.group_grants ?? []) {
+      const groups = groupGrantsByClient.get(client_id);
+      if (groups) groups.add(group_id);
+      else groupGrantsByClient.set(client_id, new Set([group_id]));
+    }
+    for (const application of details?.clients ?? []) {
+      for (const id of groupGrantsByClient.get(application.id) ?? []) applicationsByGroupId.get(id)?.push(application.name);
+    }
+    for (const source of details?.access ?? []) {
+      let users = accessByClientUser.get(source.client_id);
+      if (!users) {
+        users = new Map();
+        accessByClientUser.set(source.client_id, users);
+      }
+      const sources = users.get(source.user_id);
+      if (sources) sources.push(source);
+      else users.set(source.user_id, [source]);
+    }
+    return {
+      memberById, groupById, groupsByMemberId, membersByGroupId, memberIdsByGroupId, disabledEmails,
+      applicationById, applicationsByGroupId, directGrantsByClient, groupGrantsByClient, accessByClientUser, activeAdminCount,
+    };
+  }, [details]);
 
   function loseAccess() {
     workspaceVersion.current++;
@@ -141,11 +203,11 @@ export default function ProjectAdmin() {
     setAccessLost(true);
   }
 
-  async function load(notice?: ApiError) {
+  async function load(notice?: ApiError, initial?: Promise<Details>) {
     const version = ++workspaceVersion.current;
     const isCurrent = () => version === workspaceVersion.current;
     try {
-      const result = await api<Details>(path + '/workspace', undefined, { isCurrent });
+      const result = await (initial ?? api<Details>(path + '/workspace', undefined, { isCurrent }));
       if (!isCurrent()) return;
       if (loadedSession.current && loadedSession.current !== result.current_session_id) {
         loseAccess();
@@ -172,16 +234,27 @@ export default function ProjectAdmin() {
         setReauthenticated(false);
       } else if (loadedSession.current) loseAccess();
     };
-    const refresh = () => { if (loadedSession.current && !document.hidden) void load(); };
+    let lastFocus = -Infinity;
+    let pending: Promise<void> | undefined;
+    const refresh = () => {
+      if (!loadedSession.current || document.hidden || pending || performance.now() - lastFocus < 150) return;
+      lastFocus = performance.now();
+      const request = load();
+      pending = request;
+      void request.finally(() => { if (pending === request) pending = undefined; });
+    };
+    const resetFocus = () => { lastFocus = -Infinity; pending = undefined; };
     window.addEventListener('signstead-auth', auth);
     window.addEventListener('focus', refresh);
-    void init(base + '/csrf').then(() => load()).catch(setError);
+    window.addEventListener('blur', resetFocus);
+    void load(undefined, initialWorkspace);
     return () => {
       workspaceVersion.current++;
       window.removeEventListener('signstead-auth', auth);
       window.removeEventListener('focus', refresh);
+      window.removeEventListener('blur', resetFocus);
     };
-  }, []);
+  }, [initialWorkspace]);
 
   function closeDelivery() {
     deliveryInProgress.current = undefined;
@@ -198,12 +271,14 @@ export default function ProjectAdmin() {
     try {
       const result = await api<T>(path + action, body, { method, deliverySession: details?.current_session_id });
       setReauthenticated(false);
-      return result;
-    } finally {
       // A self-demotion invalidates this session and navigates to the account page.
       if (!(action === '/member/role' && (body as { id: string }).id === details?.current_account_id)) {
         void load();
       }
+      return result;
+    } catch (err) {
+      if (shouldRefreshAfterWrite(err)) void load();
+      throw err;
     }
   }
 
@@ -247,6 +322,8 @@ export default function ProjectAdmin() {
       closeDelivery();
       if (err instanceof ApiError && ['invite_status_changed', 'secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
         void load(err);
+      } else if (shouldRefreshAfterWrite(err)) {
+        void load();
       }
       throw err;
     }
@@ -413,9 +490,7 @@ export default function ProjectAdmin() {
                       {details.members.map(member => {
                         const self = member.id === details.current_account_id;
                         const lastAdmin = member.role === 'admin' && !member.disabled && activeAdminCount === 1;
-                        const memberGroups = details.groups.filter(g =>
-                          g.member_ids.includes(member.id),
-                        );
+                        const memberGroups = groupsByMemberId.get(member.id) ?? [];
                         const isRecovering =
                           memberAction?.id === member.id && memberAction.kind === 'recover';
                         const isStatusEditing =
@@ -614,9 +689,7 @@ export default function ProjectAdmin() {
                           project.state === 'active' &&
                           !['bootstrap', 'emergency'].includes(invite.purpose) &&
                           ['pending', 'expired', 'revoked'].includes(invite.status) &&
-                          !details.members.some(
-                            member => member.email === invite.email && member.disabled,
-                          );
+                          !disabledEmails.has(invite.email);
                         const isResending = inviteResendId === invite.id;
                         return (
                           <li
@@ -880,19 +953,10 @@ export default function ProjectAdmin() {
               ) : (
                 details.groups.map(group => {
                   const groupPath = '/groups/' + group.id;
-                  const groupMembers = details.members.filter(m =>
-                    group.member_ids.includes(m.id),
-                  );
-                  const available = details.members.filter(
-                    m => !group.member_ids.includes(m.id),
-                  );
-                  const assignedApps = details.clients
-                    .filter(c =>
-                      details.group_grants.some(
-                        gg => gg.group_id === group.id && gg.client_id === c.id,
-                      ),
-                    )
-                    .map(c => c.name);
+                  const groupMembers = membersByGroupId.get(group.id) ?? [];
+                  const assignedMembers = memberIdsByGroupId.get(group.id);
+                  const available = details.members.filter(member => !assignedMembers?.has(member.id));
+                  const assignedApps = applicationsByGroupId.get(group.id) ?? [];
 
                   return (
                     <section className="card" aria-label={group.name} key={group.id}>
@@ -1082,10 +1146,11 @@ export default function ProjectAdmin() {
                 const client = application;
                 const websiteConnections = client.connections.filter(connection => connection.kind === 'website');
                 const resourceConnections = client.connections.filter(connection => connection.kind === 'resource');
-                const directGrants = details.grants.filter(g => g.client_id === client.id);
-                const groupGrants = details.group_grants.filter(g => g.client_id === client.id);
-                const unassignedGroups = details.groups.filter(group => !groupGrants.some(grant => grant.group_id === group.id));
-                const unassignedMembers = details.members.filter(member => !directGrants.some(grant => grant.user_id === member.id));
+                const directGrants = directGrantsByClient.get(client.id);
+                const groupGrants = groupGrantsByClient.get(client.id);
+                const accessByUser = accessByClientUser.get(client.id);
+                const unassignedGroups = details.groups.filter(group => !groupGrants?.has(group.id));
+                const unassignedMembers = details.members.filter(member => !directGrants?.has(member.id));
                 return (
                   <section className="card" key={application.id} aria-label={application.name}>
                     <ApplicationHeader name={application.name} enabled={application.enabled}
@@ -1113,20 +1178,20 @@ export default function ProjectAdmin() {
                           <h3 style={{ fontSize: 'var(--text-body)' }}>
                             {t('groupAssignments')}
                           </h3>
-                          {groupGrants.length === 0 ? (
+                          {!groupGrants?.size ? (
                             <p className="field-help">
                               {t('noGroupsAssigned')}
                             </p>
                           ) : (
                             <ul className="item-list item-list-bordered">
-                              {groupGrants.map(grant => (
+                              {[...groupGrants].map(groupId => (
                                 <li
                                   className="item-row item-row-compact"
-                                  key={grant.group_id}
+                                  key={groupId}
                                 >
                                   <span>
                                     {
-                                      details.groups.find(g => g.id === grant.group_id)
+                                      groupById.get(groupId)
                                         ?.name
                                     }
                                   </span>
@@ -1138,7 +1203,7 @@ export default function ProjectAdmin() {
                                       submit={t('removeGroupAccess')}
                                       action={() =>
                                         changeProject(
-                                          '/groups/' + grant.group_id + '/grant',
+                                          '/groups/' + groupId + '/grant',
                                           { client_id: client.id, allow: false },
                                         )
                                       }
@@ -1181,20 +1246,20 @@ export default function ProjectAdmin() {
                           <h3 style={{ fontSize: 'var(--text-body)' }}>
                             {t('directMemberAccess')}
                           </h3>
-                          {directGrants.length === 0 ? (
+                          {!directGrants?.size ? (
                             <p className="field-help">
                               {t('noDirectMemberGrants')}
                             </p>
                           ) : (
                             <ul className="item-list item-list-bordered">
-                              {directGrants.map(grant => (
+                              {[...directGrants].map(userId => (
                                 <li
                                   className="item-row item-row-compact"
-                                  key={grant.user_id}
+                                  key={userId}
                                 >
                                   <span style={{ fontSize: 'var(--text-sm)' }}>
                                     {
-                                      details.members.find(m => m.id === grant.user_id)
+                                      memberById.get(userId)
                                         ?.email
                                     }
                                   </span>
@@ -1205,7 +1270,7 @@ export default function ProjectAdmin() {
                                       className="form-inline-action"
                                       submit={t('removeAccess')}
                                       action={() =>
-                                        changeProject('/grant', { ...grant, allow: false })
+                                        changeProject('/grant', { client_id: client.id, user_id: userId, allow: false })
                                       }
                                     />
                                   )}
@@ -1245,7 +1310,7 @@ export default function ProjectAdmin() {
 
                       {/* Effective Configured Access */}
                       {(details.groups.length > 0 ||
-                        details.access.some(s => s.client_id === client.id)) && (
+                        accessByUser) && (
                         <div>
                           <h3
                             style={{
@@ -1258,16 +1323,14 @@ export default function ProjectAdmin() {
                           </h3>
                           <div className="tag-list">
                             {details.members.map(member => {
-                              const sources = details.access.filter(
-                                s => s.client_id === client.id && s.user_id === member.id,
-                              );
-                              if (!sources.length) return null;
+                              const sources = accessByUser?.get(member.id);
+                              if (!sources) return null;
                               const sourceText = sources
                                 .map(s =>
                                   s.group_id
                                     ? t('group') +
                                       ' ' +
-                                      details.groups.find(g => g.id === s.group_id)?.name
+                                      groupById.get(s.group_id)?.name
                                     : t('direct'),
                                 )
                                 .join(' · ');
@@ -1366,11 +1429,11 @@ export default function ProjectAdmin() {
               {details.resources.map(resource => {
                 const active = project.state === 'active';
                 return <ResourceCard key={resource.id} resource={resource} issuer={project.issuer} active={active}
-                  members={details.members} groups={details.groups} change={changeProject}
+                  memberById={memberById} groupById={groupById} change={changeProject}
                   changeSecret={(name, body) => changeSecret(project, name, body)}
                   addClient={() => setAppDialog({ kind: 'add', resourceId: resource.id })}
                   editClient={id => {
-                    const application = details.applications.find(client => client.id === id);
+                    const application = applicationById.get(id);
                     if (application) setAppDialog({ kind: 'edit', application });
                   }}
                   actions={active && <div className="btn-group">
