@@ -2,7 +2,7 @@ import {instanceNavigation,loginProjectAdmin,openInstanceProject,projectNavigati
 import { expect } from '@playwright/test';
 import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
 
-const deviceOptions={protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',
+const deviceOptions={protocol:'ctap2',ctap2Version:'ctap2_1',transport:'usb',
   hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true};
 const probe='/.well-known/signstead-domain-verify';
 
@@ -17,6 +17,10 @@ async function signInPassword(page, origin, email, password) {
 
 async function add(page,name) {
   await page.getByLabel('New passkey name').fill(name);
+  await addAndExpect(page,name);
+}
+
+async function addAndExpect(page,name) {
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
   await expect(page.getByText(name,{exact:true})).toBeVisible({timeout:12000});
 }
@@ -73,7 +77,10 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     const device=await addDevice(cdp);
     await signInPassword(page,primary,email,memberPassword);
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await add(page,'Primary laptop');
+    const nameField=page.getByLabel('New passkey name',{exact:true});
+    await expect(nameField).toHaveAccessibleDescription(/Leave blank/);
+    await expect(nameField).toHaveValue('');
+    await addAndExpect(page,'Security key');
     const first=(await cdp.send('WebAuthn.getCredentials',{authenticatorId:device})).credentials[0];
     expect(first).toMatchObject({rpId:new URL(primary).hostname,isResidentCredential:true});
     const portablePage=await context.newPage();
@@ -81,7 +88,8 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await portableCdp.send('WebAuthn.enable');
     const portableDevice=await addDevice(portableCdp);
     await portablePage.goto(primary+'/account/security');
-    await add(portablePage,'Primary portable');
+    await expect(portablePage.getByLabel('New passkey name',{exact:true})).toHaveValue('');
+    await addAndExpect(portablePage,'Security key 2');
     const second=(await portableCdp.send('WebAuthn.getCredentials',{authenticatorId:portableDevice})).credentials[0];
     await portablePage.close();
     await page.reload();
@@ -89,7 +97,7 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     expect(second.credentialId).not.toBe(first.credentialId);
 
     ageRecords("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE user_id IN (SELECT id FROM project_users WHERE project_id=(SELECT id FROM projects WHERE name='Personal') AND role='member')");
-    const portable=page.getByRole('listitem').filter({has:page.getByText('Primary portable',{exact:true})});
+    const portable=page.getByRole('listitem').filter({has:page.getByText('Security key 2',{exact:true})});
     await portable.getByRole('button',{name:'Rename',exact:true}).click();
     await portable.getByLabel('Passkey name').fill('Primary spare');
     await portable.getByRole('button',{name:'Rename passkey'}).click();
@@ -165,7 +173,7 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await page.getByRole('button',{name:'Reset password',exact:true}).click();
     await expect(page).toHaveURL(primary+'/account');
     await page.getByRole('link',{name:'Account security',exact:true}).click();
-    await expect(page.getByText('Primary laptop',{exact:true})).toBeVisible();
+    await expect(page.getByText('Security key',{exact:true})).toBeVisible();
     await page.goto(ordinary);
     await expect(page.getByRole('alert')).toContainText('already used');
 

@@ -430,6 +430,8 @@ export function AccountSecurity({ base }: { base: string }) {
                     name="new-passkey-name"
                     label={t('newPasskeyName')}
                     placeholder={t('eGWorkLaptopTouchIDYubiKey')}
+                    help={t('newPasskeyNameHelp')}
+                    required={false}
                     maxLength={100}
                   />
                 </Form>

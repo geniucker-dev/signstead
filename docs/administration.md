@@ -76,7 +76,7 @@ Upgrading through migration 0026 retains each OAuth client and resource ID, exis
 
 Members can open **Account security** from the project portal (`https://id.example1.com`). Console users can open it from the console navigation (`https://admin.example.org`).
 
-Sign in or confirm your identity before adding, naming, or removing your passkeys. A passkey belongs to the exact HTTPS sign-in host. The browser can select a passkey directly or use the email entered at that host. Password sign-in remains available. Passkey enrollment needs a secure browser context with the standard WebAuthn JSON APIs.
+Sign in or confirm your identity before adding, renaming, or removing your passkeys. When adding a passkey, you can leave the name blank. Signstead names it based on your authenticator or device and adds a number when the name is already in use. You can rename it later. A passkey belongs to the exact HTTPS sign-in host. The browser can select a passkey directly or use the email entered at that host. Password sign-in remains available. Passkey enrollment needs a secure browser context with the standard WebAuthn JSON APIs.
 
 **Account security** lists your active Signstead sessions for that console or project, marks the current session, and shows when each session was last active and when it expires. You can sign out one session at a time. Ending a project session also invalidates its website authorization codes and access tokens.
 

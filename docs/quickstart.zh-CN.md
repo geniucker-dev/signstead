@@ -99,4 +99,6 @@ docker compose exec signstead signstead bootstrap-token
 
 实例操作请访问 `https://admin.example.org`，项目管理请访问 `https://id.example1.com/admin`。成员打开 `https://id.example1.com` 可查看账号资料、打开已配置入口地址的获准应用，并管理已保存的授权。
 
+注册通行密钥时，打开**账号安全**并选择**添加通行密钥**。名称可以留空，由 Signstead 根据认证器或设备自动命名，之后可随时重命名。
+
 接入 API 或 MCP 时，先在 **API 资源**中登记受保护的端点，再在**应用**中登记客户端并授予资源权限。从旧版本升级时，0026 迁移会保留原 ID 和现有连接。参阅[预注册 MCP 访问](integrations.zh-CN.md#预注册-mcp-访问)。

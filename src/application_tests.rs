@@ -2077,6 +2077,7 @@ async fn oauth_test_project(db: &PgPool) -> (Browser, Uuid, Uuid) {
     }));
     let browser = Browser {
         router: project_admin::router()
+            .merge(passkeys::router("/api/project"))
             .merge(oidc::router())
             .merge(mcp::router())
             .route_layer(middleware::from_fn_with_state(
@@ -2090,6 +2091,187 @@ async fn oauth_test_project(db: &PgPool) -> (Browser, Uuid, Uuid) {
         delivery_session: Some(session),
     };
     (browser, project, member)
+}
+
+fn unattested_registration(options: &Value, id: Uuid, aaguid: Uuid, transports: &[&str]) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_cbor_2::Value as Cbor;
+    use sha2::{Digest, Sha256};
+
+    // ES256 COSE key using the standard P-256 generator point.
+    let key = Cbor::Map(
+        [
+            (Cbor::Integer(1), Cbor::Integer(2)),
+            (Cbor::Integer(3), Cbor::Integer(-7)),
+            (Cbor::Integer(-1), Cbor::Integer(1)),
+            (
+                Cbor::Integer(-2),
+                Cbor::Bytes(
+                    STANDARD
+                        .decode("axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY=")
+                        .unwrap(),
+                ),
+            ),
+            (
+                Cbor::Integer(-3),
+                Cbor::Bytes(
+                    STANDARD
+                        .decode("T+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=")
+                        .unwrap(),
+                ),
+            ),
+        ]
+        .into(),
+    );
+    let mut data = Sha256::digest(LOGIN).to_vec();
+    data.extend_from_slice(&[0x45, 0, 0, 0, 0]); // AT, UV, UP and zero sign count.
+    data.extend_from_slice(aaguid.as_bytes());
+    data.extend_from_slice(&16_u16.to_be_bytes());
+    data.extend_from_slice(id.as_bytes());
+    data.extend(serde_cbor_2::to_vec(&key).unwrap());
+    let object = Cbor::Map(
+        [
+            (Cbor::Text("authData".into()), Cbor::Bytes(data)),
+            (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
+            (Cbor::Text("attStmt".into()), Cbor::Map(Default::default())),
+        ]
+        .into(),
+    );
+    let client_data = json!({
+        "type":"webauthn.create",
+        "origin":format!("https://{LOGIN}"),
+        "challenge":options["challenge"],
+    });
+    json!({
+        "id":URL_SAFE_NO_PAD.encode(id.as_bytes()),
+        "rawId":URL_SAFE_NO_PAD.encode(id.as_bytes()),
+        "type":"public-key",
+        "response":{
+            "attestationObject":URL_SAFE_NO_PAD.encode(serde_cbor_2::to_vec(&object).unwrap()),
+            "clientDataJSON":URL_SAFE_NO_PAD.encode(client_data.to_string()),
+            "transports":transports,
+        },
+    })
+}
+
+#[tokio::test]
+async fn passkey_registration_assigns_unique_defaults_and_consumes_invalid_names() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, user) = oauth_test_project(&db).await;
+    let context = json!({"account_id":user,"current_session_id":browser.delivery_session.unwrap()});
+    let registration = |name: Option<&str>, aaguid, transports: &'static [&str]| {
+        let mut input = context.clone();
+        let name = name.map(str::to_owned);
+        let browser = &browser;
+        async move {
+            let start = json(
+                browser
+                    .json(
+                        Method::POST,
+                        "/api/project/passkeys/register/start",
+                        input.clone(),
+                        "",
+                    )
+                    .await,
+                StatusCode::OK,
+            )
+            .await;
+            input["id"] = start["id"].clone();
+            input["credential"] =
+                unattested_registration(&start["publicKey"], Uuid::new_v4(), aaguid, transports);
+            if let Some(name) = name {
+                input["name"] = json!(name);
+            }
+            input
+        }
+    };
+    let finish = |input| {
+        browser.json(
+            Method::POST,
+            "/api/project/passkeys/register/finish",
+            input,
+            "",
+        )
+    };
+    let apple = uuid::uuid!("fbfc3007-154e-4ecc-8c0b-6e020557d7bd");
+    let first = registration(None, apple, &["usb"]).await;
+    let second = registration(Some("   "), apple, &["usb"]).await;
+    let (first, second) = tokio::join!(finish(first), finish(second));
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    assert_eq!(second.status(), StatusCode::NO_CONTENT);
+    let third = registration(None, apple, &[]).await;
+    assert_eq!(finish(third).await.status(), StatusCode::NO_CONTENT);
+    let custom = registration(Some(" Work laptop "), apple, &[]).await;
+    assert_eq!(finish(custom).await.status(), StatusCode::NO_CONTENT);
+    for invalid in [
+        &"x".repeat(101),
+        &" ".repeat(101),
+        &format!("{} ", "x".repeat(100)),
+        "Work\tkey",
+        "\t",
+        "Work\n",
+    ] {
+        let mut input = registration(Some(invalid), Uuid::nil(), &[]).await;
+        assert_eq!(
+            json(finish(input.clone()).await, StatusCode::BAD_REQUEST).await["error"],
+            "invalid_name"
+        );
+        input["name"] = json!("Valid name");
+        assert_eq!(
+            json(finish(input).await, StatusCode::BAD_REQUEST).await["error"],
+            "passkey_invalid"
+        );
+    }
+    let keys: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,name FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3 ORDER BY name COLLATE \"C\"",
+    )
+    .bind(project)
+    .bind(LOGIN)
+    .bind(user)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        keys.iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Apple Passwords",
+            "Apple Passwords 2",
+            "Apple Passwords 3",
+            "Work laptop"
+        ]
+    );
+    let mut rename = context;
+    rename["id"] = json!(keys[2].0);
+    rename["name"] = json!("   ");
+    let change = "/api/project/passkeys/change";
+    assert_eq!(
+        json(
+            browser.json(Method::POST, change, rename.clone(), "").await,
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"],
+        "invalid_name"
+    );
+    rename["name"] = json!(" Spares ");
+    assert_eq!(
+        browser
+            .json(Method::POST, change, rename, "")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let renamed: String = sqlx::query_scalar("SELECT name FROM passkeys WHERE id=$1")
+        .bind(keys[2].0)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(renamed, "Spares");
+    drop_test_schema(control, db, schema).await;
 }
 
 #[tokio::test]

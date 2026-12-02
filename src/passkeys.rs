@@ -12,6 +12,7 @@ use webauthn_rs::prelude::*;
 use account_security::{SessionContext, check_session};
 
 const MAX_KEYS: usize = 8;
+const MAX_NAME_LENGTH: usize = 100;
 
 pub fn router(prefix: &str) -> Router<App> {
     let routes = Router::new()
@@ -342,16 +343,173 @@ struct Registration {
     #[serde(flatten)]
     context: SessionContext,
     id: String,
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
     credential: RegisterPublicKeyCredential,
 }
 
 fn name(raw: &str) -> Result<&str> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.chars().count() > 100 || raw.chars().any(char::is_control) {
+    registration_name(Some(raw))?.ok_or_else(|| Error::bad("invalid_name"))
+}
+
+fn registration_name(raw: Option<&str>) -> Result<Option<&str>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.chars().count() > MAX_NAME_LENGTH || raw.chars().any(char::is_control) {
         return Err(Error::bad("invalid_name"));
     }
-    Ok(raw)
+    let label = raw.trim();
+    Ok((!label.is_empty()).then_some(label))
+}
+
+fn attestation_aaguid(object: &[u8]) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Attestation<'a> {
+        #[serde(rename = "authData", borrow)]
+        auth_data: &'a [u8],
+    }
+
+    let data = serde_cbor_2::from_slice::<Attestation<'_>>(object)
+        .ok()?
+        .auth_data;
+    // The AT flag marks attested credential data after the RP hash, flags and counter.
+    if data.get(32)? & 0x40 == 0 {
+        return None;
+    }
+    Uuid::from_slice(data.get(37..53)?).ok()
+}
+
+fn authenticator_name(id: Uuid) -> Option<&'static str> {
+    // https://github.com/passkeydeveloper/passkey-authenticator-aaguids
+    use uuid::uuid;
+    const PROVIDERS: &[(Uuid, &str)] = &[
+        (
+            uuid!("fbfc3007-154e-4ecc-8c0b-6e020557d7bd"),
+            "Apple Passwords",
+        ),
+        (
+            uuid!("dd4ec289-e01d-41c9-bb89-70fa845d4bf2"),
+            "iCloud Keychain (Managed)",
+        ),
+        (
+            uuid!("ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4"),
+            "Google Password Manager",
+        ),
+        (
+            uuid!("9ddd1817-af5a-4672-a2b9-3e3dd95000a9"),
+            "Windows Hello",
+        ),
+        (
+            uuid!("08987058-cadc-4b81-b6e1-30de50dcbe96"),
+            "Windows Hello",
+        ),
+        (
+            uuid!("6028b017-b1d4-4c02-b4b3-afcdafc96bb2"),
+            "Windows Hello",
+        ),
+        (uuid!("bada5566-a7aa-401f-bd96-45619a55120d"), "1Password"),
+        (uuid!("d548826e-79b4-db40-a3d8-11116f7e8349"), "Bitwarden"),
+        (uuid!("50726f74-6f6e-5061-7373-50726f746f6e"), "Proton Pass"),
+        (uuid!("531126d6-e717-415c-9320-3d9aa6981239"), "Dashlane"),
+        (
+            uuid!("53414d53-554e-4700-0000-000000000000"),
+            "Samsung Pass",
+        ),
+        (
+            uuid!("adce0002-35bc-c60a-648b-0b25f1f05503"),
+            "Chrome on macOS",
+        ),
+        (uuid!("fdb141b2-5d84-443e-8a35-4698c205a502"), "KeePassXC"),
+    ];
+    PROVIDERS
+        .iter()
+        .find_map(|&(aaguid, label)| (aaguid == id).then_some(label))
+}
+
+fn transport_name(transports: &[impl AsRef<str>]) -> Option<&'static str> {
+    if transports.is_empty() {
+        None
+    } else if transports
+        .iter()
+        .all(|transport| matches!(transport.as_ref(), "usb" | "nfc" | "ble"))
+    {
+        Some("Security key")
+    } else if transports
+        .iter()
+        .all(|transport| transport.as_ref() == "hybrid")
+    {
+        Some("Mobile passkey")
+    } else {
+        None
+    }
+}
+
+fn device_name(headers: &HeaderMap) -> String {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let platform_hint = headers
+        .get("sec-ch-ua-platform")
+        .and_then(|value| value.to_str().ok());
+    // Mobile platforms must take precedence over the desktop tokens in their user agents.
+    let platform = match platform_hint {
+        Some("\"macOS\"") => Some("macOS"),
+        Some("\"Windows\"") => Some("Windows"),
+        Some("\"Linux\"") => Some("Linux"),
+        Some("\"iPhone\"") => Some("iPhone"),
+        Some("\"iPad\"") => Some("iPad"),
+        Some("\"Android\"") => Some("Android"),
+        _ if ua.contains("iPad") => Some("iPad"),
+        _ if ua.contains("iPhone") => Some("iPhone"),
+        _ if ua.contains("Android") => Some("Android"),
+        _ if ua.contains("Macintosh") || ua.contains("Mac OS X") => Some("macOS"),
+        _ if ua.contains("Windows") => Some("Windows"),
+        _ if ua.contains("Linux") && !ua.contains("CrOS") => Some("Linux"),
+        _ => None,
+    };
+    let browser = [
+        ("Edge", &["Edg/", "EdgiOS/", "EdgA/", "Edge/"][..]),
+        ("Firefox", &["Firefox/", "FxiOS/"]),
+        ("Chrome", &["Chrome/", "CriOS/"]),
+        ("Safari", &["Safari/"]),
+    ]
+    .into_iter()
+    .find(|(_, tokens)| tokens.iter().any(|token| ua.contains(token)))
+    .map(|(browser, _)| browser);
+    match (browser, platform) {
+        (Some(browser), Some(platform)) => format!("{browser} ({platform})"),
+        (Some(label), None) | (None, Some(label)) => format!("{label} passkey"),
+        (None, None) => "Passkey".into(),
+    }
+}
+
+fn default_name(credential: &RegisterPublicKeyCredential, headers: &HeaderMap) -> String {
+    // Use this only after successful WebAuthn registration. Authenticator and
+    // browser metadata are display hints and do not establish device identity.
+    attestation_aaguid(&credential.response.attestation_object)
+        .and_then(authenticator_name)
+        .or_else(|| {
+            credential
+                .response
+                .transports
+                .as_deref()
+                .and_then(transport_name)
+        })
+        .map_or_else(|| device_name(headers), str::to_owned)
+}
+
+fn available_name(base: &str, existing: &[String]) -> String {
+    let mut candidate = base.to_owned();
+    let mut number = 2;
+    while existing.contains(&candidate) {
+        let suffix = format!(" {number}");
+        let prefix: String = base.chars().take(MAX_NAME_LENGTH - suffix.len()).collect();
+        candidate = prefix + &suffix;
+        number += 1;
+    }
+    candidate
 }
 
 async fn register_finish(
@@ -368,15 +526,20 @@ async fn register_finish(
     if pending.user_id != Some(user) {
         return refuse(tx, invalid()).await;
     }
-    let label = match name(&input.name) {
+    let label = match registration_name(input.name.as_deref()) {
         Ok(label) => label,
         Err(error) => return refuse(tx, error).await,
     };
-    if keys(&mut tx, scope.id(), scope.rp(&app)?, user)
-        .await?
-        .len()
-        >= MAX_KEYS
-    {
+    // Scope::lock serializes registration and renaming within this scope.
+    let rp = scope.rp(&app)?;
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3")
+            .bind(scope.id())
+            .bind(rp)
+            .bind(user)
+            .fetch_all(&mut *tx)
+            .await?;
+    if existing.len() >= MAX_KEYS {
         return refuse(tx, Error::bad("passkey_limit")).await;
     }
     let state: PasskeyRegistration = serde_json::from_value(pending.state).map_err(json_error)?;
@@ -387,6 +550,10 @@ async fn register_finish(
         Ok(key) => key,
         Err(_) => return refuse(tx, invalid()).await,
     };
+    let label = label.map_or_else(
+        || available_name(&default_name(&input.credential, &headers), &existing),
+        str::to_owned,
+    );
     let id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO passkeys (id,project_id,user_id,rp,credential_id,credential,name)
@@ -395,7 +562,7 @@ async fn register_finish(
     .bind(id)
     .bind(scope.project())
     .bind(user)
-    .bind(scope.rp(&app)?)
+    .bind(rp)
     .bind(key.cred_id().as_slice())
     .bind(Stored(&key))
     .bind(label)
@@ -819,4 +986,167 @@ pub(crate) async fn invalidate(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_cbor_2::Value as Cbor;
+
+    #[test]
+    fn extracts_aaguid_from_attested_credential_data() {
+        let object = |data: Vec<u8>| {
+            serde_cbor_2::to_vec(&Cbor::Map(
+                [(Cbor::Text("authData".into()), Cbor::Bytes(data))].into(),
+            ))
+            .unwrap()
+        };
+        let id = uuid::uuid!("fbfc3007-154e-4ecc-8c0b-6e020557d7bd");
+        let mut data = vec![0; 37];
+        data.extend_from_slice(id.as_bytes());
+        assert_eq!(attestation_aaguid(&object(data.clone())), None);
+        data[32] = 0x40;
+        assert_eq!(attestation_aaguid(&object(data.clone())), Some(id));
+        data.pop();
+        assert_eq!(attestation_aaguid(&object(data)), None);
+        assert_eq!(attestation_aaguid(b"not CBOR"), None);
+        assert_eq!(authenticator_name(id), Some("Apple Passwords"));
+        assert_eq!(
+            authenticator_name(uuid::uuid!("dd4ec289-e01d-41c9-bb89-70fa845d4bf2")),
+            Some("iCloud Keychain (Managed)")
+        );
+        assert_eq!(
+            authenticator_name(uuid::uuid!("50726f74-6f6e-5061-7373-50726f746f6e")),
+            Some("Proton Pass")
+        );
+        assert_eq!(authenticator_name(Uuid::nil()), None);
+        assert_eq!(authenticator_name(Uuid::from_u128(u128::MAX)), None);
+    }
+
+    #[test]
+    fn transport_labels_require_exclusive_transport_types() {
+        for transports in [&["usb"][..], &["nfc", "ble"], &["usb", "nfc", "ble"]] {
+            assert_eq!(transport_name(transports), Some("Security key"));
+        }
+        assert_eq!(transport_name(&["hybrid"]), Some("Mobile passkey"));
+        for transports in [
+            &[] as &[&str],
+            &["internal"],
+            &["usb", "internal"],
+            &["usb", "hybrid"],
+            &["hybrid", "internal"],
+            &["usb", "unknown"],
+        ] {
+            assert_eq!(transport_name(transports), None, "{transports:?}");
+        }
+    }
+
+    #[test]
+    fn device_labels_only_use_recognized_platforms_and_browsers() {
+        for (hint, ua, expected) in [
+            (
+                "",
+                "Mozilla/5.0 (iPhone; like Mac OS X) Safari/605.1",
+                "Safari (iPhone)",
+            ),
+            (
+                "",
+                "Mozilla/5.0 (iPad; like Mac OS X) CriOS/131 Safari/604.1",
+                "Chrome (iPad)",
+            ),
+            (
+                "",
+                "Mozilla/5.0 (Linux; Android 10) Firefox/130",
+                "Firefox (Android)",
+            ),
+            (
+                "",
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/131 Safari/537.36 Edg/131",
+                "Edge (Windows)",
+            ),
+            (
+                "",
+                "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131 Safari/537.36",
+                "Chrome (Linux)",
+            ),
+            (
+                "\"macOS\"",
+                "Mozilla/5.0 (X11; Linux x86_64) Chrome/131",
+                "Chrome (macOS)",
+            ),
+            ("\"Linux\"", "Unrecognized browser", "Linux passkey"),
+            (
+                "\"unknown device\"",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X)",
+                "macOS passkey",
+            ),
+            ("", "Firefox/130", "Firefox passkey"),
+            (
+                "\"personal laptop\"",
+                "Unrecognized browser <script>",
+                "Passkey",
+            ),
+            ("", "", "Passkey"),
+        ] {
+            let mut headers = HeaderMap::new();
+            if !hint.is_empty() {
+                headers.insert("sec-ch-ua-platform", hint.parse().unwrap());
+            }
+            if !ua.is_empty() {
+                headers.insert(header::USER_AGENT, ua.parse().unwrap());
+            }
+            assert_eq!(device_name(&headers), expected, "{hint:?} {ua:?}");
+        }
+    }
+
+    #[test]
+    fn registration_names_trim_and_keep_renaming_validation() {
+        assert_eq!(registration_name(None).unwrap(), None);
+        assert_eq!(registration_name(Some("   ")).unwrap(), None);
+        assert_eq!(
+            registration_name(Some(" Work laptop ")).unwrap(),
+            Some("Work laptop")
+        );
+        let max = "钥".repeat(MAX_NAME_LENGTH);
+        assert_eq!(registration_name(Some(&max)).unwrap(), Some(max.as_str()));
+        for invalid in [
+            "\t",
+            "Work\n",
+            "Work\tkey",
+            &format!("{max}匙"),
+            &" ".repeat(101),
+            &format!("{} ", "x".repeat(100)),
+        ] {
+            assert!(matches!(
+                registration_name(Some(invalid)),
+                Err(Error(StatusCode::BAD_REQUEST, "invalid_name"))
+            ));
+            assert!(matches!(
+                name(invalid),
+                Err(Error(StatusCode::BAD_REQUEST, "invalid_name"))
+            ));
+        }
+        assert!(matches!(
+            name("   "),
+            Err(Error(StatusCode::BAD_REQUEST, "invalid_name"))
+        ));
+    }
+
+    #[test]
+    fn generated_names_skip_collisions_and_reserve_space_for_suffix() {
+        assert_eq!(available_name("Passkey", &[]), "Passkey");
+        assert_eq!(available_name("Passkey", &["Passkey".into()]), "Passkey 2");
+        assert_eq!(
+            available_name(
+                "Passkey",
+                &["Passkey 2".into(), "Passkey".into(), "Passkey 4".into()]
+            ),
+            "Passkey 3"
+        );
+        let max = "钥".repeat(MAX_NAME_LENGTH);
+        assert_eq!(
+            available_name(&max, std::slice::from_ref(&max)),
+            format!("{} 2", "钥".repeat(MAX_NAME_LENGTH - 2))
+        );
+    }
 }

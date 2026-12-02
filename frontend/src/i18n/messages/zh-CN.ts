@@ -422,6 +422,7 @@ export default defineCatalog({
   multipleRecipients: "多个收件人",
   neitherYourDisplayNameNorUsernameIsSetYetBoth: "显示名与用户名目前均未设置。两个字段可独立留空，也可随时按需填写。",
   newPasskeyName: "新通行密钥名称",
+  newPasskeyNameHelp: "选填。留空将根据密码管理器或设备自动命名，之后可随时重命名。",
   newPassword: "新密码",
   newProject: "新建项目",
   noApplicationShortcutsAvailable: "暂无应用快捷入口",

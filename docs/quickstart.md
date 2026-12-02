@@ -99,4 +99,6 @@ Each project uses the exact login hostname you configure—for example, `id.exam
 
 Use `https://admin.example.org` for instance operations and `https://id.example1.com/admin` for project administration. Members can open `https://id.example1.com` to view their account, launch assigned applications with a Launch URL, and manage saved authorizations.
 
+To register a passkey, open **Account security** and select **Add passkey**. Leave the name blank to let Signstead name it from your authenticator or device. You can rename it later.
+
 For API and MCP integrations, register the protected endpoint under **API Resources**, then register and authorize a client under **Applications**. Migration 0026 preserves IDs and existing connections when upgrading. See [Pre-registered MCP access](integrations.md#pre-registered-mcp-access).

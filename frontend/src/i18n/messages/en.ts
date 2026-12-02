@@ -420,6 +420,7 @@ const en = {
   multipleRecipients: "Multiple recipients",
   neitherYourDisplayNameNorUsernameIsSetYetBoth: "Neither your display name nor username is set yet. Both fields can stay empty or be edited independently whenever you want.",
   newPasskeyName: "New passkey name",
+  newPasskeyNameHelp: "Optional. Leave blank to name the passkey from your authenticator or device. You can rename it later.",
   newPassword: "New password",
   newProject: "New project",
   noApplicationShortcutsAvailable: "No application shortcuts available",

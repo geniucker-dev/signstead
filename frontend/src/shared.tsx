@@ -578,8 +578,9 @@ export function Field({
         onChange={onChange && (event => onChange(event.target.value))}
         placeholder={placeholder}
         readOnly={readOnly}
+        aria-describedby={help ? `${fieldId}-help` : undefined}
       />
-      {help && <p className="field-help">{help}</p>}
+      {help && <p id={`${fieldId}-help`} className="field-help">{help}</p>}
     </div>
   );
 }
