@@ -4,7 +4,9 @@
 
 ## Upgrade to unified Applications
 
-A deployment at migration 0023 can upgrade with the usual `git pull && docker compose up -d --build signstead`. Migration 0024 creates the parent application records, copies redirect URI strings verbatim, and verifies the backfill in one transaction. Existing website clients retain their IDs, credentials, and assignments. Existing MCP resources and clients retain their IDs, credentials, permissions, and connections.
+To upgrade Signstead, update `SIGNSTEAD_IMAGE` in `.env` if you pin a version or digest, then run `docker compose pull signstead && docker compose up -d signstead`. Deployments still using a Compose file that builds from source need the updated `compose.yaml` before pulling.
+
+For deployments at migration 0023, migration 0024 creates the parent application records, copies redirect URI strings verbatim, and verifies the backfill in one transaction. Existing website clients retain their IDs, credentials, and assignments. Existing MCP resources and clients retain their IDs, credentials, permissions, and connections.
 
 Migration 0025 upgrades a database at 0023 or 0024 and preserves project members, issuer, signing keys, applications, grants, and the running OIDC and MCP state. Existing members keep the member role. Retained historical audit events record the actor type and email where available. Delegated console accounts are removed, unredeemed legacy project invitations are revoked, and outstanding old member recovery links are removed. After upgrading, the instance console highlights each active project that needs its first native administrator invitation. Accept the new invitation and use `https://id.example1.com/admin` for project management.
 
@@ -75,7 +77,7 @@ bash scripts/prepare-secrets.sh write-kek-override
 
 For a customized deployment, merge the changes into your normal effective Compose files: remove `SIGNSTEAD_KEK_FILE` (or use `!reset null` in an override) and the legacy `signing_kek` secret mount, add `SIGNSTEAD_KEK_DIR=/run/signstead-kek`, and bind `./secrets/kek` there read-only. If using `secrets: !override`, retain **all** non-KEK secrets including their `source`, `target`, and other options. Keep the existing project identity, database volume, environment, network, and `.env` settings, and persist the full Compose selection before continuing.
 
-Build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available (this build has no database connection). Then, from an ordinary shell using the persistent project settings, run `check-kek-directory 1 2` **before** stopping anything; if it fails, keep the running old service up:
+Pull the configured Signstead image with `docker compose pull signstead` so `signstead key check-files` is available. Then, from an ordinary shell using the persistent project settings, run `check-kek-directory 1 2` **before** stopping anything; if it fails, keep the running old service up:
 
 ```sh
 bash scripts/prepare-secrets.sh check-kek-directory 1 2
@@ -123,7 +125,7 @@ Do not run `prepare-kek-directory`, generate a new key, restore version 1, or re
 
 Meet the host tool and private `secrets` directory prerequisites from [First v1-to-v2 switch in Compose](#first-v1-to-v2-switch-in-compose). Persist the exact existing Compose file list, order, and separator (for example `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`)—and `COMPOSE_PROJECT_NAME` if a project name was previously selected with `-p`—by editing `.env` in place without replacing other settings. Retain the original project name, existing custom secret targets, and the database volume.
 
-From a fresh ordinary shell using that persistent selection, confirm that the active project and database volume match what you recorded earlier, then build or update the local `signstead` image (`docker compose build signstead`) so `signstead key check-files` is available. Run the no-database preflight `check-kek-directory 2` using the active version (a failure leaves the existing service running), then stop this Compose project's `signstead` service; do not continue if either step fails:
+From a fresh ordinary shell using that persistent selection, confirm that the active project and database volume match what you recorded earlier, then pull the configured Signstead image with `docker compose pull signstead` so `signstead key check-files` is available. Run the no-database preflight `check-kek-directory 2` using the active version (a failure leaves the existing service running), then stop this Compose project's `signstead` service; do not continue if either step fails:
 
 ```sh
 (

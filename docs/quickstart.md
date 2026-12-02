@@ -4,7 +4,7 @@
 
 ## 1. Configure `.env` and generate secrets
 
-Compose builds Signstead from source. Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
+Compose uses the prebuilt Docker Hub image `geniucker/signstead:latest` by default. To pin a release or an exact image, set `SIGNSTEAD_IMAGE` in `.env` to a version tag such as `geniucker/signstead:0.1.0` or a digest reference such as `geniucker/signstead@sha256:<digest>`. Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
 
 Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and your project login hostname (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
 
@@ -34,8 +34,10 @@ Back up `secrets/signing_kek` offline alongside your recovery materials before s
 After initialization succeeds and the offline backup is saved, start the services:
 
 ```sh
-docker compose up -d --build
+docker compose up -d
 ```
+
+For a local build from source, run `docker build -t geniucker/signstead:local .` and set `SIGNSTEAD_IMAGE=geniucker/signstead:local` in `.env` before starting Compose.
 
 Normal starts and upgrades reuse existing secrets; do not run initial startup in parallel with first initialization. `init` accepts a complete, readable legacy layout without changing it. If the `secrets` layout is partial, or if no `secrets` directory exists but the selected PostgreSQL volume already exists, `init` stops without filling missing paths—recover the original secrets before proceeding.
 

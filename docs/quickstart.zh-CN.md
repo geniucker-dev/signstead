@@ -4,7 +4,7 @@
 
 ## 1. 配置 `.env` 并生成密钥
 
-当前 Compose 从源码构建。在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
+Compose 默认使用 Docker Hub 上的预构建镜像 `geniucker/signstead:latest`。如需固定发布版本或精确镜像，可在 `.env` 中将 `SIGNSTEAD_IMAGE` 设为版本标签（如 `geniucker/signstead:0.1.0`）或摘要引用（如 `geniucker/signstead@sha256:<digest>`）。在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
 
 先将控制台主机名（`admin.example.org`）和项目登录主机名（`id.example1.com`）的 DNS A、AAAA 或 CNAME 记录指向部署入口，确保后续可签发可用的 HTTPS 证书。
 
@@ -34,8 +34,10 @@ bash scripts/prepare-secrets.sh init
 初始化成功并完成离线备份后，再启动服务：
 
 ```sh
-docker compose up -d --build
+docker compose up -d
 ```
+
+如需从源码本地构建，运行 `docker build -t geniucker/signstead:local .`，并在启动 Compose 前于 `.env` 中设置 `SIGNSTEAD_IMAGE=geniucker/signstead:local`。
 
 正常启动和升级会直接复用现有密钥，不要将首次启动与首次初始化并行执行。`init` 会接受完整可读的旧版目录布局而不做改动；如果 `secrets` 布局不完整，或者 `secrets` 目录不存在但所选 PostgreSQL 卷已存在，`init` 会直接停止而不会补齐缺失文件——此时请先恢复原始密钥再继续。
 

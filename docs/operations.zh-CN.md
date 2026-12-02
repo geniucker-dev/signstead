@@ -4,7 +4,9 @@
 
 ## 升级到统一应用模型
 
-已应用迁移 0023 的部署可照常执行 `git pull && docker compose up -d --build signstead`。迁移 0024 在同一个事务内回填应用父记录、逐字复制原回调地址并核对数据。现有网站客户端保留 ID、凭据和准入分配。现有 MCP 资源和客户端保留 ID、凭据、权限及连接。
+升级 Signstead 时，如果已固定版本或摘要，先更新 `.env` 中的 `SIGNSTEAD_IMAGE`，再执行 `docker compose pull signstead && docker compose up -d signstead`。仍使用从源码构建的旧 Compose 配置的部署，需先更新 `compose.yaml`。
+
+对于已应用迁移 0023 的部署，迁移 0024 在同一个事务内回填应用父记录、逐字复制原回调地址并核对数据。现有网站客户端保留 ID、凭据和准入分配。现有 MCP 资源和客户端保留 ID、凭据、权限及连接。
 
 0025 可从已应用 0023 或 0024 的数据库平滑升级，保留成员账号、issuer、签名密钥、应用、授权以及 OIDC 和 MCP 运行态。已有成员保留普通成员角色。保留的历史审计事件会记录可确认的操作者类型和邮箱。旧受托控制台账号被移除，未领取的旧项目邀请被撤销，尚未使用的旧成员恢复链接被清除。升级后，实例台会标记缺少有效项目管理员的已启用项目。签发并接受新邀请后，从 `https://id.example1.com/admin` 管理该项目。
 
@@ -75,7 +77,7 @@ bash scripts/prepare-secrets.sh write-kek-override
 
 对于已定制的部署，请将变更合并到常规生效的 Compose 文件中：移除 `SIGNSTEAD_KEK_FILE`（或在覆盖文件中使用 `!reset null`）和旧版 `signing_kek` 密钥挂载，添加 `SIGNSTEAD_KEK_DIR=/run/signstead-kek`，并将 `./secrets/kek` 以只读方式绑定挂载到该路径。如果使用 `secrets: !override`，必须保留**所有**非 KEK 密钥及其 `source`、`target` 等选项。保留原有的项目名称、数据库卷、环境变量、网络和 `.env` 配置，并在继续前持久化完整的 Compose 文件选择。
 
-先构建或更新本地 `signstead` 镜像（`docker compose build signstead`），确保包含 `signstead key check-files`（此构建不连接数据库）。然后在使用持久项目配置的普通终端中，**先**运行无数据库的 `check-kek-directory 1 2`（以服务真实 UID 验证生效的 Compose 模型和密钥文件可读）；如果检查失败，保持旧服务继续运行：
+先执行 `docker compose pull signstead` 拉取配置指定的镜像，确保其中包含 `signstead key check-files`。然后在使用持久项目配置的普通终端中，**先**运行无数据库的 `check-kek-directory 1 2`（以服务真实 UID 验证生效的 Compose 模型和密钥文件可读）；如果检查失败，保持旧服务继续运行：
 
 ```sh
 bash scripts/prepare-secrets.sh check-kek-directory 1 2
@@ -123,7 +125,7 @@ docker compose run --rm --no-deps --pull never -T signstead key kek-status
 
 确认满足[Compose 首次从 v1 切换至 v2](#compose-首次从-v1-切换至-v2)中的宿主机工具与私有 `secrets` 目录前提。在 `.env` 中就地持久化原有的完整 Compose 文件列表、顺序和分隔符（例如 `COMPOSE_FILE=compose.yaml:compose.kek-dir.yaml`），如果此前通过 `-p` 指定过项目名称，同时在 `.env` 中持久化对应的 `COMPOSE_PROJECT_NAME`，保留原有项目名称、其他 `.env` 设置、自定义密钥 `target` 和数据库卷。
 
-在使用该持久配置的全新普通终端中，先核对当前项目与数据库卷就是之前记录的那一组，再构建或更新本地 `signstead` 镜像（`docker compose build signstead`）以获取 `signstead key check-files`。先运行无数据库的 `check-kek-directory 2` 预检（检查失败会保持现有服务继续运行），再停止本 Compose 项目的 `signstead` 服务；任一步骤失败都不得继续：
+在使用该持久配置的全新普通终端中，先核对当前项目与数据库卷就是之前记录的那一组，再执行 `docker compose pull signstead` 拉取配置指定的镜像，以获取 `signstead key check-files`。先运行无数据库的 `check-kek-directory 2` 预检（检查失败会保持现有服务继续运行），再停止本 Compose 项目的 `signstead` 服务；任一步骤失败都不得继续：
 
 ```sh
 (
