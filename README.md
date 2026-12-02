@@ -2,59 +2,83 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Signstead provides project-scoped sign-in for OIDC applications and OAuth authorization for API and MCP services. At `https://id.example1.com/admin`, project administrators manage OAuth clients and redirect URIs under **Applications** and protected services, scopes, and member permissions under **API Resources**. Each project has a dedicated HTTPS login domain, member directory, and signing keys.
+Signstead is a self-hosted identity and authorization service built with Rust and PostgreSQL. It runs as a single binary, requires no Redis, and issues invitation and recovery links from the console so you can deploy without an external SMTP service.
 
-The instance console handles project domains, lifecycle, initial administrator handoff, and emergency access. Project administrators sign in with their project account and manage the project on its login domain.
+- Give web and native apps project-scoped OIDC sign-in with passwords and passkeys.
+- Protect APIs and MCP tools with scoped OAuth 2.0 access and token introspection.
+- Use the console and member portal in English or Simplified Chinese.
 
-The console and member portal follow the browser language by default and support English and Simplified Chinese. Use the language menu to select a language explicitly.
+## How Signstead is organized
+
+| Plane | Address and default host port | Who uses it |
+| --- | --- | --- |
+| Instance console | `https://admin.example.org` · `127.0.0.1:8080` | Instance administrators create projects, bind and verify login domains, manage project lifecycle, and handle administrator handoff and emergency recovery. |
+| Project login | `https://id.example1.com` · `127.0.0.1:8081` | Members sign in, manage passwords, passkeys and active sessions, launch assigned apps, and disconnect authorized apps. |
+| Project administration | `https://id.example1.com/admin` · same project listener | Project administrators use the overview, register applications and API resources, assign access, manage members, invitations and groups, and review audit events. |
+
+Each project has its own HTTPS hostname, OIDC issuer, member directory, passkey RP ID, and RS256 signing keys.
 
 ## Quick start
 
-To deploy Signstead and sign in to your first website, you need Docker Compose, a console hostname, a project login hostname, an HTTPS edge, and a website to connect.
+From the checkout, set your console hostname and initialize the secrets.
 
-- [Deploy and sign in to your first website](docs/quickstart.md)
+```sh
+printf '%s\n' 'SIGNSTEAD_ADMIN_HOST=admin.example.org' > .env
+bash scripts/prepare-secrets.sh init
+```
 
-## Tasks
+Back up `secrets/signing_kek` offline (keeping `secrets/` at `0700`), then start the stack and claim the console:
 
-- **Domains and lifecycle**: [Bind or verify a project domain](docs/administration.md#custom-login-domains) · [Pause or resume a project](docs/administration.md#pause-or-resume-a-project)
-- **Administrators and members**: [Invite administrators and hand off projects](docs/administration.md#administrators-and-project-handoff) · [Invite and offboard members](docs/administration.md#member-invitations-and-offboarding) · [Passkeys and member recovery](docs/administration.md#passkeys-and-recovery)
-- **Integrations**: [Connect an OIDC website](docs/integrations.md#first-party-oidc-websites) · [Configure New API rc.52](docs/integrations.md#new-api-rc52) · [Set up pre-registered MCP access](docs/integrations.md#pre-registered-mcp-access)
-- **Operations**: [Reset a console administrator](docs/operations.md#reset-a-console-administrator) · [Rotate a project's signing key](docs/operations.md#rotate-a-projects-signing-key) · [Rewrap encrypted storage with a new KEK](docs/operations.md#rewrap-encrypted-storage-with-a-new-kek-version) · [Back up and restore an instance](docs/operations.md#restore-an-instance-from-backup) · [Audit events and retention](docs/operations.md#audit-events-and-retention)
+```sh
+docker compose up -d
+docker compose exec signstead signstead bootstrap-token
+```
 
-## Local verification
+**Follow the [quick start](docs/quickstart.md)** for DNS, HTTPS, the offline key backup, and your first website sign-in.
 
-Run the Rust tests and build both frontend bundles:
+## Documentation
+
+| Task | Guide |
+| --- | --- |
+| Bring up the instance | [Configure Caddy and check health](docs/quickstart.md#2-configure-caddy-and-check-health) |
+| Run a project | [Verify a login domain](docs/administration.md#custom-login-domains) · [Pause or retire a project](docs/administration.md#pause-resume-or-retire-a-project) · [Hand off administration](docs/administration.md#administrators-and-project-handoff) · [Invite and offboard members](docs/administration.md#members-and-groups) |
+| Connect an app or service | [OIDC website](docs/integrations.md#first-party-oidc-websites) · [Native or CLI app](docs/integrations.md#native-and-cli-apps) · [New API rc.52](docs/integrations.md#new-api-rc52) · [MCP and protected APIs](docs/integrations.md#mcp-and-protected-apis) |
+| Maintain or recover an instance | [Versions and upgrades](docs/operations.md#versions-and-upgrades) · [Rotate signing keys](docs/operations.md#rotate-a-project-signing-key) · [Rotate the KEK](docs/operations.md#rewrap-storage-with-a-new-kek-version) · [Backup and recovery](docs/operations.md#backup-and-isolated-recovery) · [Audit retention](docs/operations.md#audit-events-and-retention) |
+| Understand the architecture | [System architecture and security design (简体中文)](docs/design.md#产品定位与隔离边界) |
+
+## Local development and tests
 
 ```sh
 cargo test --locked
-(cd frontend && bun test && bun run build)
+(cd frontend && bun install --frozen-lockfile && bun test && bun run build)
 ```
 
-Set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test role can create schemas to include the migration and OAuth integration test. It creates a temporary schema, upgrades seeded version 0023 data through 0024, 0025, and 0026, and drives the console and project routers. Migration 0026 preserves registered client IDs, resource IDs, redirects, secrets, and existing connections while allowing each client to access multiple resources.
+To include the database integration test, set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test user can create schemas, then rerun the Rust tests.
 
-The browser test suite requires Rust, Bun 1.4.3, PostgreSQL CLI tools, OpenSSL, and `script`. Bun runs both the test runner and the local relying party. Install the pinned Playwright browser, then run the suites from the checkout:
+Run browser tests with Bun, PostgreSQL client tools, OpenSSL, `script`, and Playwright Chromium. Pass a spec path to run an individual suite.
 
 ```sh
-(cd frontend && bun install --frozen-lockfile && bun --bun x playwright install chromium --only-shell)
-for suite in website applications members keys client-secrets runtime-recovery account-security project-profile audit-events security-context domain-recovery operator-domain-binding operator-domain-upgrade; do
-  CARGO_BUILD_JOBS=1 tests/run-e2e.sh "e2e/$suite.spec.mjs" --workers=1 || exit 1
-done
+(cd frontend && bun --bun x playwright install chromium --only-shell)
+tests/run-e2e.sh
+tests/run-e2e.sh e2e/applications.spec.mjs --workers=1
 ```
 
-The two native window focus suites need full Chromium, Xvfb, and the X11 focus driver. Run them separately with the following commands.
+The window focus tests on Linux use full Chromium and Xvfb.
 
 ```sh
 (cd frontend && bun --bun x playwright install chromium --no-shell)
 for suite in console-focus authorization-native; do
   SIGNSTEAD_X11_FOCUS_DRIVER="$PWD/frontend/e2e/focus-window.py" \
-    CARGO_BUILD_JOBS=1 xvfb-run -a tests/run-e2e.sh "e2e/$suite.spec.mjs" --headed --workers=1 || exit 1
+    xvfb-run -a tests/run-e2e.sh "e2e/$suite.spec.mjs" --headed --workers=1 || exit 1
 done
 ```
 
-Run each suite in its own invocation so it claims a fresh instance. Each invocation creates a private temporary PostgreSQL cluster, test TLS certificate, two project hosts, and a local OIDC relying party backed by a temporary SQLite database; the local test website uses synthetic data to check both sign-in and direct access to its protected page and data, separate from the standalone synthetic MCP resource and client. To run only the website suite, execute `tests/run-e2e.sh` without arguments. The recovery suite also requires GnuPG: it encrypts a dump, restores it to a second temporary PostgreSQL cluster, and switches the fixture to that database after runtime revocation. Set `PG_BIN`, `BUN`, or the `SIGNSTEAD_TEST_*` ports in the runner if needed.
+## Third-party licenses
 
-## Third-party notices
+| Component | License and source |
+| --- | --- |
+| `webauthn-rs 0.6.2` | MPL-2.0 · [Upstream release source](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d) |
+| `crypto-glue 0.2.3` | MPL-2.0 · [Upstream source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) |
+| Modified SQLx 0.8.6 | `MIT OR Apache-2.0` · [sqlx-core](vendor/sqlx-core-0.8.6) · [sqlx-postgres](vendor/sqlx-postgres-0.8.6) |
 
-Signstead uses [webauthn-rs 0.6.2](https://docs.rs/crate/webauthn-rs/0.6.2) under MPL-2.0. Release source for the library and related WebAuthn crates is available from [upstream](https://github.com/kanidm/webauthn-rs/tree/ed367d0316a946c86dd402404a9abbafbcc2165d). The transitive [crypto-glue 0.2.3 source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) is the unmodified release pinned in `Cargo.lock` and is licensed under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The selected RustCrypto backend uses the existing Rust image.
-
-Signstead also includes modified copies of SQLx 0.8.6 ([`sqlx-core`](vendor/sqlx-core-0.8.6) and [`sqlx-postgres`](vendor/sqlx-postgres-0.8.6)) under `MIT OR Apache-2.0` (either license applies), with upstream archive checksums recorded in [`patches/sqlx-0.8.6.sha256`](patches/sqlx-0.8.6.sha256). Maintainers can verify the vendored tree against cached crates with [`tests/check-sqlx-vendor.sh`](tests/check-sqlx-vendor.sh).
+The upstream SQLx archive hashes are in [patches/sqlx-0.8.6.sha256](patches/sqlx-0.8.6.sha256). Use [tests/check-sqlx-vendor.sh](tests/check-sqlx-vendor.sh) to verify the vendored sources against the cached archives.

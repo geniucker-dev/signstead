@@ -1,69 +1,73 @@
-# 集成接入
+# 应用与服务接入
 
 [首页](../README.zh-CN.md) · [English](integrations.md) · 简体中文
 
 ## 第一方 OIDC 网站
 
-打开 `https://id.example1.com/admin`。在**应用**中管理 OAuth 客户端，在 **API 资源**中管理受保护的服务。
+1. 在项目后台选择 **应用 → 添加应用 → 网页应用**，登记回调地址。可另外填写 HTTPS 入口地址，让成员从门户打开网站。
+2. 把 Client ID 和仅展示一次的 Client Secret 保存到网站服务端配置。
+3. 把应用分配给要使用它的成员或用户组，按下表配置网站的 OIDC 库。
+4. 从网站发起登录。用已分配账号测试登录，并确认网站的受保护页面及数据接口会拦截未登录请求。
 
-网站自行控制受保护页面、业务数据和现有会话授权，Signstead 仅负责 OIDC 登录认证。
+| 参数 | 配置 |
+| --- | --- |
+| Issuer | `https://id.example1.com` |
+| 发现地址 | `https://id.example1.com/.well-known/openid-configuration` |
+| 授权类型与 PKCE | `authorization_code`，使用 `S256` |
+| 令牌端点认证 | 默认 `client_secret_basic`，也可在登记时选择 `client_secret_post` |
+| 回调地址 | 可登记 1–32 条不同的 HTTPS URI，按原文精确匹配，区分大小写及查询参数转义。不得含片段、用户信息、通配符或 OAuth 响应参数。 |
+| OIDC 范围 | 请求 `openid`，按需加上 `profile` 或 `email`。 |
+| 界面语言 | `ui_locales` 可传入以空格分隔的语言列表，如 `zh-Hans en-GB`。优先采用成员主动选择的语言，其次按请求列表、浏览器偏好匹配，最后回退到英文。 |
 
-1. 在**应用**中选择**添加应用 → 网页应用**，登记网站提供的确切 HTTPS 回调地址。可选的**应用入口地址**用于成员门户快捷入口，可以使用不同的 HTTPS 源。
-2. 保存客户端 ID 和仅显示一次的客户端密钥。
-3. 将该网站分配给需要访问的项目成员。
-4. 在网站侧配置：
-   - 客户端 ID 和仅显示一次的客户端密钥
-   - 发现地址：`https://id.example1.com/.well-known/openid-configuration`
-   - 流程：授权码流程 + `S256` PKCE
-   - 令牌认证方式：`client_secret_basic`（如在控制台注册为 `client_secret_post`，则使用对应方式）
-   - 与 Signstead 中登记完全一致的回调地址
-5. 从网站的登录端点发起登录。
+由 OIDC 库校验 state、nonce、签发方、受众、有效期和 JWKS 签名。调用 UserInfo 后，核对其中的 `sub` 与 ID Token 一致。用 `(issuer, sub)` 映射本地账号。网站自行保护页面和数据，并管理本地会话。
 
-每个客户端可以登记 1 至 32 条不同的回调地址。HTTPS 回调逐字匹配，包括大小写和查询参数编码。回调地址不得包含片段、用户信息、通配符或 OAuth 响应查询参数。
+需要成员确认资料范围时，可启用授权确认。Signstead 按成员、客户端和已同意的范围保存记录。传入 `prompt=consent` 可再次询问。静默请求用 `prompt=none`，缺少同意时返回 `consent_required`。成员可在授权连接中撤销已保存的同意。
 
-当成员需要审阅应用请求的资料范围时，选择**请求授权确认**。Signstead 按成员与客户端记住已批准的范围。传入 `prompt=consent` 可要求重新确认，传入 `prompt=none` 可发起静默请求，缺少同意时返回 `consent_required`。成员可在**已授权的应用连接**撤销已保存的同意，管理员可在应用卡片撤销。
+## 原生与命令行应用
 
-### 原生与命令行客户端
+原生 OIDC 应用选择**原生应用 / CLI**。资源调用方可在 **MCP / API 客户端**中选择公开客户端。用系统浏览器发起授权码流程，必须启用 `S256` PKCE。令牌端点认证方式为 `none`，换码和撤销请求均须提供 `client_id`。
 
-创建 OIDC 客户端时选择**原生 / 命令行应用**。创建资源客户端时选择 **MCP / API 客户端**，再选择**公开客户端（无密钥 PKCE）**。使用系统浏览器，以及带 `S256` PKCE 的授权码流程。令牌认证方式为 `none`，在令牌和撤销请求的表单中提交已登记的 `client_id`。系统不会签发客户端密钥。
-
-可登记确切的 HTTPS 回调，或使用 IP 字面量的 HTTP 环回地址，例如 `http://127.0.0.1/callback` 或 `http://[::1]/callback`。授权请求可以使用操作系统分配的临时端口。IP 字面量、路径和查询必须与登记值一致，换码时必须传入授权请求实际使用的完整回调地址及端口。请将 `localhost` 替换为上述 IP 字面量。 [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)
-
-OIDC 客户端可在 `ui_locales` 中传入以空格分隔的语言标签，例如 `zh-Hans en-GB`。成员锁定的语言优先，其次匹配请求中的语言和浏览器偏好，无法匹配时使用英语。
+可以登记精确的 HTTPS 回调，也可以用 HTTP 环回 IP 字面量，例如 `http://127.0.0.1/callback` 或 `http://[::1]/callback`。用 IP 字面量替代 `localhost`。发起授权时允许使用系统分配的临时端口，IP、路径和查询部分须与登记一致。换码时原样传回实际回调 URI，包括该端口。[RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)
 
 ## New API rc.52
 
-已测试的 New API 版本使用 `client_secret_post`，且不发送 PKCE 质询。
+1. 在 Signstead 单独登记一个网页应用。在高级设置里选择 `client_secret_post`，并为这个客户端启用传统无 PKCE 兼容例外。
+2. 在 New API 中把服务器地址设为实际对外使用的 HTTPS 源站地址。
+3. 在 Signstead 登记回调地址 `https://<new-api-host>/oauth/oidc`，并把应用分配给所需成员。
+4. 先关闭 New API 的 OIDC 开关，填写并保存发现地址和客户端凭据。再打开 OIDC 并保存一次。
+5. 测试首次登录和再次登录，并确认 New API 如何处理已有同邮箱的本地账号。
 
-1. 在 Signstead 中为 New API 注册专用的第一方客户端。展开**高级设置**，选择 `client_secret_post` 作为令牌认证方式，并为该客户端启用传统 PKCE 例外。
-2. 将 New API 的服务器地址设为它的公网 HTTPS 源地址。
-3. 在 Signstead 中登记 `https://<new-api-host>/oauth/oidc` 作为确切回调地址、`https://<new-api-host>/login` 作为可选应用入口地址，并在 Signstead 的**应用**中将该应用分配给指定的项目成员。
-4. 在 New API 中，先在关闭 OIDC 的状态下保存项目的发现地址和客户端凭据，然后再开启 OIDC 并再次保存。
-5. 由获分配的成员从 New API 发起登录测试。
+New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返回 `email_verified: false`。用稳定的 `(issuer, sub)` 标识身份，更换签发方前核对已有绑定。已有的同邮箱账号应在独立核实身份后再绑定。
 
-New API 会请求 `openid profile email` 并从 UserInfo 读取邮箱地址。Signstead 会将邀请邮箱标记为 `email_verified: false`；已测试的 New API 版本接受该地址用于首次创建账号，并以 `sub` 作为本地 OIDC 绑定标识。请保持配置的签发方（issuer）稳定；更换提供方或签发方前，先核对现有绑定。
+## MCP 与受保护的 API
 
-## 预注册 MCP 访问
+1. 在 **API 资源**登记服务的精确 HTTPS URI 和实际支持的权限范围，保存资源 ID 及仅展示一次的自省密钥。
+2. 在**应用**中登记 **MCP / API 客户端**和回调地址。选择目标资源，为客户端设置可申请的范围上限。机密客户端按登记方式认证，公开客户端用 `none`。
+3. 在资源卡片上给成员或用户组授予具体操作权限。最终可用范围取客户端上限、成员权限和成员同意的交集。
+4. 由资源服务发布保护资源元数据。例如 `https://api.example.org/mcp` 对应 `https://api.example.org/.well-known/oauth-protected-resource/mcp`。填写精确的 `resource`、包含项目 Issuer 的 `authorization_servers` 和 `scopes_supported`。未认证请求的 Bearer 挑战应包含元数据地址。[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+5. 客户端通过项目的 `/.well-known/oauth-authorization-server` 发现端点，使用授权码流程和 `S256` PKCE。在授权和换码中都传入精确的 `resource`，申请所需操作范围。成员确认后，Signstead 签发不透明访问令牌。[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html)
+6. 资源端每次处理受保护请求前，经 HTTPS 调用项目的 `/oauth/introspect`，用资源 ID 和自省密钥做 HTTP Basic 认证。要求 `active: true`，校验 `iss`、`aud`、`sub`、`scope` 和 `exp`。在执行前用 `(iss, sub)` 再核对目标对象的业务权限。[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
 
-1. 在 **API 资源**中选择**添加 API 资源**，登记确切的 HTTPS 资源 URI 以及服务实现的权限范围标识与操作描述。保存资源 ID 和仅显示一次的自省密钥。
-2. 在**应用**中添加 **MCP / API 客户端**，也可以在资源卡片上选择**为此资源添加客户端**。填写回调地址，为各个已选资源设置获批权限范围。机密客户端使用已登记的 `client_secret_basic` 或 `client_secret_post`，公开客户端使用 `none`。所有资源授权请求均要求 S256 PKCE。
-3. 为每位成员或用户组显式授予各项操作的权限。仅设置客户端范围上限和范围定义不会授予访问权限。
-4. 配置资源在其自身主机上发布 RFC 9728 受保护资源元数据，声明确切的资源 URI、Signstead 项目签发方和支持的权限范围。
-5. 使用项目的 OAuth 授权服务器发现地址、带 `S256` 的授权码流程、在授权和令牌请求中传入确切的 `resource` 参数，并使用客户端登记的认证方式换取令牌。Signstead 会请成员允许或拒绝连接，并仅签发获批的资源权限范围。
-6. 资源在每次处理受保护请求时，使用自己的 HTTP Basic 凭据访问项目的 `/oauth/introspect` 端点，校验签发方、受众、主体、过期时间和当前权限范围，再结合主体检查业务对象权限。资源被停用或授权被撤销时，令牌变为无效；如果自省端点不可用或失败，应返回服务不可用并跳过工具执行。
+| 自省或权限结果 | 资源端处理 |
+| --- | --- |
+| 缺少有效凭据 | 返回 `401` 和 Bearer 挑战。 |
+| 有效令牌缺少操作范围 | 返回 `403` 和 `insufficient_scope`。 |
+| 自省超时、失败或响应无法校验 | 返回 `503`，拒绝执行工具。下一次请求重新自省。 |
 
-成员可以在账号页面断开连接，项目管理员也可以在资源的成员连接列表中撤销单个连接。客户端可以使用已注册的凭据在 `/oauth/revoke` 撤销自己的访问令牌；浏览器中的账号连接会保留，直到被主动断开或被新连接替换。
+成员可在门户解除连接，项目管理员可在资源卡片上撤销指定成员的连接。
 
-迁移 0026 会保留现有的客户端和资源 ID、回调、密钥及连接。不同资源上的同名权限范围需分别分配和确认。
+### 离线访问与刷新令牌轮换
 
-### 离线访问与刷新令牌
+在线访问令牌有效期为 5 分钟。需要离线访问时，为客户端在指定资源上打开离线访问，并在授权请求中随操作范围一起传入 `offline_access`。成员须单独勾选同意，有效期最多 30 天。
 
-在线资源令牌有效期为 5 分钟。如需提供离线访问：
+刷新请求发到令牌端点，沿用客户端登记时的认证方式。
 
-1. 为客户端在相应资源上启用离线请求，并在请求的操作中附带 `offline_access`。成员可以通过一个默认未勾选的独立选项，批准最多持续 30 天的离线使用。`offline_access` 仅用于请求同意，不会成为资源权限。账号页面会显示该客户端、已获批权限和过期时间，并支持断开连接。
-2. 获批的客户端刷新令牌时，通过登记的认证方式向令牌端点同时发送 `grant_type=refresh_token`、当前刷新令牌以及填为原资源 URI 的 `resource`。原生客户端还须发送 `client_id`。如需缩小本次签发的新访问令牌权限，可另外传入可选的 `scope` 参数，值为此前获准的操作权限子集；不能用权限子集替换或省略 `resource`。
-3. 每次成功响应后立即替换本地保存的刷新令牌，并将刷新请求串行化。如果服务端已成功但响应丢失，重试旧令牌会撤销该连接；此时需重新发起授权并获取同意。
+| 表单字段 | 取值 |
+| --- | --- |
+| `grant_type` | `refresh_token` |
+| `refresh_token` | 当前刷新令牌 |
+| `resource` | 原请求中的精确资源 URI |
+| `client_id` | 公开客户端必填 |
+| `scope` | 可选，填写原同意范围的子集以缩小权限 |
 
-重放已消耗的刷新令牌会撤销该连接及其访问令牌。刷新令牌家族在首次换取后 30 天过期。关闭某客户端在某个资源上的离线请求会撤销该资源对应的刷新令牌家族，并清除离线批准。已签发的访问令牌可继续使用，直至过期或撤销。
-
-参考规范：[OAuth 刷新](https://www.rfc-editor.org/rfc/rfc6749.html#section-6) · [轮换与重放](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2) · [资源指示器](https://www.rfc-editor.org/rfc/rfc8707.html#section-2.2)
+刷新应串行执行，每次成功后立即替换旧令牌。已消费的令牌再次提交会吊销整个连接及其访问令牌，即使上次响应因网络故障丢失也是如此。发生重放后须重新授权。刷新令牌家族从首次换码起最多存续 30 天。

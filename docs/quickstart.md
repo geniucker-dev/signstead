@@ -1,53 +1,60 @@
-# Deploy and sign in to your first website
+# Quick start
 
 [Home](../README.md) · English · [简体中文](quickstart.zh-CN.md)
 
-## 1. Configure `.env` and generate secrets
+## Before you start
 
-Push a `v*` version tag, for example `git tag v0.1.0 && git push origin v0.1.0`. CI runs verification, publishes the `linux/amd64` and `linux/arm64` images to Docker Hub, then queues the release. The release job refreshes Git tags before assigning floating image tags and creates a GitHub Release with notes generated from the commit history. Use `vMAJOR.MINOR.PATCH` with an optional SemVer prerelease suffix and omit `+build` metadata for Docker tag compatibility. The highest stable version updates `geniucker/signstead:latest` and becomes GitHub’s Latest Release. Rerun an older tag from GitHub Actions to publish its versioned image and update or create its GitHub Release. The run preserves `:latest` and any floating version tags already reserved for higher versions. Each push to `main` updates `geniucker/signstead:edge`.
+- Install Docker Compose, Bash, OpenSSL, and Python 3.
+- Point two hostnames at your server, such as `admin.example.org` for the console and `id.example1.com` for the first project.
+- Set up Caddy or another reverse proxy that can serve both hostnames over HTTPS.
+- Have an OIDC-capable website ready to connect.
 
-Compose defaults to `latest`, which is recommended for production. To use development builds, including before the first stable release, set `SIGNSTEAD_IMAGE=geniucker/signstead:edge` in `.env`. To pin a release or an exact image, set `SIGNSTEAD_IMAGE` to a version tag or a digest reference such as `geniucker/signstead@sha256:<digest>`.
+## 1. Configure the environment and initialize secrets
 
-Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
-
-Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and your project login hostname (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
-
-Set `SIGNSTEAD_ADMIN_HOST` in `.env`:
+Create `.env` next to `compose.yaml`. Run the commands in this guide from that directory.
 
 ```env
 SIGNSTEAD_ADMIN_HOST=admin.example.org
+# SIGNSTEAD_IMAGE=geniucker/signstead:edge
+# SIGNSTEAD_ADMIN_PORT=18080
+# SIGNSTEAD_AUTH_PORT=18081
 ```
 
-`SIGNSTEAD_PROJECT_HOSTS` is optional (for example, as a comma-separated suggestion list for self-managed domains). `SIGNSTEAD_DOMAIN_DNS` (set to `IP:TCP_PORT`, using brackets for IPv6, of a trusted recursive resolver reachable from Signstead) is only needed if you verify a domain owned by someone else via DNS TXT.
+Compose uses `geniucker/signstead:latest` by default. Uncomment `SIGNSTEAD_IMAGE` to use development builds before the first stable release or to try changes from `main`.
 
-Both application ports bind to host loopback (`127.0.0.1`) by default: `SIGNSTEAD_ADMIN_PORT` defaults to `8080` (console) and `SIGNSTEAD_AUTH_PORT` defaults to `8081` (project sign-in). If those default ports are already in use on the host, you can optionally add custom host ports to `.env`:
-
-```env
-SIGNSTEAD_ADMIN_PORT=18080
-SIGNSTEAD_AUTH_PORT=18081
-```
-
-Make sure Docker Compose (with `!reset`/`!override` and JSON config support), Bash, OpenSSL, Python 3 (with `os.link` and `os.unlink`), GNU-compatible `stat -c`, `mkdir`, `chmod`, `cat`, `wc`, and `tr` are available on the host, then initialize the database credentials and key encryption key (KEK) once from the repository root:
+The default host bindings are `127.0.0.1:8080` and `127.0.0.1:8081`. If a port is in use, set the corresponding port variable. `SIGNSTEAD_PROJECT_HOSTS` can supply a comma-separated list of suggested hostnames. Set `SIGNSTEAD_DOMAIN_DNS` only when verifying an externally owned domain.
 
 ```sh
 bash scripts/prepare-secrets.sh init
 ```
 
-Back up `secrets/signing_kek` offline alongside your recovery materials before starting the stack. Keep the `secrets` directory private; `init` rejects an existing `secrets` directory that is a symlink or has group/other permissions without modifying or writing files. If an interrupted run leaves `secrets/database_url.new` or `secrets/signing_kek.new`, `init` stops without changing files; when no preparation process is running, remove a pending path only if it is confirmed to be a hard link to the regular published file (keep any unconfirmed file for inspection) and retry `init`.
+> [!IMPORTANT]
+> Back up `secrets/signing_kek` offline before starting Signstead and keep `secrets/` at mode `0700`. If secrets are missing for an existing database, recover the originals.
 
-After initialization succeeds and the offline backup is saved, start the services:
+> [!NOTE]
+> If initialization leaves a `.new` file, remove it and retry only after the helper has stopped and you confirm the file is a hard link to the published file.
 
 ```sh
 docker compose up -d
 ```
 
-For a local build from source, run `docker build -t geniucker/signstead:local .` and set `SIGNSTEAD_IMAGE=geniucker/signstead:local` in `.env` before starting Compose.
+To use a source build, run `docker build -t geniucker/signstead:local .` and set `SIGNSTEAD_IMAGE=geniucker/signstead:local` before starting Compose.
 
-Normal starts and upgrades reuse existing secrets; do not run initial startup in parallel with first initialization. `init` accepts a complete, readable legacy layout without changing it. If the `secrets` layout is partial, or if no `secrets` directory exists but the selected PostgreSQL volume already exists, `init` stops without filling missing paths—recover the original secrets before proceeding.
+## 2. Configure Caddy and check health
 
-## 2. Check container health and configure Caddy
+Add both sites to your `Caddyfile`, replacing the example hostnames. If you changed the host ports, update the upstream addresses to match. Reload Caddy.
 
-Signstead runs pending database migrations before opening its listeners. Check liveness and readiness on container loopback port `8082`:
+```caddyfile
+admin.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
+
+id.example1.com {
+    reverse_proxy 127.0.0.1:8081
+}
+```
+
+Signstead applies pending database migrations at startup. Both checks on the container's internal operations port, `8082`, should return `204 No Content`.
 
 ```sh
 docker compose exec -T signstead bash -se <<'SH'
@@ -63,48 +70,31 @@ done
 SH
 ```
 
-Add these two site blocks to your existing `Caddyfile` and keep both application ports on host loopback (`8080` for console and `8081` for project auth by default; the container's internal operations check still uses `8082`). If you set `SIGNSTEAD_ADMIN_PORT=18080` and `SIGNSTEAD_AUTH_PORT=18081` in `.env`, update the two `reverse_proxy` targets to `127.0.0.1:18080` and `127.0.0.1:18081`. Avoid logging sensitive query strings, and replace `admin.example.org` and `id.example1.com` with hostnames you control. Caddy's HTTP upstream preserves `Host` by default ([`reverse_proxy` defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)).
-
-```caddyfile
-admin.example.org {
-    reverse_proxy 127.0.0.1:8080
-}
-
-id.example1.com {
-    reverse_proxy 127.0.0.1:8081
-}
-```
-
-For an existing deployment, after changing ports in `.env`, run `docker compose up -d signstead` from the original project directory (passing the same `-f` files or `-p` project name if your deployment uses them) to apply the new port mapping, then reload the updated Caddy sites using your existing method. For an independent-owner domain using DNS TXT, you can prepare the Caddy site and verify the TXT record in either order; Signstead provides the HTTPS activation probe value after TXT verification succeeds.
-
-## 3. Claim the console
-
-Run the bootstrap command in a terminal, open the one-time URL, enter the administrator email, and set and confirm the password to claim the console:
+## 3. Claim the instance console
 
 ```sh
 docker compose exec signstead signstead bootstrap-token
 ```
 
-Signing in to the console completes the instance setup.
+Open the one-time link from the terminal. Enter the first instance administrator’s email, set a password, and sign in to the console.
 
-## 4. Activate a project domain
+## 4. Create a project and activate its login domain
 
-Each project uses the exact login hostname you configure—for example, `id.example1.com` for one project and `id.example2.com` for a second. The first project's issuer is `https://id.example1.com`.
+Create a project in the instance console. Give it a dedicated hostname, such as `id.example1.com`. Its OIDC issuer is `https://id.example1.com`.
 
-- **Self-managed domain (default)**: Create and enable the project in the console as an instance administrator by entering your login hostname (`id.example1.com`) and confirming that you control it and have configured its HTTPS routing and certificate. No DNS TXT record or manual HTTPS probe is required for self-managed domains (real DNS, TLS certificate, and reverse proxy routing must still be in place).
-- **Independent domain owner**: Follow [Custom login domains](administration.md#custom-login-domains) to reserve the name, publish and verify the TXT record, confirm the HTTPS probe, and activate the issuer, then return to the next step.
+- **Self-managed domain.** Enter the hostname and confirm that you control it and have configured HTTPS. You can activate it without publishing a TXT record or submitting a probe.
+- **Externally owned domain.** Complete the TXT and HTTPS checks in [Custom login domains](administration.md#custom-login-domains).
 
-## 5. Invite yourself and sign in to your first website
+## 5. Open project administration and connect a website
 
-1. Keep **Issue initial project admin invitation upon activation** selected in the instance console. After activation, use **Open activation link** if the invitation is for you, or privately share the link with the intended administrator. Accept it on the project host and continue to `https://id.example1.com/admin`.
-2. Under **Applications**, choose **Add application → Web application** and enter the exact HTTPS redirect URIs. Add an optional **Launch URL** to show a shortcut in the member portal.
-3. Copy the client ID, the one-time client secret, and the project discovery URL (`https://id.example1.com/.well-known/openid-configuration`) into your website configuration, using authorization code flow with `S256` and `client_secret_basic`.
-4. Assign the website to your project member account.
-5. Start sign-in from your website's login endpoint and confirm you reach the protected page.
-6. Sign out of the website, then open the protected URL in a new private window to verify that direct access triggers sign-in or is rejected.
+1. Leave the option to issue the initial project administrator invitation selected when activating the project. Open the invitation yourself or share it privately with the administrator. Set the password and continue to `https://id.example1.com/admin`.
+2. Select **Applications → Add application → Web application**. Register the exact HTTPS callback URL. Add a **Launch URL** if you want a shortcut in the member portal.
+3. Configure the website with the client ID, one-time client secret, and discovery URL `https://id.example1.com/.well-known/openid-configuration`. Use authorization code flow with `S256` PKCE and `client_secret_basic`.
+4. Assign the application to your project account. Start OIDC sign-in from the website and confirm that you can reach its protected page.
+5. Sign out of the website. In a private window, open a protected page and its data endpoint directly to confirm that unauthenticated access is blocked.
 
-Use `https://admin.example.org` for instance operations and `https://id.example1.com/admin` for project administration. Members can open `https://id.example1.com` to view their account, launch assigned applications with a Launch URL, and manage saved authorizations.
+## Next steps
 
-To register a passkey, open **Account security** and select **Add passkey**. Leave the name blank to let Signstead name it from your authenticator or device. You can rename it later.
-
-For API and MCP integrations, register the protected endpoint under **API Resources**, then register and authorize a client under **Applications**. Migration 0026 preserves IDs and existing connections when upgrading. See [Pre-registered MCP access](integrations.md#pre-registered-mcp-access).
+- Open **Account security** in the member portal to add a passkey. Leave the name blank for a device-based name you can change later. [Passkeys and account recovery](administration.md#passkeys-and-account-recovery)
+- [Invite members and set up groups](administration.md#members-and-groups).
+- [Connect an MCP service or protected API](integrations.md#mcp-and-protected-apis).
