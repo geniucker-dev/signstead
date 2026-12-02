@@ -6,12 +6,14 @@ use std::collections::BTreeSet;
 
 pub(crate) mod admin;
 mod refresh;
+mod registration;
 
 pub fn router() -> Router<App> {
     Router::new()
         .route("/api/project/mcp/consent", get(context).post(decide))
         .route("/api/project/mcp/switch-account", post(switch_account))
         .route("/api/project/mcp/connections", post(disconnect))
+        .route("/oauth/register", post(registration::register))
         .route("/oauth/introspect", post(introspect))
         .route("/oauth/revoke", post(revoke))
 }
@@ -33,11 +35,31 @@ impl Requested {
     }
 }
 
+fn scope_tokens(raw: &str) -> Option<Vec<&str>> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    // RFC 6749 §3.3 permits a single ASCII space between nonempty tokens.
+    let tokens: Vec<_> = raw.split(' ').collect();
+    tokens
+        .iter()
+        .all(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+        })
+        .then_some(tokens)
+}
+
 pub(super) fn scopes(raw: &str) -> Option<Vec<String>> {
-    let parsed: BTreeSet<_> = raw.split_ascii_whitespace().collect();
+    operation_scopes(scope_tokens(raw)?)
+}
+
+fn operation_scopes(tokens: Vec<&str>) -> Option<Vec<String>> {
+    let parsed: BTreeSet<_> = tokens.into_iter().collect();
     if parsed.is_empty()
         || parsed.len() > 24
-        || raw.len() > 2048
         || parsed.iter().any(|scope| {
             scope.len() > 64
                 || matches!(*scope, "openid" | "profile" | "email" | "offline_access")
@@ -120,23 +142,71 @@ fn browser_cookie(id: &str) -> String {
     format!("__Host-signstead-mcp-{id}")
 }
 
-async fn target(
+#[derive(sqlx::FromRow)]
+struct ResourceTarget {
+    id: Uuid,
+    uri: String,
+    enabled: bool,
+    allow_offline: bool,
+    access_token_format: String,
+    jwt_include_email: bool,
+}
+
+async fn targets(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,
     uri: Option<&str>,
-) -> Result<Option<(Uuid, String, bool, bool)>> {
-    let Some(uri) = uri else { return Ok(None) };
+) -> Result<Vec<ResourceTarget>> {
     Ok(sqlx::query_as(
-        "SELECT r.id,r.uri,r.enabled,a.allow_offline FROM api_resources r
+        "SELECT r.id,r.uri,r.enabled,a.allow_offline,r.access_token_format,r.jwt_include_email
+         FROM api_resources r
          JOIN client_resource_access a ON (a.project_id,a.resource_id)=(r.project_id,r.id)
-         WHERE r.project_id=$1 AND a.client_id=$2 AND r.uri COLLATE \"C\"=$3",
+         WHERE r.project_id=$1 AND a.client_id=$2 AND ($3::text IS NULL OR r.uri COLLATE \"C\"=$3)
+         LIMIT 2",
     )
     .bind(project)
     .bind(client)
     .bind(uri)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+async fn credential_target(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    credential: &str,
+    refresh: bool,
+) -> Result<Option<ResourceTarget>> {
+    let table = if refresh {
+        "mcp_refresh_tokens"
+    } else {
+        "mcp_codes"
+    };
+    Ok(sqlx::query_as(&format!(
+        "SELECT r.id,r.uri,r.enabled,a.allow_offline,r.access_token_format,r.jwt_include_email
+         FROM {table} t JOIN mcp_grants g ON (g.project_id,g.id)=(t.project_id,t.grant_id)
+         JOIN client_resource_access a ON (a.project_id,a.client_id,a.resource_id)=(g.project_id,g.client_id,g.resource_id)
+         JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
+         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3",
+    ))
+    .bind(project)
+    .bind(digest(credential))
+    .bind(client)
     .fetch_optional(&mut **tx)
     .await?)
+}
+
+pub(crate) async fn owns_code(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    client: Uuid,
+    code: &str,
+) -> Result<bool> {
+    Ok(credential_target(tx, project, client, code, false)
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn authorize(
@@ -157,11 +227,17 @@ pub(crate) async fn authorize(
     if field("response_type") != Some("code") {
         return reply("unsupported_response_type");
     }
-    let Some((resource_id, uri, resource_enabled, allow_offline)) =
-        target(&mut tx, project.id, client, field("resource")).await?
-    else {
+    let mut targets = targets(&mut tx, project.id, client, field("resource")).await?;
+    if targets.len() != 1 {
         return reply("invalid_target");
-    };
+    }
+    let ResourceTarget {
+        id: resource_id,
+        uri,
+        enabled: resource_enabled,
+        allow_offline,
+        ..
+    } = targets.remove(0);
     if !resource_enabled {
         return reply("unauthorized_client");
     }
@@ -191,34 +267,36 @@ pub(crate) async fn authorize(
     {
         return reply("invalid_request");
     }
-    let Some(raw_scope) = field("scope").filter(|scope| scope.len() <= 2048) else {
-        return reply("invalid_scope");
+    let mut operations = match field("scope") {
+        Some(raw) => match scope_tokens(raw) {
+            Some(tokens) => tokens,
+            None => return reply("invalid_scope"),
+        },
+        None => Vec::new(),
     };
-    let offline_requested = raw_scope
-        .split_ascii_whitespace()
-        .any(|scope| scope == "offline_access");
+    let offline_requested = operations.contains(&"offline_access");
     if offline_requested && !allow_offline {
         return reply("invalid_scope");
     }
-    let operations = raw_scope
-        .split_ascii_whitespace()
-        .filter(|scope| *scope != "offline_access")
-        .collect::<Vec<_>>()
-        .join(" ");
-    let Some(scopes) = scopes(&operations) else {
-        return reply("invalid_scope");
-    };
-    let permitted: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM client_resource_scopes WHERE project_id=$1
-        AND client_id=$2 AND resource_id=$3 AND scope=ANY($4)",
+    operations.retain(|scope| *scope != "offline_access");
+    let permitted: Vec<String> = sqlx::query_scalar(
+        "SELECT scope FROM client_resource_scopes WHERE project_id=$1
+         AND client_id=$2 AND resource_id=$3 ORDER BY scope COLLATE \"C\"",
     )
     .bind(project.id)
     .bind(client)
     .bind(resource_id)
-    .bind(&scopes)
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    if permitted as usize != scopes.len() {
+    let scopes = if !fields.contains_key("scope") || (offline_requested && operations.is_empty()) {
+        permitted
+    } else {
+        match operation_scopes(operations) {
+            Some(requested) if requested.iter().all(|scope| permitted.contains(scope)) => requested,
+            _ => return reply("invalid_scope"),
+        }
+    };
+    if scopes.is_empty() {
         return reply("invalid_scope");
     }
     if field("prompt") == Some("none") {
@@ -273,6 +351,7 @@ struct RequestRow {
     uri: String,
     enabled: bool,
     allow_offline: bool,
+    jwt_include_email: bool,
     request: Stored<Requested>,
 }
 async fn pending(
@@ -287,7 +366,7 @@ async fn pending(
     }
     let proof = security::cookie(headers, &browser_cookie(id)).ok_or_else(invalid)?;
     let row: RequestRow=sqlx::query_as("SELECT q.client_id,q.resource_id,c.name AS client_name,r.name AS resource_name,
-        c.client_type='native_public' AS native,r.uri,c.enabled AND r.enabled AS enabled,a.allow_offline,q.request
+        c.client_type='native_public' AS native,r.uri,c.enabled AND r.enabled AS enabled,a.allow_offline,r.jwt_include_email,q.request
         FROM mcp_requests q JOIN oauth_clients c ON (c.project_id,c.id)=(q.project_id,q.client_id)
         JOIN api_resources r ON (r.project_id,r.id)=(q.project_id,q.resource_id)
         JOIN client_resource_access a ON (a.project_id,a.client_id,a.resource_id)=(q.project_id,q.client_id,q.resource_id)
@@ -319,7 +398,7 @@ async fn context(
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
     let mut response = json!({"status":"login","client":row.client_name,"resource":row.resource_name,
-        "uri":row.uri,"callback":row.request.0.redirect_uri,"project":project.name,"offline":row.allow_offline && row.request.0.offline_requested});
+        "uri":row.uri,"callback":row.request.0.redirect_uri,"project":project.name,"share_email":row.jwt_include_email,"offline":row.allow_offline && row.request.0.offline_requested});
     if let Some((user, session)) = session {
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
@@ -401,6 +480,8 @@ async fn decide(
             sqlx::query("INSERT INTO mcp_grants (project_id,id,user_id,client_id,resource_id,scopes,offline_approved) VALUES ($1,$2,$3,$4,$5,$6,$7)")
                 .bind(project.id).bind(grant).bind(user).bind(row.client_id).bind(row.resource_id).bind(&request.scopes).bind(input.offline)
                 .execute(&mut *tx).await?;
+            sqlx::query("UPDATE oauth_clients SET dynamic_approved=true WHERE project_id=$1 AND id=$2 AND dynamic AND NOT dynamic_approved")
+                .bind(project.id).bind(row.client_id).execute(&mut *tx).await?;
             let code = token();
             sqlx::query("INSERT INTO mcp_codes (project_id,digest,grant_id,user_id,session_digest,request) VALUES ($1,$2,$3,$4,$5,$6)")
                 .bind(project.id).bind(digest(&code)).bind(grant).bind(user).bind(session).bind(Stored(&request)).execute(&mut *tx).await?;
@@ -502,6 +583,7 @@ async fn switch_account(
 }
 
 pub(crate) async fn exchange(
+    app: &App,
     project: &Project,
     mut tx: Tx<'_>,
     client: Uuid,
@@ -515,19 +597,33 @@ pub(crate) async fn exchange(
     ) {
         return Err(Error::bad("unsupported_grant_type"));
     }
-    let (resource_id, uri, resource_enabled, allow_offline) =
-        target(&mut tx, project.id, client, input.resource.as_deref())
-            .await?
-            .ok_or_else(|| Error::bad("invalid_target"))?;
+    let refresh = input.grant_type == "refresh_token";
     let invalid = || Error::bad("invalid_grant");
-    if !enabled || !resource_enabled {
+    let resource = if let Some(uri) = input.resource.as_deref() {
+        targets(&mut tx, project.id, client, Some(uri))
+            .await?
+            .pop()
+            .ok_or_else(|| Error::bad("invalid_target"))?
+    } else {
+        let credential = if refresh {
+            input.refresh_token.as_deref()
+        } else {
+            input.code.as_deref()
+        };
+        let credential = credential.ok_or_else(|| Error::bad("invalid_request"))?;
+        credential_target(&mut tx, project.id, client, credential, refresh)
+            .await?
+            .ok_or_else(invalid)?
+    };
+    let resource_id = resource.id;
+    if !enabled || !resource.enabled {
         return Err(invalid());
     }
-    if input.grant_type == "refresh_token" {
-        if !allow_offline {
+    if refresh {
+        if !resource.allow_offline {
             return Err(invalid());
         }
-        return refresh::rotate(tx, project.id, client, resource_id, input).await;
+        return refresh::rotate(app, tx, project, client, &resource, input).await;
     }
     if input.refresh_token.is_some() {
         return Err(Error::bad("invalid_request"));
@@ -572,7 +668,7 @@ pub(crate) async fn exchange(
         .fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     if request.redirect_uri != redirect
         || !redirect_uris::matches(&mut tx, project.id, client, native, redirect).await?
-        || request.resource != uri
+        || request.resource != resource.uri
         || !security::equal(
             request.challenge.as_bytes(),
             security::encode(&digest(verifier)).as_bytes(),
@@ -596,12 +692,20 @@ pub(crate) async fn exchange(
         .bind(proof)
         .execute(&mut *tx)
         .await?;
-    let renewal = if request.offline_requested && offline_approved && allow_offline {
+    let renewal = if request.offline_requested && offline_approved && resource.allow_offline {
         Some(refresh::start(&mut tx, project.id, grant).await?)
     } else {
         None
     };
-    let response = issue_access(&mut tx, project.id, grant, &request.scopes, renewal).await?;
+    let response = AccessGrant {
+        id: grant,
+        client,
+        user,
+        resource: &resource,
+        scopes: &request.scopes,
+    }
+    .issue(&mut tx, app, project, renewal)
+    .await?;
     audit(
         &mut tx,
         Some(project.id),
@@ -614,15 +718,75 @@ pub(crate) async fn exchange(
     Ok(response)
 }
 
-async fn issue_access(
-    tx: &mut Tx<'_>,
-    project: Uuid,
-    grant: Uuid,
-    scopes: &[String],
-    renewal: Option<String>,
-) -> Result<Response> {
-    let access = token();
-    let expires_in: i64 = sqlx::query_scalar(
+struct AccessGrant<'a> {
+    id: Uuid,
+    client: Uuid,
+    user: Uuid,
+    resource: &'a ResourceTarget,
+    scopes: &'a [String],
+}
+
+impl AccessGrant<'_> {
+    async fn issue(
+        &self,
+        tx: &mut Tx<'_>,
+        app: &App,
+        project: &Project,
+        renewal: Option<String>,
+    ) -> Result<Response> {
+        let scope = self.scopes.join(" ");
+        let (access, expires_in) = if self.resource.access_token_format == "jwt" {
+            self.issue_jwt(tx, app, project, &scope).await?
+        } else {
+            self.issue_opaque(tx, project.id).await?
+        };
+        let mut response = json!({"token_type":"Bearer","expires_in":expires_in,"access_token":access,"scope":scope});
+        if let Some(renewal) = renewal {
+            response["refresh_token"] = json!(renewal);
+        }
+        Ok((oidc::CREDENTIAL_RESPONSE_HEADERS, Json(response)).into_response())
+    }
+
+    async fn issue_jwt(
+        &self,
+        tx: &mut Tx<'_>,
+        app: &App,
+        project: &Project,
+        scope: &str,
+    ) -> Result<(String, i64)> {
+        let (now, expiry, email): (i64, i64, Option<String>) = sqlx::query_as(
+            "WITH issued AS (SELECT clock_timestamp() AS now)
+             SELECT floor(extract(epoch FROM issued.now))::bigint,
+               floor(extract(epoch FROM LEAST(issued.now+interval '5 minutes',f.expires_at)))::bigint,
+               CASE WHEN $4 THEN u.email END
+             FROM issued CROSS JOIN project_users u
+             LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=($1,$2)
+             WHERE u.project_id=$1 AND u.id=$3 AND u.disabled_at IS NULL",
+        )
+        .bind(project.id).bind(self.id).bind(self.user).bind(self.resource.jwt_include_email)
+        .fetch_optional(&mut **tx).await?.ok_or_else(|| Error::bad("invalid_grant"))?;
+        let expires_in = expiry - now;
+        if expires_in <= 0 {
+            return Err(Error::bad("invalid_grant"));
+        }
+        let mut claims = json!({
+            "iss":project.origin()?,"aud":self.resource.uri,"sub":self.user,"client_id":self.client,
+            "iat":now,"exp":expiry,"jti":Uuid::new_v4(),"scope":scope,
+        });
+        if let Some(email) = email {
+            claims["email"] = json!(email);
+            claims["email_verified"] = json!(false);
+        }
+        let signer = signing_keys::ActiveSigner::load(tx, project.id).await?;
+        let access = signer
+            .issue(tx, app, project.id, "at+jwt", claims, expiry)
+            .await?;
+        Ok((access, expires_in))
+    }
+
+    async fn issue_opaque(&self, tx: &mut Tx<'_>, project: Uuid) -> Result<(String, i64)> {
+        let access = token();
+        let expires_in: i64 = sqlx::query_scalar(
         "WITH issued AS (SELECT clock_timestamp() AS now),
         inserted AS (INSERT INTO mcp_tokens (project_id,digest,grant_id,scopes,expires_at)
             SELECT $1,$2,$3,$4,LEAST(issued.now+interval '5 minutes', f.expires_at)
@@ -630,15 +794,12 @@ async fn issue_access(
             RETURNING expires_at)
         SELECT floor(extract(epoch FROM (inserted.expires_at-issued.now)))::bigint FROM inserted,issued",
     )
-    .bind(project).bind(digest(&access)).bind(grant).bind(scopes).fetch_one(&mut **tx).await?;
-    if expires_in <= 0 {
-        return Err(Error::bad("invalid_grant"));
+    .bind(project).bind(digest(&access)).bind(self.id).bind(self.scopes).fetch_one(&mut **tx).await?;
+        if expires_in <= 0 {
+            return Err(Error::bad("invalid_grant"));
+        }
+        Ok((access, expires_in))
     }
-    let mut response = json!({"token_type":"Bearer","expires_in":expires_in,"access_token":access,"scope":scopes.join(" ")});
-    if let Some(renewal) = renewal {
-        response["refresh_token"] = json!(renewal);
-    }
-    Ok(Json(response).into_response())
 }
 
 #[derive(Deserialize)]

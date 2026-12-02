@@ -11,6 +11,10 @@ use sqlx::types::Json as SqlJson;
 use url::Url;
 
 const BROWSER_COOKIE: &str = "__Host-signstead-authorization";
+pub(crate) const CREDENTIAL_RESPONSE_HEADERS: [(header::HeaderName, &str); 2] = [
+    (header::CACHE_CONTROL, "no-store"),
+    (header::PRAGMA, "no-cache"),
+];
 
 pub fn router() -> Router<App> {
     Router::new()
@@ -71,30 +75,46 @@ async fn oauth_metadata(
     Extension(project): Extension<Project>,
 ) -> Result<Response> {
     let mut tx = project::active(&app, &project).await?;
-    let offline: bool = sqlx::query_scalar(
+    let (offline, dcr): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM client_resource_access a
             JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
             JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
-            WHERE a.project_id=$1 AND a.allow_offline AND c.enabled AND r.enabled)",
+            WHERE a.project_id=$1 AND a.allow_offline AND c.enabled AND r.enabled)
+         OR EXISTS (SELECT FROM api_resources WHERE project_id=$1 AND enabled AND allow_dynamic_registration AND allow_dynamic_offline),
+         EXISTS (SELECT FROM api_resources WHERE project_id=$1 AND enabled AND allow_dynamic_registration)",
     )
     .bind(project.id)
     .fetch_one(&mut *tx)
     .await?;
+    let mut scopes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT s.scope COLLATE \"C\" FROM mcp_scopes s
+         JOIN api_resources r ON (r.project_id,r.id)=(s.project_id,s.resource_id)
+         WHERE s.project_id=$1 AND r.enabled ORDER BY 1",
+    )
+    .bind(project.id)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut grants = vec!["authorization_code"];
     if offline {
         grants.push("refresh_token");
+        scopes.push("offline_access".into());
     }
     tx.commit().await?;
     let iss = project.origin()?;
-    Ok(metadata(
-        json!({"issuer":iss,"authorization_endpoint":format!("{iss}/oauth/authorize"),
+    let mut body = json!({"issuer":iss,"authorization_endpoint":format!("{iss}/oauth/authorize"),
         "token_endpoint":format!("{iss}/oauth/token"),"introspection_endpoint":format!("{iss}/oauth/introspect"),
         "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
         "jwks_uri":format!("{iss}/oauth/jwks"),"response_types_supported":["code"],"response_modes_supported":["query"],
         "grant_types_supported":grants,"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
         "introspection_endpoint_auth_methods_supported":["client_secret_basic"],"code_challenge_methods_supported":["S256"],
-        "request_uri_parameter_supported":false,"authorization_response_iss_parameter_supported":true}),
-    ))
+        "request_uri_parameter_supported":false,"authorization_response_iss_parameter_supported":true});
+    if dcr {
+        body["registration_endpoint"] = json!(format!("{iss}/oauth/register"));
+    }
+    if !scopes.is_empty() {
+        body["scopes_supported"] = json!(scopes);
+    }
+    Ok(metadata(body))
 }
 
 async fn jwks(State(app): State<App>, Extension(project): Extension<Project>) -> Result<Response> {
@@ -1036,8 +1056,17 @@ async fn exchange(
     else {
         return Ok(invalid_client());
     };
-    if input.resource.is_some() || input.grant_type == "refresh_token" || !configured.oidc_enabled {
+    if input.resource.is_some()
+        || input.grant_type == "refresh_token"
+        || !configured.oidc_enabled
+        || (input.grant_type == "authorization_code"
+            && match input.code.as_deref() {
+                Some(code) => mcp::owns_code(&mut tx, project.id, client, code).await?,
+                None => false,
+            })
+    {
         return mcp::exchange(
+            &app,
             &project,
             tx,
             client,
@@ -1104,14 +1133,14 @@ async fn exchange(
             .await?;
     let expiry = now + signing_keys::TOKEN_LIFETIME;
     let signer = signing_keys::ActiveSigner::load(&mut tx, project.id).await?;
-    let kid = signer.kid;
-    let advance_expiry = signer.last_token_expires < expiry;
     let mut claims =
         json!({"iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":expiry});
     if let Some(nonce) = request.nonce {
         claims["nonce"] = json!(nonce);
     }
-    let id_token = signer.sign(&app, project.id, claims).await?;
+    let id_token = signer
+        .issue(&mut tx, &app, project.id, "JWT", claims, expiry)
+        .await?;
     let access = token();
     let scope = request.scope.ok_or_else(Error::internal)?;
     // Consume the code atomically after signing. A concurrent exchange can sign
@@ -1139,20 +1168,15 @@ async fn exchange(
         &client.to_string(),
     )
     .await?;
-    if advance_expiry {
-        sqlx::query(
-            "UPDATE signing_keys SET last_token_expires=$4
-            WHERE project_id=$1 AND kid=$2 AND last_token_expires<$3",
-        )
-        .bind(project.id)
-        .bind(kid)
-        .bind(expiry)
-        .bind(expiry + signing_keys::EXPIRY_LEASE)
-        .execute(&mut *tx)
-        .await?;
-    }
     tx.commit().await?;
-    Ok(Json(json!({"token_type":"Bearer","expires_in":300,"access_token":access,"id_token":id_token,"scope":scope})).into_response())
+    let response = json!({
+        "token_type": "Bearer",
+        "expires_in": 300,
+        "access_token": access,
+        "id_token": id_token,
+        "scope": scope,
+    });
+    Ok((CREDENTIAL_RESPONSE_HEADERS, Json(response)).into_response())
 }
 
 async fn userinfo(

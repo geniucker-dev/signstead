@@ -200,7 +200,7 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 
 2. From another terminal, run `curl --fail http://127.0.0.1:18082/readyz`. Use private HTTPS routes with the original hostnames to check issuers, JWKS, console and member sign-in, OIDC, and MCP.
 3. Reconcile post-backup changes to roles, memberships, permissions, disabled accounts, passwords, passkeys, and long-lived credentials. Lock or reset anything you cannot verify. Check current domain control, later binding or retirement decisions, DNS, certificates, and proxy routes.
-4. Restart TXT and HTTPS verification where needed. Verify recipients before reissuing invitations or recovery links. Coordinate website sessions and business API keys with each relying party before reopening public ingress. Members need to authorize their MCP connections again. Previously issued ID tokens can still verify until expiry.
+4. Restart TXT and HTTPS verification where needed. Verify recipients before reissuing invitations or recovery links. Coordinate website sessions and business API keys with each relying party before reopening public ingress. Members need to authorize their MCP connections again. Previously issued signed OIDC ID tokens and JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance.
 
 ## Audit events and retention
 

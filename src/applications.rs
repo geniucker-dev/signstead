@@ -31,7 +31,7 @@ pub(crate) async fn configuration(
 ) -> Result<Vec<Value>> {
     let mut clients: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',c.id,'name',c.name,'enabled',c.enabled,'revision',c.revision,
-            'oidc_enabled',c.oidc_enabled,'launch_url',c.launch_url,'login_uri',c.launch_url,
+            'oidc_enabled',c.oidc_enabled,'dynamic',c.dynamic,'launch_url',c.launch_url,'login_uri',c.launch_url,
             'client_type',c.client_type,'token_auth_method',c.token_auth_method,'consent_mode',c.consent_mode,
             'allow_no_pkce',c.allow_no_pkce,
             'secret_revision',CASE WHEN c.secret_digest IS NOT NULL THEN COALESCE(c.secret_revision,c.id) END,
@@ -39,7 +39,7 @@ pub(crate) async fn configuration(
             'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris)
          FROM oauth_clients c CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
              WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
-         WHERE c.project_id=$1 ORDER BY lower(c.name),c.id",
+         WHERE c.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved) ORDER BY lower(c.name),c.id",
     ).bind(project).fetch_all(&mut **tx).await?;
     let website_connections = website_connections(tx, project, None).await?;
     let connections = project_admin::group_by_id(
@@ -325,7 +325,8 @@ struct Application {
 
 async fn load(tx: &mut Tx<'_>, project: Uuid, id: Uuid) -> Result<Application> {
     sqlx::query_as("SELECT name,launch_url,enabled,revision,oidc_enabled,client_type='native_public' AS native,
-        token_auth_method,consent_mode,allow_no_pkce FROM oauth_clients WHERE project_id=$1 AND id=$2")
+        token_auth_method,consent_mode,allow_no_pkce FROM oauth_clients
+        WHERE project_id=$1 AND id=$2 AND (NOT dynamic OR dynamic_approved)")
         .bind(project).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(Error::missing)
 }
 

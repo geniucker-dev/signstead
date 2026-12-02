@@ -692,6 +692,7 @@ async fn revoke_runtime(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
         "DELETE FROM mcp_requests WHERE project_id=$1",
         "DELETE FROM mcp_grants WHERE project_id=$1",
+        "DELETE FROM oauth_clients WHERE project_id=$1 AND dynamic AND NOT dynamic_approved",
         "DELETE FROM passkey_ceremonies WHERE scope=$1",
         "DELETE FROM project_recoveries WHERE project_id=$1",
         "DELETE FROM project_sessions WHERE project_id=$1",

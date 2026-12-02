@@ -46,17 +46,52 @@ pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> R
     } else if project.state != "active" {
         return Err(Error::missing());
     }
-    if security::requires_browser_guard(req.method())
-        && !(req.method() == axum::http::Method::POST
-            && matches!(
-                req.uri().path(),
-                "/oauth/token" | "/oauth/userinfo" | "/oauth/introspect" | "/oauth/revoke"
-            ))
-    {
+    use axum::http::Method;
+    let path = req.uri().path();
+    let cors_methods = match path {
+        "/.well-known/oauth-authorization-server"
+        | "/.well-known/openid-configuration"
+        | "/oauth/jwks" => Some("GET, OPTIONS"),
+        "/oauth/register" | "/oauth/token" | "/oauth/revoke" => Some("POST, OPTIONS"),
+        _ => None,
+    };
+    let protocol_options = req.method() == Method::OPTIONS
+        && (path.starts_with("/.well-known/") || path.starts_with("/oauth/"));
+    let protocol_post = req.method() == Method::POST
+        && matches!(
+            path,
+            "/oauth/token"
+                | "/oauth/userinfo"
+                | "/oauth/introspect"
+                | "/oauth/revoke"
+                | "/oauth/register"
+        );
+    if security::requires_browser_guard(req.method()) && !protocol_options && !protocol_post {
         security::guard(req.headers(), project.origin()?)?;
     }
+    if let (true, Some(methods)) = (protocol_options, cors_methods) {
+        return Ok((
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::ACCESS_CONTROL_ALLOW_METHODS, methods),
+                (
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    "authorization, content-type, mcp-protocol-version",
+                ),
+            ],
+            StatusCode::NO_CONTENT,
+        )
+            .into_response());
+    }
     req.extensions_mut().insert(project);
-    Ok(next.run(req).await)
+    let mut response = next.run(req).await;
+    if cors_methods.is_some() {
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            axum::http::HeaderValue::from_static("*"),
+        );
+    }
+    Ok(response)
 }
 
 async fn probe(Extension(project): Extension<Project>) -> String {

@@ -2,9 +2,31 @@ import { useI18n } from './i18n/context';
 import type { ReactNode } from 'react';
 import { SecretRotation, type SecretChange } from './secret_rotation';
 import { CopyValueField, Form, Icon, SelectField, StatusBadge } from './shared';
-import {
-  ApplicationHeader, ClientEndpoints, type ApplicationWrite, type Resource,
-} from './applications';
+import { ApplicationHeader, type ApplicationWrite, type Resource } from './applications';
+
+function ResourceEndpoints({ resource, issuer }: { resource: Resource; issuer: string }) {
+  const { t } = useI18n();
+  const jwt = resource.access_token_format === 'jwt';
+
+  return (
+    <div className="application-endpoints">
+      <CopyValueField label={t('resourceURI')} value={resource.uri} />
+      {jwt
+        ? <CopyValueField label={t('jwksURL')} value={issuer + '/oauth/jwks'} />
+        : <CopyValueField label={t('resourceID')} value={resource.id} />}
+      <CopyValueField label={t('issuerURL')} value={issuer} />
+      {resource.allow_dynamic_registration &&
+        <CopyValueField label={t('registrationEndpoint')} value={issuer + '/oauth/register'} />}
+      <details className="disclosure">
+        <summary><span>{t(jwt ? 'protocolEndpoints' : 'protocolDiscovery')}</span><Icon name="chevron-down" size={16} /></summary>
+        <div className="disclosure-body">
+          <CopyValueField label={t('oauthMetadataURL')} value={issuer + '/.well-known/oauth-authorization-server'} />
+          {jwt && <CopyValueField label={t('resourceID')} value={resource.id} />}
+        </div>
+      </details>
+    </div>
+  );
+}
 
 export function ResourceCard({
   resource, issuer, memberById, groupById, active, actions, addClient, editClient, change, changeSecret,
@@ -25,10 +47,15 @@ export function ResourceCard({
   const endpoint = `/resources/${resource.id}`;
   return (
     <section className="card" id={'resource-' + resource.id} tabIndex={-1} aria-label={resource.name}>
-      <ApplicationHeader name={resource.name} enabled={resource.enabled} badge={t('apiResource')} launchUrl={resource.launch_url || undefined} actions={actions} />
+      <ApplicationHeader name={resource.name} enabled={resource.enabled} badge={t('apiResource')} launchUrl={resource.launch_url || undefined} actions={actions}
+        meta={<>
+          <span>{t(resource.access_token_format === 'jwt' ? 'jwtTokenBadge' : 'opaqueTokenBadge')}</span>
+          {resource.allow_dynamic_registration && <span>{t('dynamicRegistrationBadge')}</span>}
+          {resource.allow_dynamic_offline && <span>{t('dynamicOfflineBadge')}</span>}
+          {resource.jwt_include_email && <span>{t('jwtEmailClaimBadge')}</span>}
+        </>} />
       <div className="card-body">
-        <ClientEndpoints id={resource.id} issuer={issuer} resource />
-        <CopyValueField label={t('resourceURI')} value={resource.uri} />
+        <ResourceEndpoints resource={resource} issuer={issuer} />
       {/* Defined Scopes */}
       <div>
         <h3 style={{ fontSize: 'var(--text-body)', color: 'var(--ink-muted)', marginBottom: '0.5rem' }}>
@@ -44,13 +71,12 @@ export function ResourceCard({
         </ul>
       </div>
 
-      {/* Secret Rotation */}
-      <SecretRotation
+      {resource.access_token_format === 'opaque' && <SecretRotation
         object={resource}
         kind="mcp-resource"
         active={active}
         change={changeSecret}
-      />
+      />}
 
       {/* 2-Column Permission Sources + Active Member Connections */}
       <div className="form-grid-2">
@@ -222,6 +248,7 @@ export function ResourceCard({
                 </StatusBadge>
               </div>
               <div className="meta-inline">
+                {client.dynamic && <span>{t('dynamicClientBadge')}</span>}
                 <span className="mono">{client.token_endpoint_auth_method}</span>
                 {client.allow_offline && <span>{t('offlineAllowed')}</span>}
               </div>

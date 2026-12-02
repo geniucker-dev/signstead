@@ -64,7 +64,8 @@ PostgreSQL 保存身份、权限、凭据和审计状态。项目内的关联以
 | 项目端点 | 职责 |
 | --- | --- |
 | `/.well-known/openid-configuration` | 发布 OIDC 发现信息。 |
-| `/.well-known/oauth-authorization-server` | 发布 OAuth 授权服务器元数据。 |
+| `/.well-known/oauth-authorization-server` | 发布 OAuth 授权服务器元数据，包括启用资源的范围和可用的动态注册端点。 |
+| `/oauth/register` | 为开启动态注册的资源登记 RFC 7591 客户端，受项目频率和未批准数量限制。 |
 | `/oauth/authorize` | 检查客户端、回调和授权请求，处理登录与同意。 |
 | `/oauth/token` | 兑换单次授权码，或轮换资源刷新令牌。 |
 | `/oauth/jwks` | 发布项目的 RS256 公钥集。 |
@@ -74,9 +75,11 @@ PostgreSQL 保存身份、权限、凭据和审计状态。项目内的关联以
 
 授权码绑定客户端、回调与适用的 PKCE 值。公开客户端和资源授权要求 `S256`。授权响应带 RFC 9207 的 `iss`，接入方应将其与当前事务预期的 Issuer 精确匹配，以避免签发方混淆。[RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html)
 
-网站登录使用受众为客户端的 RS256 ID Token，以及仅用于 UserInfo 的不透明访问令牌。资源授权使用受众为精确资源 URI 的不透明访问令牌。New API rc.52 的无 PKCE 例外仅在专门登记的机密客户端显式启用时生效。请求一旦带有 PKCE challenge，换码仍须提供正确的 verifier。[New API 接入](integrations.zh-CN.md#new-api-rc52)
+网站登录使用受众为客户端的 RS256 ID Token，以及仅用于 UserInfo 的不透明访问令牌。资源授权可以签发不透明访问令牌或 RS256 JWT，受众为精确的资源 URI。JWT 最多有效 5 分钟，按资源配置及成员同意可附带邮箱。ID Token 和资源 JWT 签发时都推进签名密钥的 `last_token_expires`，轮换时旧公钥继续通过 JWKS 发布直至保留期结束。New API rc.52 的无 PKCE 例外仅在专门登记的机密客户端显式启用时生效。请求一旦带有 PKCE challenge，换码仍须提供正确的 verifier。[New API 接入](integrations.zh-CN.md#new-api-rc52)
 
-MCP 服务在资源侧发布 RFC 9728 元数据。客户端在授权和换码中使用 RFC 8707 的 `resource`，续期时沿用原 URI。资源端每次请求用 RFC 7662 自省校验受众、主体、有效期和操作权限，并自行判断对象权限。自省服务不可用时，资源端返回 `503` 并拒绝执行工具。[MCP 与受保护的 API](integrations.zh-CN.md#mcp-与受保护的-api)
+MCP 服务在资源侧发布 RFC 9728 元数据。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 RFC 8707 的 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时，Signstead 可推断授权目标。令牌端点可从授权码或刷新令牌推断资源。同时启用 OIDC 登录的混合客户端必须在授权时提供 `resource`，才能进入资源授权流程。资源端通过 RFC 7662 自省实时校验不透明令牌的状态与范围，或使用 JWKS 验证 JWT 签名及其声明。两种方式都由资源自行判断对象权限。[MCP 与受保护的 API](integrations.zh-CN.md#mcp-与受保护的-api)
+
+动态注册的客户端在成员同意连接后才会出现在项目管理界面。后台清理和新注册请求会检查未获同意的客户端，删除创建满一小时且没有进行中授权请求的记录。运行态恢复撤销也会删除未获同意的动态客户端。
 
 ## 运行时安全与部署
 

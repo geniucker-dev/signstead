@@ -82,7 +82,11 @@ impl App {
         if now.duration_since(entry.0) >= window {
             *entry = (now, 0);
         }
-        let limit = if purpose == "oidc.authorize" { 120 } else { 12 };
+        let limit = match purpose {
+            "oidc.authorize" => 120,
+            "oauth.register" => 30,
+            _ => 12,
+        };
         if entry.1 >= limit {
             return Err(Error::busy());
         }
@@ -632,6 +636,53 @@ async fn prune_expired(db: &PgPool) {
             LIMIT $2 FOR UPDATE OF s SKIP LOCKED
         ) DELETE FROM project_sessions s USING expired e WHERE s.ctid=e.ctid",
     ).await;
+    for _ in 0..PRUNE_BATCHES_PER_TABLE {
+        match prune_dynamic_clients(db, &cutoff).await {
+            Ok(count) if count == PRUNE_BATCH as u64 => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(_) => break,
+            Err(error) => {
+                eprintln!("Could not prune expired dynamic clients: {error:?}");
+                break;
+            }
+        }
+    }
+}
+
+async fn prune_dynamic_clients(db: &PgPool, cutoff: &str) -> Result<u64> {
+    const EXPIRED: &str = "c.dynamic AND NOT c.dynamic_approved
+        AND c.created_at<=$1::text::timestamptz-interval '1 hour'
+        AND NOT EXISTS (
+            SELECT FROM mcp_requests q WHERE (q.project_id,q.client_id)=(c.project_id,c.id)
+              AND q.expires_at>$1::text::timestamptz
+        )";
+    let mut tx = db.begin().await?;
+    let projects: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT p.id FROM projects p WHERE EXISTS (
+            SELECT FROM oauth_clients c WHERE c.project_id=p.id AND {EXPIRED}
+         ) ORDER BY p.id LIMIT $2 FOR UPDATE OF p SKIP LOCKED"
+    ))
+    .bind(cutoff)
+    .bind(PRUNE_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    // A request might have committed before we acquired its project lock.
+    // Recheck with a fresh snapshot before deleting any client.
+    let deleted = sqlx::query(&format!(
+        "WITH expired AS (
+            SELECT c.ctid FROM oauth_clients c WHERE c.project_id=ANY($3) AND {EXPIRED}
+            LIMIT $2
+         ) DELETE FROM oauth_clients c USING expired e WHERE c.ctid=e.ctid"
+    ))
+    .bind(cutoff)
+    .bind(PRUNE_BATCH)
+    .bind(projects)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 async fn prune_batches(db: &PgPool, cutoff: &str, table: &str, statement: &str) {

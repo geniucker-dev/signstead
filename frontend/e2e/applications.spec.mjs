@@ -1,5 +1,5 @@
 import {expect,test} from '@playwright/test';
-import {createHash,randomBytes} from 'node:crypto';
+import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
 import {mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
@@ -91,6 +91,184 @@ async function oauthCookie(context) {
   const cookie=(await context.cookies(primary)).find(item=>item.name==='__Host-signstead-project');
   expect(cookie).toBeDefined();
   return {cookie:cookie.name+'='+cookie.value};
+}
+
+async function exerciseDynamicJwt(page, member, navigation) {
+  const name = 'JWT Notes API';
+  const connector = 'Dynamic Notes Connector';
+  const uri = rp + '/mcp/notes';
+  const redirect = rp + '/dynamic-callback';
+  await page.bringToFront();
+  await button(navigation, 'API Resources').click();
+  await button(page, 'Add API resource').click();
+  const editor = dialog(page, 'Add API resource');
+  await expect(editor).toHaveClass(/\bdialog-content-wide\b/);
+  await editor.getByLabel('Resource name', { exact: true }).fill(name);
+  await editor.getByLabel('Resource URI', { exact: true }).fill(uri);
+  const formats = editor.locator('.choice-grid');
+  await expect(formats.getByRole('radio', { name: 'Opaque token', exact: true })).toBeChecked();
+  const jwtChoice = formats.locator('.choice-card').filter({
+    has: page.getByRole('radio', { name: 'Signed JWT', exact: true }),
+  });
+  const jwtRadio = jwtChoice.getByRole('radio');
+  await expect(jwtRadio).toHaveAccessibleDescription(/RS256 at\+jwt.*5 minutes/);
+  await jwtChoice.click();
+  await expect(jwtRadio).toBeChecked();
+  await editor.getByRole('checkbox', { name: 'Allow Dynamic Client Registration (RFC 7591)' }).check();
+  const offlineOption = 'Allow dynamically registered clients to request offline access';
+  await editor.locator('.row-action-panel').getByRole('checkbox', { name: offlineOption, exact: true }).check();
+  await editor.getByLabel('Scope', { exact: true }).fill('notes:read');
+  await editor.getByLabel('Description', { exact: true }).fill('Read notes');
+  await button(editor, 'Add API resource').click();
+  await expect(editor).toHaveCount(0);
+  await expect(dialog(page, 'Resource introspection credentials')).toHaveCount(0);
+  const resourceCard = card(page, name);
+  const resourceMeta = resourceCard.locator('.card-header .meta-inline');
+  await expect(resourceMeta.getByText('JWT (RS256)', { exact: true })).toBeVisible();
+  await expect(resourceMeta.getByText('Dynamic registration', { exact: true })).toBeVisible();
+  await expect(resourceMeta.getByText('Dynamic offline', { exact: true })).toBeVisible();
+  for (const [registration, expectedGrants] of [
+    [{ redirect_uris: [redirect] }, ['authorization_code']],
+    [{
+      redirect_uris: [redirect], token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'],
+    }, ['authorization_code', 'refresh_token']],
+  ]) {
+    const response = await fixtureFetch(primary + '/oauth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(registration),
+    });
+    expect(response.status).toBe(201);
+    expect((await response.json()).grant_types).toEqual(expectedGrants);
+  }
+  await expect(button(resourceCard, 'Rotate secret')).toHaveCount(0);
+  await expect(resourceMeta.getByText('Email claim', { exact: true })).toHaveCount(0);
+
+  const endpoints = resourceCard.locator('.application-endpoints');
+  const primaryEndpoints = endpoints.locator(':scope > .copy-field').getByRole('textbox');
+  await expect(primaryEndpoints).toHaveCount(4);
+  await expect(primaryEndpoints.first()).toHaveAccessibleName('Resource URI');
+  for (const [label, value] of [
+    ['Resource URI', uri], ['JWKS URL', primary + '/oauth/jwks'],
+    ['Issuer URL', primary], ['Registration endpoint', primary + '/oauth/register'],
+  ]) {
+    const field = endpoints.getByRole('textbox', { name: label, exact: true });
+    await expect(field).toBeVisible();
+    await expect(field).toHaveValue(value);
+  }
+  const protocol = endpoints.locator('details.disclosure');
+  const metadataUrl = protocol.getByLabel('OAuth Metadata URL', { exact: true });
+  const resourceId = protocol.getByLabel('Resource ID', { exact: true });
+  await expect(metadataUrl).toBeHidden();
+  await expect(resourceId).toBeHidden();
+  await protocol.locator('summary').getByText('Protocol endpoints', { exact: true }).click();
+  await expect(metadataUrl).toBeVisible();
+  await expect(metadataUrl).toHaveValue(primary + '/.well-known/oauth-authorization-server');
+  await expect(resourceId).toBeVisible();
+  await expect(resourceId).toHaveValue(/\S+/);
+
+  await button(resourceCard, 'Edit').click();
+  const edit = dialog(page, 'Edit API resource');
+  const accessTokens = edit.getByRole('group', { name: 'Access tokens', exact: true });
+  await expect(accessTokens.getByText('Signed JWT · RS256 (at+jwt)', { exact: true })).toBeVisible();
+  await expect(accessTokens.getByRole('radio')).toHaveCount(0);
+  const emailOption = edit.getByRole('checkbox', { name: 'Include member email in JWT access tokens' });
+  const registrationOption = edit.getByRole('checkbox', { name: 'Allow Dynamic Client Registration (RFC 7591)' });
+  const offline = edit.getByRole('checkbox', { name: offlineOption, exact: true });
+  const warnings = edit.getByRole('status').and(edit.locator('.callout-warning'));
+  const emailWarning = warnings.filter({ hasText: 'Saving this change disconnects active member connections for this resource.' });
+  const offlineWarning = warnings.filter({ hasText: 'Saving this change revokes offline access and active refresh tokens for dynamically registered clients on this resource.' });
+  await expect(emailWarning).toHaveCount(0);
+  await expect(offlineWarning).toHaveCount(0);
+  await emailOption.check();
+  await expect(emailWarning).toBeVisible();
+  await expect(offline).toBeChecked();
+  await offline.uncheck();
+  await expect(offlineWarning).toBeVisible();
+  await offline.check();
+  await expect(offlineWarning).toHaveCount(0);
+  await registrationOption.uncheck();
+  await expect(offline).toHaveCount(0);
+  await expect(offlineWarning).toBeVisible();
+  await registrationOption.check();
+  await expect(offline).not.toBeChecked();
+  await expect(offlineWarning).toBeVisible();
+  await button(edit, 'Save changes').click();
+  await expect(edit).toHaveCount(0);
+  await expect(resourceMeta.getByText('Email claim', { exact: true })).toBeVisible();
+  await expect(resourceMeta.getByText('Dynamic offline', { exact: true })).toHaveCount(0);
+  await resourceCard.getByRole('combobox', { name: 'Member or group' }).selectOption({ label: email });
+  await resourceCard.getByRole('combobox', { name: 'Permission scope' }).selectOption('notes:read');
+  await button(resourceCard, 'Assign resource permission').click();
+  await expect(resourceCard.getByText('Member ' + email, { exact: true })).toBeVisible();
+
+  const metadata = await (await fixtureFetch(primary + '/.well-known/oauth-authorization-server')).json();
+  expect(metadata.registration_endpoint).toBe(primary + '/oauth/register');
+  expect(metadata.scopes_supported).toContain('notes:read');
+  const registered = await fixtureFetch(metadata.registration_endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: rp },
+    body: JSON.stringify({
+      client_name: connector, redirect_uris: [redirect], token_endpoint_auth_method: 'none',
+    }),
+  });
+  expect(registered.status).toBe(201);
+  expect(registered.headers.get('access-control-allow-origin')).toBe('*');
+  const { client_id, grant_types, token_endpoint_auth_method } = await registered.json();
+  expect(grant_types).toEqual(['authorization_code']);
+  expect(token_endpoint_auth_method).toBe('none');
+  await page.reload();
+  await button(navigation, 'API Resources').click();
+  await expect(resourceCard.getByRole('heading', { name: connector })).toHaveCount(0);
+
+  const flow = authorization(client_id, redirect);
+  const authorizationUrl = new URL(flow.url);
+  authorizationUrl.searchParams.delete('scope');
+  await member.route(redirect + '?*', route => route.fulfill({ body: 'Connector callback received' }));
+  await member.goto(authorizationUrl.href);
+  await expect(member.getByRole('heading', { name: 'Connect ' + connector })).toBeVisible();
+  await expect(member.getByText('Read notes', { exact: true })).toBeVisible();
+  const orderedDisclosure = member.locator('.consent-trust + .consent-scopes + .callout-info');
+  await expect(orderedDisclosure.getByText(
+    `If you allow this connection, signed access tokens issued to ${connector} for ${name} will include your email address (${email}).`,
+    { exact: true },
+  )).toBeVisible();
+  const decisions = member.locator('.consent-scopes + .callout-info + form.consent-actions');
+  await expect(button(decisions, 'Deny connection')).toBeVisible();
+  await Promise.all([
+    member.waitForURL(url => url.origin + url.pathname === redirect),
+    button(decisions, 'Allow connection').click(),
+  ]);
+  const result = new URL(member.url());
+  expect(result.searchParams.get('state')).toBe(flow.state);
+  const response = await fixtureFetch(metadata.token_endpoint, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', client_id, code: result.searchParams.get('code'),
+      redirect_uri: redirect, code_verifier: flow.verifier,
+    }),
+  });
+  expect(response.status).toBe(200);
+  const tokens = await response.json();
+  expect(tokens).toMatchObject({ expires_in: 300, token_type: 'Bearer', scope: 'notes:read' });
+  const [header, payload, signature] = tokens.access_token.split('.');
+  const decode = part => JSON.parse(Buffer.from(part, 'base64url').toString());
+  const jwtHeader = decode(header);
+  expect(jwtHeader).toMatchObject({ alg: 'RS256', typ: 'at+jwt', kid: expect.any(String) });
+  const { keys } = await (await fixtureFetch(metadata.jwks_uri)).json();
+  const key = createPublicKey({ format: 'jwk', key: keys.find(key => key.kid === jwtHeader.kid) });
+  expect(verify('RSA-SHA256', Buffer.from(header + '.' + payload), key, Buffer.from(signature, 'base64url'))).toBe(true);
+  expect(decode(payload)).toMatchObject({
+    iss: primary, aud: uri, client_id, scope: 'notes:read', email, email_verified: false,
+  });
+
+  await page.reload();
+  await button(navigation, 'API Resources').click();
+  await expect(resourceCard.getByRole('heading', { name: connector })).toBeVisible();
+  await expect(resourceCard.locator('.meta-inline').getByText('Dynamic', { exact: true })).toBeVisible();
+  await button(navigation, 'Applications').click();
+  await expect(card(page, connector).locator('.card-header .meta-inline').getByText('Dynamic', { exact: true })).toBeVisible();
 }
 
 test('unified applications, exact redirects, public CLI, explicit consent and system languages',async({page,browser})=>{
@@ -432,6 +610,8 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     } finally {
       await new Promise(resolve=>listener.close(resolve));
     }
+
+    await exerciseDynamicJwt(page, member, navigation);
 
     await page.bringToFront();
     await button(updated,'Delete application').click();

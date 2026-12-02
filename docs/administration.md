@@ -27,7 +27,7 @@ For an externally owned domain, set `SIGNSTEAD_DOMAIN_DNS` in `.env` to the `IP:
 
 ## Pause, resume, or retire a project
 
-Pause the project from its overview to block sign-in immediately. Signstead revokes the project’s sessions, pending invitations, authorization codes, access tokens, and MCP connections, including refresh tokens. Websites control any local sessions they have already established.
+Pause the project from its overview to block sign-in immediately. Signstead revokes the project’s sessions, pending invitations, authorization codes, opaque access tokens, and MCP connections, including refresh tokens. Previously issued signed OIDC ID tokens and JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance. Websites control any local sessions they have already established.
 
 - To resume a self-managed domain, confirm control and HTTPS configuration again in the instance console.
 - To resume a domain verified by its external owner, repeat TXT verification and the HTTPS probe.

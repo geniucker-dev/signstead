@@ -41,24 +41,65 @@ New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返�
 
 ## MCP 与受保护的 API
 
-1. 在 **API 资源**登记服务的精确 HTTPS URI 和实际支持的权限范围，保存资源 ID 及仅展示一次的自省密钥。
-2. 在**应用**中登记 **MCP / API 客户端**和回调地址。选择目标资源，为客户端设置可申请的范围上限。机密客户端按登记方式认证，公开客户端用 `none`。
-3. 在资源卡片上给成员或用户组授予具体操作权限。最终可用范围取客户端上限、成员权限和成员同意的交集。
-4. 由资源服务发布保护资源元数据。例如 `https://api.example.org/mcp` 对应 `https://api.example.org/.well-known/oauth-protected-resource/mcp`。填写精确的 `resource`、包含项目 Issuer 的 `authorization_servers` 和 `scopes_supported`。未认证请求的 Bearer 挑战应包含元数据地址。[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
-5. 客户端通过项目的 `/.well-known/oauth-authorization-server` 发现端点，使用授权码流程和 `S256` PKCE。在授权和换码中都传入精确的 `resource`，申请所需操作范围。成员确认后，Signstead 签发不透明访问令牌。[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html)
-6. 资源端每次处理受保护请求前，经 HTTPS 调用项目的 `/oauth/introspect`，用资源 ID 和自省密钥做 HTTP Basic 认证。要求 `active: true`，校验 `iss`、`aud`、`sub`、`scope` 和 `exp`。在执行前用 `(iss, sub)` 再核对目标对象的业务权限。[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
+1. 在**API 资源**中登记端点的完整 HTTPS URI，定义操作范围，并在创建时选择访问令牌格式。
+2. 在**应用**中登记 **MCP / API 客户端**，设置回调地址、资源和允许申请的范围。也可以在资源上开启动态客户端注册。
+3. 向需要访问的成员或用户组分配操作范围。只有客户端被允许申请、成员拥有且成员明确同意的范围才会签发。
+4. 在 API 服务端发布受保护资源元数据。例如，`https://api.example.org/mcp` 的元数据地址为 `https://api.example.org/.well-known/oauth-protected-resource/mcp`。将 `resource` 设为登记的准确 URI，在 `authorization_servers` 中填写项目 Issuer，并列出 `scopes_supported`。收到未经认证的请求时，在 Bearer 认证质询中提供元数据地址。[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+5. 通过项目的 `/.well-known/oauth-authorization-server` 获取授权和令牌端点。使用 `S256` PKCE。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，Signstead 可在专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时推断授权目标，也可在令牌端点根据授权码或刷新令牌确定资源。同时启用 OIDC 登录的混合客户端必须在授权时传入准确的 `resource`，才能进入资源授权流程。授权时省略 `scope` 或仅填写 `offline_access`，会申请该客户端在此资源上获准申请的全部操作范围。显式传入空 `scope` 会被拒绝。[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#resource-parameter-implementation)
 
-| 自省或权限结果 | 资源端处理 |
+### 在资源端验证访问令牌
+
+- **不透明令牌。** 保存资源 ID 和仅显示一次的自省密钥。收到请求时，用这组凭据通过 HTTPS 和 HTTP Basic 调用 `/oauth/introspect`。要求 `active: true`，并检查 `iss`、`aud`、`sub`、`exp` 和操作所需的 `scope`。自省会实时检查撤销状态，并返回签发范围与当前授权范围的交集。[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
+- **签名 JWT。** 从 Issuer 的 `/oauth/jwks` 获取公钥并按 `kid` 选取。每次请求都要校验 `typ: at+jwt` 头部字段、RS256 签名、准确的 `iss` 和 `aud`、有效的 `sub`、尚未过期的 `exp` 和操作范围。JWT 最多有效 5 分钟。成员失去的范围不会出现在后续令牌中。断开连接后无法续期，已签发 JWT 仍可在到期前通过本地验证。如果资源按邮箱匹配账号，可开启**在 JWT 访问令牌中包含成员邮箱**。同意页面会提示共享的邮箱，令牌中的 `email_verified` 为 `false`。为已有资源开启邮箱共享后，成员需要重新授权。
+
+两种方式都应使用 `(iss, sub)` 作为稳定的身份标识，并在执行工具前检查目标对象的访问权限。
+
+| 校验结果 | 资源端响应 |
 | --- | --- |
-| 缺少有效凭据 | 返回 `401` 和 Bearer 挑战。 |
-| 有效令牌缺少操作范围 | 返回 `403` 和 `insufficient_scope`。 |
-| 自省超时、失败或响应无法校验 | 返回 `503`，拒绝执行工具。下一次请求重新自省。 |
+| 缺少有效令牌 | `401`，附上 Bearer 质询 |
+| 令牌有效但缺少所需范围 | `403`，错误为 `insufficient_scope` |
+| 自省超时、失败或响应不可用 | 返回 `503`，本次不执行工具，下次请求时重新自省。 |
 
-成员可在门户解除连接，项目管理员可在资源卡片上撤销指定成员的连接。
+成员可在门户断开连接。项目管理员可在资源卡片中断开单条连接。
+
+### 动态客户端注册
+
+在资源上开启 **允许动态客户端注册（RFC 7591）** 后，OAuth 元数据会公布 `/oauth/register`。客户端无需管理员会话即可登记回调地址。Signstead 会将客户端绑定到项目中已启用且允许动态注册的资源，并授予对应的范围上限。访问仍须满足成员权限与同意。公开客户端必须显式传入 `"token_endpoint_auth_method": "none"`，可使用 HTTPS 回调或 `127.0.0.1`、`[::1]` 等环回 IP。省略此字段时默认使用 `client_secret_basic`。机密客户端须使用 HTTPS 回调，并使用注册时返回的密钥认证。[RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html)
+
+成员同意连接后，客户端才会出现在管理界面。未获同意的注册记录在创建满一小时且没有进行中的授权请求后，即可由系统自动清理。关闭某资源的动态注册后，未经同意的客户端会解除与该资源的绑定，已获同意的客户端仍可在管理界面操作。仅在资源确实需要时，才允许动态注册的客户端申请离线访问。
+
+在本机使用 MCP Inspector 网页端时，请打开 `http://127.0.0.1:6274`。Inspector 根据页面的 Origin 生成 OAuth 回调地址，而 Signstead 要求使用 HTTP 的环回回调直接填写 IP 地址。[MCP Inspector 配置](https://github.com/modelcontextprotocol/inspector/blob/main/docs/mcp-server-configuration.md)
+
+### Fast Note Sync Service（MCP）
+
+1. 在 Signstead 中创建名为 **Fast Note Sync MCP** 的**签名 JWT** 资源，URI 为 `https://fns.example.com/api/mcp`。定义 `notes:read`、`notes:write`、`files:read`、`files:write` 和 `vaults:read`，并将所需范围分配给要连接的成员或用户组。
+2. 为 ChatGPT、Claude、Cursor 等连接器开启动态注册。Signstead 对邀请登记的邮箱返回 `email_verified: false`，而 FNS 的 `email` 和 `email_or_fixed_uid` 模式仅按邮箱字符串匹配现有账号。在为多位用户开启邮箱映射前，管理员必须独立核实每位受邀的 Signstead 成员确实拥有对应的 FNS 账号，再开启**在 JWT 访问令牌中包含成员邮箱**。
+3. 将以下配置写入 FNS 的 `config.yaml`，把示例地址换成实际的 FNS 公网地址和 Signstead Issuer。单用户实例可关闭 JWT 邮箱声明，使用 `subject-mapping.mode: fixed_uid`，并将 `subject-mapping.fixed-uid` 设为目标 FNS 用户 ID。此时所有获准访问的成员都会映射到该账号。[Fast Note Sync Service OAuth 配置](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/runbook/mcp-oauth-stytch.zh-CN.md)
+
+```yaml
+server:
+  ext-api-url: "https://fns.example.com"
+oauth:
+  enabled: true
+  resource: "https://fns.example.com/api/mcp"
+  issuer: "https://login.example.com"
+  jwks-url: "https://login.example.com/oauth/jwks"
+  authorization-servers:
+    - "https://login.example.com"
+  scopes-supported: ["notes:read", "notes:write", "files:read", "files:write", "vaults:read"]
+  required-scopes: ["notes:read", "files:read", "vaults:read"]
+  subject-mapping:
+    mode: email
+    claim: email
+  stytch:
+    enabled: false
+```
+
+4. 重启 FNS，在 MCP 客户端中添加 `https://fns.example.com/api/mcp`，然后在 Signstead 登录并同意连接。
 
 ### 离线访问与刷新令牌轮换
 
-在线访问令牌有效期为 5 分钟。需要离线访问时，为客户端在指定资源上打开离线访问，并在授权请求中随操作范围一起传入 `offline_access`。成员须单独勾选同意，有效期最多 30 天。
+访问令牌最多有效 5 分钟。需要离线访问时，为客户端在指定资源上开启离线访问，并在授权请求中传入 `offline_access`。如果只需要部分操作范围，请一并列出。成员须单独勾选同意，有效期最多 30 天。
 
 刷新请求发到令牌端点，沿用客户端登记时的认证方式。
 
@@ -66,8 +107,8 @@ New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返�
 | --- | --- |
 | `grant_type` | `refresh_token` |
 | `refresh_token` | 当前刷新令牌 |
-| `resource` | 原请求中的精确资源 URI |
+| `resource` | MCP 客户端必填，使用与授权请求相同的规范资源 URI。兼容省略此参数的客户端时，Signstead 可从刷新令牌推断资源。 |
 | `client_id` | 公开客户端必填 |
-| `scope` | 可选，填写原同意范围的子集以缩小权限 |
+| `scope` | 可选，填写原同意范围的子集以缩小权限。可重复传入 `offline_access`。仅填写 `offline_access` 时保留当前仍可使用的全部已同意操作范围。 |
 
-刷新应串行执行，每次成功后立即替换旧令牌。已消费的令牌再次提交会吊销整个连接及其访问令牌，即使上次响应因网络故障丢失也是如此。发生重放后须重新授权。刷新令牌家族从首次换码起最多存续 30 天。
+刷新应串行执行，每次成功后立即替换旧令牌。已消费的令牌再次提交会吊销整个连接及其不透明访问令牌，即使上次响应因网络故障丢失也是如此。已签发的 JWT 仍按原时间到期。发生重放后须重新授权。刷新令牌家族从首次换码起最多存续 30 天。

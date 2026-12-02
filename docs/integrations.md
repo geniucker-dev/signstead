@@ -41,24 +41,65 @@ New API rc.52 reads email from UserInfo. Signstead reports invitation emails as 
 
 ## MCP and protected APIs
 
-1. In **API Resources**, register the endpoint’s exact HTTPS URI and supported scopes. Save its resource ID and one-time introspection secret.
-2. In **Applications**, register an **MCP / API client** with its callback URLs. Select the resource and the scopes the client may request. Confidential clients authenticate as registered. Public clients use `none`.
-3. Grant concrete scopes to members or groups on the resource. A scope is available only where the client’s ceiling, member permissions, and member consent overlap.
-4. On the resource server, publish protected resource metadata. For a resource at `https://api.example.org/mcp`, serve it at `https://api.example.org/.well-known/oauth-protected-resource/mcp`. Set `resource` to the exact registered URI, list the project issuer in `authorization_servers`, and advertise `scopes_supported`. Include the metadata URL in the Bearer challenge for unauthenticated requests. [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
-5. Discover endpoints at the project’s `/.well-known/oauth-authorization-server`. Send the exact `resource` in both authorization and code exchange requests, use `S256` PKCE, and request only operation scopes. The member reviews the connection before Signstead issues an opaque access token. [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html)
-6. On every protected request, call the project’s `/oauth/introspect` over HTTPS using the resource ID and secret in HTTP Basic. Require `active: true`, the expected `iss` and `aud`, a valid `sub`, an unexpired `exp`, and the operation’s scope. Check object-level access with `(iss, sub)` before execution. [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
+1. In **API Resources**, register the endpoint’s exact HTTPS URI and define its operation scopes. Choose the access token format when you create the resource.
+2. In **Applications**, register an **MCP / API client** with its callback URLs and allowed resource scopes, or enable dynamic registration on the resource.
+3. Assign operation scopes to the members or groups that need access. A client can receive a scope only when the client binding allows it, the member has it, and the member consents.
+4. Publish protected resource metadata on the API server. For `https://api.example.org/mcp`, serve it at `https://api.example.org/.well-known/oauth-protected-resource/mcp`. Set `resource` to the exact registered URI, list the project issuer in `authorization_servers`, and advertise `scopes_supported`. Include the metadata URL in the Bearer challenge for unauthenticated requests. [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+5. Discover authorization and token endpoints at the issuer’s `/.well-known/oauth-authorization-server`. Use `S256` PKCE. MCP clients must send the canonical resource URI as `resource` to both `/oauth/authorize` and `/oauth/token`, including when refreshing a token. As a compatibility fallback for clients that omit `resource`, Signstead can infer it at authorization for a dedicated MCP or API client (`oidc_enabled = false`) bound to exactly one resource, and at the token endpoint from the authorization code or refresh token. Hybrid clients with OIDC sign-in enabled must send the exact `resource` at authorization to enter the resource flow. When the authorization request omits `scope` or sends only `offline_access`, Signstead requests all operation scopes configured on that binding. An explicit empty `scope` is rejected. [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#resource-parameter-implementation)
+
+### Verify access tokens on the resource
+
+- **Opaque token.** Save the resource ID and its one-time introspection secret. For each request, call `/oauth/introspect` over HTTPS using those credentials in HTTP Basic. Require `active: true`, the expected `iss` and `aud`, a valid `sub`, an unexpired `exp`, and the operation’s scope. Introspection checks for revocation and intersects the originally issued scopes with current grants. [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
+- **Signed JWT.** Fetch the issuer’s public keys from `/oauth/jwks` and select the key by `kid`. Verify the `typ: at+jwt` header, RS256 signature, exact `iss` and `aud`, valid `sub`, unexpired `exp`, and operation scope on each request. The JWT is valid for up to five minutes. Later tokens exclude scopes the member no longer has. Disconnecting prevents renewal. An already issued JWT can still pass local verification until it expires. If the resource maps accounts by email, enable **Include member email in JWT access tokens**. Signstead shows the email during consent and sets `email_verified: false`. Turning email sharing on for an existing resource requires members to authorize again.
+
+In either mode, use `(iss, sub)` as the stable identity and enforce object-level permissions before running a tool.
 
 | Result | Resource response |
 | --- | --- |
 | No valid token | `401` with a Bearer challenge |
-| Active token lacks the required scope | `403` with `insufficient_scope` |
-| Introspection times out, fails, or returns an unusable result | `503`. Skip tool execution and require a fresh introspection on the next request. |
+| Valid token lacks the required scope | `403` with `insufficient_scope` |
+| Introspection times out, fails, or returns an unusable result | `503`. Skip tool execution and perform fresh introspection on the next request. |
 
-Members can disconnect in the portal. Project administrators can revoke individual connections in the resource card.
+Members can disconnect in the portal. Project administrators can disconnect individual connections in the resource card.
+
+### Dynamic Client Registration
+
+Enable **Allow Dynamic Client Registration (RFC 7591)** on the resource to advertise `/oauth/register` in OAuth metadata. Clients can register callback URLs without an admin session. Signstead binds each registration to the project’s enabled resources that accept dynamic registration and their operation scopes. Member permissions and consent still govern access. Public clients must explicitly send `"token_endpoint_auth_method": "none"` and can use HTTPS or a loopback IP literal such as `127.0.0.1` or `[::1]` for their callback. Omitting the method defaults to `client_secret_basic`. Confidential clients must use HTTPS callbacks and authenticate with the secret returned at registration. [RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html)
+
+The client appears in the admin workspace after a member approves a connection. Unapproved registrations without an active authorization request become eligible for automatic cleanup one hour after creation. Disabling dynamic registration removes unapproved clients’ bindings to that resource. Previously approved clients can still be managed from the workspace. Allow dynamic clients to request offline access only on resources where they need it.
+
+For the local MCP Inspector web client, open it at `http://127.0.0.1:6274`. Inspector derives the OAuth callback from the page origin, and Signstead requires an IP literal for plain HTTP loopback callbacks. [MCP Inspector configuration](https://github.com/modelcontextprotocol/inspector/blob/main/docs/mcp-server-configuration.md)
+
+### Fast Note Sync Service (MCP)
+
+1. In Signstead, create **Fast Note Sync MCP** as a **Signed JWT** resource with URI `https://fns.example.com/api/mcp`. Define `notes:read`, `notes:write`, `files:read`, `files:write`, and `vaults:read`. Assign the necessary scopes to the members or groups that will connect.
+2. Enable dynamic registration for connectors such as ChatGPT, Claude, and Cursor. Signstead sets `email_verified: false` for invited addresses, and the FNS `email` and `email_or_fixed_uid` modes match existing accounts by email string alone. Before enabling email mapping for multiple users, independently verify that each invited Signstead member owns the matching FNS account. Then enable **Include member email in JWT access tokens**.
+3. Apply the following settings in FNS `config.yaml`, substituting your public FNS origin and Signstead issuer. For a single-user installation, use `subject-mapping.mode: fixed_uid` with JWT email claims disabled and `subject-mapping.fixed-uid` set to the intended FNS user ID. All approved users then map to that account. [Fast Note Sync Service OAuth configuration](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/runbook/mcp-oauth-stytch.md)
+
+```yaml
+server:
+  ext-api-url: "https://fns.example.com"
+oauth:
+  enabled: true
+  resource: "https://fns.example.com/api/mcp"
+  issuer: "https://login.example.com"
+  jwks-url: "https://login.example.com/oauth/jwks"
+  authorization-servers:
+    - "https://login.example.com"
+  scopes-supported: ["notes:read", "notes:write", "files:read", "files:write", "vaults:read"]
+  required-scopes: ["notes:read", "files:read", "vaults:read"]
+  subject-mapping:
+    mode: email
+    claim: email
+  stytch:
+    enabled: false
+```
+
+4. Restart FNS and add its `https://fns.example.com/api/mcp` URL to the MCP client. Sign in and approve access in Signstead.
 
 ### Offline access and refresh tokens
 
-Resource access tokens last five minutes. To keep a connection available offline, allow offline access for the client on that resource and include `offline_access` in the authorization request. The member can opt in separately for up to 30 days. Request the operation scopes alongside it.
+Resource access tokens last up to five minutes. To keep a connection available offline, allow offline access for the client on that resource and include `offline_access` in the authorization request. The member can opt in separately for up to 30 days. Include operation scopes to request a subset of the configured scopes.
 
 Send refresh requests to the token endpoint with the client’s registered authentication method.
 
@@ -66,8 +107,8 @@ Send refresh requests to the token endpoint with the client’s registered authe
 | --- | --- |
 | `grant_type` | `refresh_token` |
 | `refresh_token` | The current refresh token |
-| `resource` | The original exact resource URI |
+| `resource` | Required for MCP clients. Send the same canonical resource URI used at authorization. Signstead can infer it from the refresh token as a compatibility fallback. |
 | `client_id` | Required for public clients |
-| `scope` | Optional subset of previously approved operation scopes |
+| `scope` | Optional subset of previously approved operation scopes. You may repeat `offline_access`. Sending it alone preserves all currently eligible approved operation scopes. |
 
-Serialize refreshes and replace the saved token after each success. Reusing a consumed token, including after a lost response, revokes the entire connection family and its access tokens. Start a new authorization flow after a replay. The family has an absolute 30-day lifetime from the first exchange.
+Serialize refreshes and replace the saved token after each success. Reusing a consumed token, including after a lost response, revokes the connection family and its opaque access tokens. Issued JWTs expire on their original schedule. Start a new authorization flow after a replay. The family has an absolute 30-day lifetime from the first exchange.

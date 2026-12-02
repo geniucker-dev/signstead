@@ -5,6 +5,7 @@ import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl, StatusBad
 import type { SecretState } from './secret_rotation';
 
 export type ClientType = 'confidential_web' | 'native_public';
+type AccessTokenFormat = 'opaque' | 'jwt';
 export type ApplicationScope = { scope: string; description: string };
 type ClientCredentials = Omit<SecretState, 'secret_revision'> & (
   | { client_type: 'confidential_web'; secret_revision: string }
@@ -22,6 +23,7 @@ export type ResourceClient = Pick<ResourceGrant, 'scopes' | 'allow_offline'> & {
   name: string;
   enabled: boolean;
   token_endpoint_auth_method: string;
+  dynamic?: boolean;
 };
 export type ResourceSource = { scope: string; kind: 'member' | 'group'; subject: string };
 export type ApplicationConnection = {
@@ -38,6 +40,7 @@ export type Application = ClientCredentials & {
   enabled: boolean;
   revision: string;
   oidc_enabled: boolean;
+  dynamic?: boolean;
   launch_url: string | null;
   redirect_uris: string[];
   token_auth_method: string;
@@ -46,7 +49,13 @@ export type Application = ClientCredentials & {
   resource_grants: ResourceGrant[];
   connections: ApplicationConnection[];
 };
-export type Resource = SecretState & {
+export type Resource = Omit<SecretState, 'secret_revision'> & (
+  | { access_token_format: 'opaque'; secret_revision: string }
+  | { access_token_format: 'jwt'; secret_revision: null }
+) & {
+  jwt_include_email: boolean;
+  allow_dynamic_registration: boolean;
+  allow_dynamic_offline: boolean;
   uri: string;
   enabled: boolean;
   launch_url: string | null;
@@ -366,23 +375,43 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
   );
 }
 
+const resourceFormats = {
+  opaque: { label: 'opaqueTokenOption', help: 'opaqueTokenOptionHelp', summary: 'opaqueTokenSummary' },
+  jwt: { label: 'jwtTokenOption', help: 'jwtTokenOptionHelp', summary: 'jwtTokenSummary' },
+} as const;
+
 export function ResourceEditor({ resource, close, reauth, save, register }: {
   resource?: Resource; close: () => void; reauth: ReactNode;
   save: ApplicationWrite; register: ApplicationRegister;
 }) {
   const { t } = useI18n();
   const [scopes, setScopes] = useState(resource?.scopes ?? [{ scope: '', description: '' }]);
-  return <ModalDialog open onClose={close} title={resource ? t('editApiResource') : t('addApiResource')}>
+  const [format, setFormat] = useState<AccessTokenFormat>(resource?.access_token_format ?? 'opaque');
+  const [jwtIncludeEmail, setJwtIncludeEmail] = useState(resource?.jwt_include_email ?? false);
+  const [dynamicRegistration, setDynamicRegistration] = useState(resource?.allow_dynamic_registration ?? false);
+  const [dynamicOffline, setDynamicOffline] = useState(resource?.allow_dynamic_offline ?? false);
+  const formatHelp = useId();
+  const emailHelp = useId();
+  const registrationHelp = useId();
+  const offlineHelp = useId();
+  return <ModalDialog open wide onClose={close} title={resource ? t('editApiResource') : t('addApiResource')}>
     <div className="form-stack">
       {reauth}
       <Form submit={resource ? t('saveChanges') : t('addApiResource')}
         extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
         action={async fields => {
-          const body = { name: fields.name, scopes };
+          const body = {
+            name: fields.name,
+            jwt_include_email: format === 'jwt' && jwtIncludeEmail,
+            allow_dynamic_registration: dynamicRegistration,
+            allow_dynamic_offline: dynamicRegistration && dynamicOffline,
+          };
           if (resource) await save('/resources/' + resource.id, {
-            ...body, revision: resource.revision, ...(resource.launch_url ? { launch_url: fields.launch_url || null } : {}),
+            ...body, revision: resource.revision,
+            ...(scopes !== resource.scopes ? { scopes } : {}),
+            ...(resource.launch_url ? { launch_url: fields.launch_url || null } : {}),
           }, 'PATCH');
-          else await register(fields.name.trim(), '/resources', { ...body, uri: fields.uri });
+          else await register(fields.name.trim(), '/resources', { ...body, scopes, uri: fields.uri, access_token_format: format });
           close();
         }}>
         <Field name="name" label={t('resourceName')} initial={resource?.name} maxLength={100} />
@@ -391,7 +420,67 @@ export function ResourceEditor({ resource, close, reauth, save, register }: {
         {resource?.launch_url && <Field name="launch_url" type="url" mono required={false}
           label={t('launchURLOptional')} initial={resource.launch_url}
           help={t('leaveBlankToHideTheShortcutInTheMemberPortal')} />}
-        <ScopeEditor entries={scopes} onChange={setScopes} />
+        <div className="surface-inset">
+          <fieldset className="application-fields">
+            <legend className="field-label">{t('accessTokens')}</legend>
+            {resource ? (
+              <div className="field">
+                <p className="field-label">{t(resourceFormats[format].summary)}</p>
+                <p className="field-help">{t(resourceFormats[format].help)}</p>
+              </div>
+            ) : (
+              <div className="choice-grid resource-format-grid" role="radiogroup" aria-label={t('accessTokenFormat')}>
+                {(['opaque', 'jwt'] as const).map(value => (
+                  <label key={value} className={'choice-card' + (value === format ? ' is-selected' : '')}>
+                    <input type="radio" name="access_token_format" value={value} aria-label={t(resourceFormats[value].label)}
+                      aria-describedby={formatHelp + value} checked={value === format} onChange={() => setFormat(value)} />
+                    <span className="choice-card-title">{t(resourceFormats[value].label)}</span>
+                    <span className="choice-card-desc" id={formatHelp + value}>{t(resourceFormats[value].help)}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {format === 'jwt' && <div className="field">
+              <label className="check-row">
+                <input type="checkbox" checked={jwtIncludeEmail} onChange={event => setJwtIncludeEmail(event.target.checked)} aria-describedby={emailHelp} />
+                <span>{t('includeMemberEmailInJwt')}</span>
+              </label>
+              <p className="field-help" id={emailHelp}>{t('includeMemberEmailInJwtHelp')}</p>
+            </div>}
+            {resource && !resource.jwt_include_email && jwtIncludeEmail &&
+              <Callout tone="warning" role="status">{t('includeMemberEmailDisconnectWarning')}</Callout>}
+          </fieldset>
+        </div>
+        <div className="surface-inset">
+          <fieldset className="application-fields">
+            <legend className="field-label">{t('dynamicClientRegistration')}</legend>
+            <div className="field">
+              <label className="check-row">
+                <input type="checkbox" checked={dynamicRegistration} onChange={event => {
+                  const checked = event.target.checked;
+                  setDynamicRegistration(checked);
+                  if (!checked) setDynamicOffline(false);
+                }} aria-describedby={registrationHelp} />
+                <span>{t('allowDynamicClientRegistration')}</span>
+              </label>
+              <p className="field-help" id={registrationHelp}>{t('allowDynamicClientRegistrationHelp')}</p>
+            </div>
+            {dynamicRegistration && <div className="row-action-panel">
+              <div className="field">
+                <label className="check-row">
+                  <input type="checkbox" checked={dynamicOffline} onChange={event => setDynamicOffline(event.target.checked)} aria-describedby={offlineHelp} />
+                  <span>{t('allowDynamicOffline')}</span>
+                </label>
+                <p className="field-help" id={offlineHelp}>{t('allowDynamicOfflineHelp')}</p>
+              </div>
+            </div>}
+            {Boolean(resource?.allow_dynamic_offline) && (!dynamicRegistration || !dynamicOffline) &&
+              <Callout tone="warning" role="status">{t('dynamicOfflineRevocationWarning')}</Callout>}
+          </fieldset>
+        </div>
+        <div className="surface-inset">
+          <ScopeEditor entries={scopes} onChange={setScopes} />
+        </div>
       </Form>
     </div>
   </ModalDialog>;
@@ -441,20 +530,20 @@ export function ApplicationHeader({ name, badge, enabled, launchUrl, actions, me
   );
 }
 
-export function ClientEndpoints({ id, redirectUris, issuer, resource, apiClient }: {
-  id: string; redirectUris?: string[]; issuer?: string | null; resource?: boolean; apiClient?: boolean
+export function ClientEndpoints({ id, redirectUris, issuer, apiClient }: {
+  id: string; redirectUris?: string[]; issuer?: string | null; apiClient?: boolean
 }) {
   const { t } = useI18n();
 
   return (
     <div className="application-endpoints">
-      <CopyValueField label={resource ? t('resourceID') : t('clientID')} value={id} />
+      <CopyValueField label={t('clientID')} value={id} />
       {issuer && (
         <>
           <CopyValueField label={t('issuerURL')} value={issuer} />
           <CopyValueField
-            label={resource || apiClient ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
-            value={issuer + (resource || apiClient ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
+            label={apiClient ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
+            value={issuer + (apiClient ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
         </>
       )}
       {redirectUris?.length ? (

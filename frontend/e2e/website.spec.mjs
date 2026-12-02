@@ -483,8 +483,10 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
       code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',
       ...(prompt ? {prompt} : {})
     }));
-    if (held) expect(await held.captured).toMatchObject({status:'login'});
-    else if (unfocused) {
+    if (held) {
+      expect(await held.captured).toMatchObject({status:'login'});
+      await expect(tab.getByText('Checking sign-in…', { exact: true })).toBeVisible();
+    } else if (unfocused) {
       await expect(tab.getByText('Checking sign-in…',{exact:true})).toBeVisible();
       await expect(tab.getByRole('button',{name:'Sign in',exact:true})).toHaveCount(0);
     } else await expect(tab.getByLabel('Email')).toBeVisible();

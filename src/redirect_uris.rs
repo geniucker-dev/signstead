@@ -61,7 +61,7 @@ fn validate_one(raw: &str, native: bool, reserved: impl Fn(&str) -> bool) -> Res
     Ok(())
 }
 
-fn validate(
+pub(crate) fn validate(
     app: &App,
     project: &Project,
     uris: &[String],
@@ -135,7 +135,7 @@ pub(crate) async fn replace(
     save(tx, project.id, client, native, uris).await
 }
 
-async fn save(
+pub(crate) async fn save(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,

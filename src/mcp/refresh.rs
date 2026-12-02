@@ -29,10 +29,11 @@ struct Family {
 }
 
 pub(super) async fn rotate(
+    app: &App,
     mut tx: Tx<'_>,
-    project: Uuid,
+    project: &Project,
     client: Uuid,
-    resource: Uuid,
+    resource: &ResourceTarget,
     input: &oidc::Exchange,
 ) -> Result<Response> {
     if input.code.is_some() || input.redirect_uri.is_some() || input.code_verifier.is_some() {
@@ -47,6 +48,7 @@ pub(super) async fn rotate(
         return Err(invalid());
     }
     let proof = digest(supplied);
+    let project_id = project.id;
     let family: Family = sqlx::query_as(
         "SELECT f.grant_id,g.user_id,g.scopes
          FROM mcp_grants g JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
@@ -55,10 +57,10 @@ pub(super) async fn rotate(
            AND g.client_id=$3 AND g.resource_id=$4 AND g.offline_approved
            AND f.expires_at>clock_timestamp() FOR UPDATE OF g,f",
     )
-    .bind(project)
+    .bind(project_id)
     .bind(&proof)
     .bind(client)
-    .bind(resource)
+    .bind(resource.id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(invalid)?;
@@ -70,7 +72,7 @@ pub(super) async fn rotate(
          WHERE t.project_id=$1 AND t.grant_id=$2 AND t.digest=$3
            AND f.expires_at>clock_timestamp() FOR UPDATE OF t",
     )
-    .bind(project)
+    .bind(project_id)
     .bind(family.grant_id)
     .bind(&proof)
     .fetch_optional(&mut *tx)
@@ -79,7 +81,7 @@ pub(super) async fn rotate(
     if used {
         remove(
             &mut tx,
-            project,
+            project_id,
             family.grant_id,
             family.user_id,
             "mcp.refresh_replay_revoked",
@@ -90,9 +92,9 @@ pub(super) async fn rotate(
     }
     let mut current = eligible(
         &mut tx,
-        project,
+        project_id,
         client,
-        resource,
+        resource.id,
         family.user_id,
         &family.scopes,
     )
@@ -100,26 +102,39 @@ pub(super) async fn rotate(
     if current.is_empty() {
         return Err(invalid());
     }
-    if let Some(requested) = &input.scope {
-        let requested = scopes(requested).ok_or_else(|| Error::bad("invalid_scope"))?;
-        if !requested.iter().all(|scope| current.contains(scope)) {
-            return Err(Error::bad("invalid_scope"));
+    if let Some(raw) = &input.scope {
+        let invalid_scope = || Error::bad("invalid_scope");
+        let mut operations = scope_tokens(raw).ok_or_else(invalid_scope)?;
+        operations.retain(|scope| *scope != "offline_access");
+        if !operations.is_empty() {
+            let requested = operation_scopes(operations).ok_or_else(invalid_scope)?;
+            if !requested.iter().all(|scope| current.contains(scope)) {
+                return Err(invalid_scope());
+            }
+            current = requested;
         }
-        current = requested;
     }
     sqlx::query(
         "UPDATE mcp_refresh_tokens SET used_at=clock_timestamp() WHERE project_id=$1 AND digest=$2",
     )
-    .bind(project)
+    .bind(project_id)
     .bind(&proof)
     .execute(&mut *tx)
     .await?;
-    let next = persist(&mut tx, project, family.grant_id, Some(&proof)).await?;
-    let response = issue_access(&mut tx, project, family.grant_id, &current, Some(next)).await?;
+    let next = persist(&mut tx, project_id, family.grant_id, Some(&proof)).await?;
+    let response = AccessGrant {
+        id: family.grant_id,
+        client,
+        user: family.user_id,
+        resource,
+        scopes: &current,
+    }
+    .issue(&mut tx, app, project, Some(next))
+    .await?;
     audit(
         &mut tx,
-        Some(project),
-        AuditActor::project(project, family.user_id),
+        Some(project_id),
+        AuditActor::project(project_id, family.user_id),
         "mcp.token_refreshed",
         &family.grant_id.to_string(),
     )

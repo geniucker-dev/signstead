@@ -97,7 +97,40 @@ impl ActiveSigner {
         .await?)
     }
 
-    pub(crate) async fn sign(self, app: &App, project: Uuid, claims: Value) -> Result<String> {
+    pub(crate) async fn issue(
+        self,
+        tx: &mut Tx<'_>,
+        app: &App,
+        project: Uuid,
+        typ: &'static str,
+        claims: Value,
+        expiry: i64,
+    ) -> Result<String> {
+        let kid = self.kid;
+        let advance_expiry = self.last_token_expires < expiry;
+        let signed = self.sign(app, project, typ, claims).await?;
+        if advance_expiry {
+            sqlx::query(
+                "UPDATE signing_keys SET last_token_expires=$4
+                 WHERE project_id=$1 AND kid=$2 AND last_token_expires<$3",
+            )
+            .bind(project)
+            .bind(kid)
+            .bind(expiry)
+            .bind(expiry + EXPIRY_LEASE)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(signed)
+    }
+
+    async fn sign(
+        self,
+        app: &App,
+        project: Uuid,
+        typ: &'static str,
+        claims: Value,
+    ) -> Result<String> {
         let Self {
             kid,
             kek_version,
@@ -136,7 +169,7 @@ impl ActiveSigner {
                 })
                 .as_ref()
                 .map_err(|error| Error(error.0, error.1))?;
-            let header = json!({"typ":"JWT","alg":"RS256","kid":kid});
+            let header = json!({"typ":typ,"alg":"RS256","kid":kid});
             let encode = |value: &Value| -> Result<String> {
                 let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
                 Ok(security::encode(&bytes))
@@ -273,7 +306,7 @@ impl KeyCommand {
     }
 }
 
-async fn rotate(
+pub(super) async fn rotate(
     db: &PgPool,
     project: Uuid,
     operation: &str,

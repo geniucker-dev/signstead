@@ -24,6 +24,7 @@ export type Consent = {
   callback: string;
   project: string;
   offline: boolean;
+  share_email: boolean;
   email?: string;
   review?: string;
   scopes?: ApplicationScope[];
@@ -178,6 +179,12 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                 <Callout tone="warning" role="status">
                   {t('yourAccountCannotGrantAllRequestedOperationsAskYourProject')}
                 </Callout>
+              )}
+
+              {request.status === 'consent' && request.share_email && request.email && (
+                <Callout tone="info">{t('resourceEmailDisclosure', {
+                  client: request.client, resource: request.resource, email: request.email,
+                })}</Callout>
               )}
 
               {request.status === 'consent' && (

@@ -69,7 +69,11 @@ pub(crate) async fn change(
     }
     let (table, kind, capability) = match input.kind {
         Kind::Website => ("oauth_clients", "website", "AND oidc_enabled"),
-        Kind::McpClient => ("oauth_clients", "mcp-client", "AND NOT oidc_enabled"),
+        Kind::McpClient => (
+            "oauth_clients",
+            "mcp-client",
+            "AND NOT oidc_enabled AND (NOT dynamic OR dynamic_approved)",
+        ),
         Kind::McpResource => ("api_resources", "mcp-resource", ""),
     };
     let method_column = if matches!(input.kind, Kind::McpResource) {

@@ -330,7 +330,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   }
 
   function registerApplication(project: Project): ApplicationRegister {
-    return (name, action, body) => body.client_type === 'native_public'
+    return (name, action, body) => (body.client_type === 'native_public' || (action === '/resources' && body.access_token_format === 'jwt'))
       ? changeProject(action, body)
       : prepareDelivery(project, name, action, body);
   }
@@ -1156,6 +1156,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                     <ApplicationHeader name={application.name} enabled={application.enabled}
                       badge={t(!client.oidc_enabled ? 'apiClientBadge' : client.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
                       meta={<>
+                        {client.dynamic && <span>{t('dynamicClientBadge')}</span>}
                         <span className="mono">{client.token_auth_method}</span>
                         <span className={client.allow_no_pkce ? 'meta-warning' : undefined}>
                           {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}

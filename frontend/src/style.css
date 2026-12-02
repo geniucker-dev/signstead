@@ -1209,7 +1209,7 @@ a.card-description {
 }
 
 .check-row input[type='checkbox'] {
-  margin-top: 0.2rem;
+  margin: 0.2rem 0 0;
   width: 1.1rem;
   height: 1.1rem;
   flex-shrink: 0;
@@ -2140,7 +2140,7 @@ a.card-description {
   width: min(calc(100% - 2rem), 44rem);
 }
 
-.application-kind-grid .choice-card {
+:is(.application-kind-grid, .resource-format-grid) .choice-card {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   grid-template-rows: auto 1fr;
@@ -2149,7 +2149,7 @@ a.card-description {
   padding: var(--space-3);
 }
 
-.application-kind-grid .choice-card-desc {
+:is(.application-kind-grid, .resource-format-grid) .choice-card-desc {
   grid-column: 1 / -1;
   margin-top: 0;
 }

@@ -379,7 +379,7 @@ async fn details(
     let pending = project_handoff::pending(&mut tx, id).await?;
     let summary: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
-            'application_count', (SELECT count(*) FROM oauth_clients WHERE project_id=$1),
+            'application_count', (SELECT count(*) FROM oauth_clients WHERE project_id=$1 AND (NOT dynamic OR dynamic_approved)),
             'resource_count', (SELECT count(*) FROM api_resources WHERE project_id=$1),
             'member_count', (SELECT count(*) FROM project_users WHERE project_id=$1),
             'active_admin_count', (SELECT count(*) FROM project_users
@@ -391,7 +391,7 @@ async fn details(
                     CASE WHEN a.oidc_enabled THEN 'oidc' END,
                     CASE WHEN NOT a.oidc_enabled OR EXISTS (SELECT FROM client_resource_access b
                         WHERE (b.project_id,b.client_id)=(a.project_id,a.id)) THEN 'api' END],NULL)) ORDER BY a.name,a.id)
-                FROM oauth_clients a WHERE a.project_id=$1),'[]'::jsonb),
+                FROM oauth_clients a WHERE a.project_id=$1 AND (NOT a.dynamic OR a.dynamic_approved)),'[]'::jsonb),
             'resources', COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled) ORDER BY r.name,r.id)
                 FROM api_resources r WHERE r.project_id=$1),'[]'::jsonb))",
