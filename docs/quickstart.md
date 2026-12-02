@@ -11,16 +11,14 @@
 
 ## 1. Configure the environment and initialize secrets
 
-Create `.env` next to `compose.yaml`. Run the commands in this guide from that directory.
+Clone the repository and copy the environment template. Run the remaining commands from the cloned directory.
 
-```env
-SIGNSTEAD_ADMIN_HOST=admin.example.org
-# SIGNSTEAD_IMAGE=geniucker/signstead:edge
-# SIGNSTEAD_ADMIN_PORT=18080
-# SIGNSTEAD_AUTH_PORT=18081
+```sh
+git clone https://github.com/geniucker-dev/signstead.git && cd signstead
+cp .env.example .env
 ```
 
-Compose uses `geniucker/signstead:latest` by default. Uncomment `SIGNSTEAD_IMAGE` to use development builds before the first stable release or to try changes from `main`.
+Edit `.env` and set `SIGNSTEAD_ADMIN_HOST` to your console hostname. Compose defaults to `geniucker/signstead:latest`, which tracks the latest stable release. Set `SIGNSTEAD_IMAGE=geniucker/signstead:edge` to use development builds from `main`.
 
 The default host bindings are `127.0.0.1:8080` and `127.0.0.1:8081`. If a port is in use, set the corresponding port variable. `SIGNSTEAD_PROJECT_HOSTS` can supply a comma-separated list of suggested hostnames. Set `SIGNSTEAD_DOMAIN_DNS` only when verifying an externally owned domain.
 

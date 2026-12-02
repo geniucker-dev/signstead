@@ -56,11 +56,16 @@ key_file() {
   private_file "$1" && [[ $(wc -c < "$1") -eq 32 ]]
 }
 
+file_mode() {
+  local path=$1
+  stat -c '%a' -- "$path" 2>/dev/null || stat -f '%Lp' -- "$path" 2>/dev/null
+}
+
 check_secrets_directory() {
   [[ -d secrets && ! -L secrets ]] || fail 'secrets must be a private directory, not a symbolic link.'
   local mode
   need stat
-  mode=$(stat -c '%a' -- secrets) || fail 'Cannot inspect permissions on secrets using GNU stat.'
+  mode=$(file_mode secrets) || fail 'Cannot inspect permissions on secrets using stat.'
   [[ $mode =~ ^[0-7]{1,4}$ ]] || fail 'Cannot interpret permissions on secrets.'
   (( (8#$mode & 077) == 0 )) ||
     fail 'secrets must have no group or other permissions. Review its host permissions before retrying; no files were changed.'
@@ -119,7 +124,7 @@ case ${1:-} in
     fi
 
     need docker python3 tr stat
-    stat -c '%a' -- . >/dev/null || fail 'GNU stat is unavailable. No files were changed.'
+    file_mode . >/dev/null || fail 'Cannot inspect deployment directory permissions using stat. No files were changed.'
     check_generation_tools
     volume=$(postgres_volume) || fail 'Cannot determine the PostgreSQL volume. No secrets created.'
     volumes=$(docker volume ls --format '{{.Name}}') || fail 'Cannot check PostgreSQL volumes. No secrets created.'

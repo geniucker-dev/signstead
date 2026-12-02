@@ -10,7 +10,7 @@
 | `geniucker/signstead:0.1.0` | Pin a specific release. |
 | `geniucker/signstead:0.1` | Follow patches in a minor release series. |
 | `geniucker/signstead@sha256:<digest>` | Pin the exact image by its manifest digest. |
-| `geniucker/signstead:edge` | Follow development builds from `main`, including before the first stable release. |
+| `geniucker/signstead:edge` | Follows development builds from `main`. |
 
 Take an [encrypted backup](#backup-and-isolated-recovery) before upgrading. If you pin a tag or digest, update `SIGNSTEAD_IMAGE` in `.env`. If you still use a Compose file that builds from source, switch to the image-based `compose.yaml` before pulling. Keep the existing database volume and Compose selection.
 

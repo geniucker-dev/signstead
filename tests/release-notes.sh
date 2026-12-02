@@ -45,13 +45,22 @@ section_has() {
 
 commit -m 'Initial project files'
 commit -m 'feat(setup): add initialization'
-initial_sha=$(git rev-parse --short HEAD)
 git tag v0.1.0
 [[ $(notes v0.1.0 first.md) == 'prerelease=false' ]]
-section_has first.md 'Features' "- **setup**: add initialization (\`$initial_sha\`)"
-section_has first.md 'Other Changes' 'Initial project files'
-section_has first.md 'Container Image' '`geniucker/signstead:0.1.0`'
-contains first.md 'https://github.com/example/signstead/commits/v0.1.0'
+diff -u - first.md <<'EXPECTED'
+## Highlights
+
+- Multi-tenant architecture with a dedicated sign-in domain for each project.
+- OIDC single sign-on with passwords and passkeys.
+- Fine-grained OAuth 2.0 scopes and real-time token introspection for backend APIs and MCP services.
+- Single Rust binary backed by PostgreSQL, with containers for Linux amd64 and arm64.
+
+## Container Image
+
+`geniucker/signstead:0.1.0`
+
+[Commit History](https://github.com/example/signstead/commits/v0.1.0)
+EXPECTED
 
 git switch -qc unmerged
 commit -m 'feat: unmerged version'

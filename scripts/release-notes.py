@@ -119,7 +119,22 @@ def markdown(text):
 def release_notes(tag, repo, prerelease):
     current = git("rev-parse", f"refs/tags/{tag}^{{commit}}").strip()
     previous = previous_tag(current, prerelease)
-    revision = f"refs/tags/{previous}..{current}" if previous else current
+    container_image = ("## Container Image", "", f"`geniucker/signstead:{tag[1:]}`", "")
+    url = f"https://github.com/{repo}"
+    if previous is None:
+        return "\n".join((
+            "## Highlights",
+            "",
+            "- Multi-tenant architecture with a dedicated sign-in domain for each project.",
+            "- OIDC single sign-on with passwords and passkeys.",
+            "- Fine-grained OAuth 2.0 scopes and real-time token introspection for backend APIs and MCP services.",
+            "- Single Rust binary backed by PostgreSQL, with containers for Linux amd64 and arm64.",
+            "",
+            *container_image,
+            f"[Commit History]({url}/commits/{tag})",
+        )) + "\n"
+
+    revision = f"refs/tags/{previous}..{current}"
     log = git("log", "--no-merges", "-z", "--format=%h%x00%s%x00%b", revision)
     fields = iter(log.removesuffix("\0").split("\0") if log else ())
     groups = {section: [] for section in SECTIONS}
@@ -145,13 +160,8 @@ def release_notes(tag, repo, prerelease):
         if entries:
             lines.extend((f"## {section}", "", *entries, ""))
 
-    version = tag[1:]
-    lines.extend(("## Container Image", "", f"`geniucker/signstead:{version}`", ""))
-    url = f"https://github.com/{repo}"
-    if previous:
-        lines.append(f"[Full Changelog]({url}/compare/{previous}...{tag})")
-    else:
-        lines.append(f"[Commit History]({url}/commits/{tag})")
+    lines.extend(container_image)
+    lines.append(f"[Full Changelog]({url}/compare/{previous}...{tag})")
     return "\n".join(lines) + "\n"
 
 

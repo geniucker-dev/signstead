@@ -10,7 +10,7 @@
 | `geniucker/signstead:0.1.0` | 固定到指定发布版本。 |
 | `geniucker/signstead:0.1` | 跟随 0.1 系列的最新补丁。 |
 | `geniucker/signstead@sha256:<digest>` | 固定镜像内容，适合可复现部署。 |
-| `geniucker/signstead:edge` | 跟随 `main` 的开发构建，首个正式版发布前也可使用。 |
+| `geniucker/signstead:edge` | 跟随 `main` 的开发构建。 |
 
 升级前先制作[加密备份](#备份与隔离恢复)。若固定了版本或摘要，先更新 `.env` 中的 `SIGNSTEAD_IMAGE`。如果仍用旧版的源码构建配置，先换用支持拉取镜像的 `compose.yaml`。保留原部署的数据库卷和 Compose 文件选择。
 

@@ -11,18 +11,16 @@
 
 ## 1. 配置环境并初始化密钥
 
-在包含 `compose.yaml` 的目录创建 `.env`，下文命令均在此目录执行。
+克隆仓库并复制环境变量模板。后续命令均在克隆后的目录中执行。
 
-```env
-SIGNSTEAD_ADMIN_HOST=admin.example.org
-# SIGNSTEAD_IMAGE=geniucker/signstead:edge
-# SIGNSTEAD_ADMIN_PORT=18080
-# SIGNSTEAD_AUTH_PORT=18081
+```sh
+git clone https://github.com/geniucker-dev/signstead.git && cd signstead
+cp .env.example .env
 ```
 
-Compose 默认使用 `geniucker/signstead:latest`。首个正式版发布前，或想试用最新开发版时，取消 `SIGNSTEAD_IMAGE` 那一行的注释。
+编辑 `.env`，将 `SIGNSTEAD_ADMIN_HOST` 设为控制台域名。Compose 默认使用 `geniucker/signstead:latest`，跟随最新正式版。如需使用 `main` 分支的开发构建，将 `SIGNSTEAD_IMAGE` 设为 `geniucker/signstead:edge`。
 
-宿主机默认监听 `127.0.0.1:8080` 和 `127.0.0.1:8081`。端口冲突时，可用上面的端口变量修改。`SIGNSTEAD_PROJECT_HOSTS` 可提供逗号分隔的主机名候选，`SIGNSTEAD_DOMAIN_DNS` 仅在验证外部所有者的域名时需要。
+宿主机默认监听 `127.0.0.1:8080` 和 `127.0.0.1:8081`。端口冲突时，可在 `.env` 中设置对应的端口变量。`SIGNSTEAD_PROJECT_HOSTS` 可提供逗号分隔的主机名候选，`SIGNSTEAD_DOMAIN_DNS` 仅在验证外部所有者的域名时需要。
 
 ```sh
 bash scripts/prepare-secrets.sh init

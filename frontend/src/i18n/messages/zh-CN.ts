@@ -587,7 +587,7 @@ export default defineCatalog({
   signInToReviewThisConnectionRequest: "请登录以核对此连接请求。",
   signInToSignstead: "登录 Signstead 控制台",
   signInWithAPasskey: "使用通行密钥登录",
-  signInWithYourProjectAccountToContinueToApplication: "使用你在 本项目 的账号登录，以继续访问 {{application}}。",
+  signInWithYourProjectAccountToContinueToApplication: "使用你在本项目的账号登录，以继续访问 {{application}}。",
   signInWithYourProjectAccountToContinueToApplication2: "使用你在 {{project}} 的账号登录，以继续访问 {{application}}。",
   signOut: "退出",
   signOut2: "退出此项目",
