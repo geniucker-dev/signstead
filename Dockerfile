@@ -37,6 +37,7 @@ FROM debian:12.14-slim
 WORKDIR /app
 COPY --from=rust /out/signstead /usr/local/bin/signstead
 COPY --from=ui /build/dist /app/ui
+COPY LICENSE /usr/share/licenses/signstead/LICENSE
 COPY --from=rust /build/vendor/sqlx-core-0.8.6/LICENSE-APACHE /build/vendor/sqlx-core-0.8.6/LICENSE-MIT /usr/share/licenses/signstead/sqlx-core/
 COPY --from=rust /build/vendor/sqlx-postgres-0.8.6/LICENSE-APACHE /build/vendor/sqlx-postgres-0.8.6/LICENSE-MIT /usr/share/licenses/signstead/sqlx-postgres/
 ENV SIGNSTEAD_UI_DIR=/app/ui

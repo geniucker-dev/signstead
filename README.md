@@ -2,49 +2,30 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Signstead is a self-hosted identity and authorization service built with Rust and PostgreSQL. It runs as a single binary, requires no Redis, and issues invitation and recovery links from the console so you can deploy without an external SMTP service.
+Signstead is a self-hosted, multi-tenant authentication and authorization service (OIDC / OAuth 2.0) built with Rust and PostgreSQL. It runs as a single binary, needs no additional services such as Redis, and includes English and Simplified Chinese interfaces.
 
-- Give web and native apps project-scoped OIDC sign-in with passwords and passkeys.
-- Protect APIs and MCP tools with scoped OAuth 2.0 access and token introspection.
-- Use the console and member portal in English or Simplified Chinese.
+- **Single sign-on (OIDC).** Give websites, native desktop and mobile apps, and command-line tools single sign-on with passwords and passkeys.
+- **Authorization for services and tools (OAuth 2.0 / MCP).** Protect backend APIs and MCP services with fine-grained scopes, refresh token rotation, and real-time token introspection.
+- **Strong tenant isolation.** Each project is an independent tenant with its own HTTPS login domain, OIDC issuer, member directory, passkey RP ID, and RS256 signing keys.
 
-## How Signstead is organized
+## Multi-tenant architecture
 
-| Plane | Address and default host port | Who uses it |
-| --- | --- | --- |
-| Instance console | `https://admin.example.org` · `127.0.0.1:8080` | Instance administrators create projects, bind and verify login domains, manage project lifecycle, and handle administrator handoff and emergency recovery. |
-| Project login | `https://id.example1.com` · `127.0.0.1:8081` | Members sign in, manage passwords, passkeys and active sessions, launch assigned apps, and disconnect authorized apps. |
-| Project administration | `https://id.example1.com/admin` · same project listener | Project administrators use the overview, register applications and API resources, assign access, manage members, invitations and groups, and review audit events. |
+Signstead provides two entry points for instance-wide infrastructure and day-to-day tenant administration.
 
-Each project has its own HTTPS hostname, OIDC issuer, member directory, passkey RP ID, and RS256 signing keys.
-
-## Quick start
-
-From the checkout, set your console hostname and initialize the secrets.
-
-```sh
-printf '%s\n' 'SIGNSTEAD_ADMIN_HOST=admin.example.org' > .env
-bash scripts/prepare-secrets.sh init
-```
-
-Back up `secrets/signing_kek` offline (keeping `secrets/` at `0700`), then start the stack and claim the console:
-
-```sh
-docker compose up -d
-docker compose exec signstead signstead bootstrap-token
-```
-
-**Follow the [quick start](docs/quickstart.md)** for DNS, HTTPS, the offline key backup, and your first website sign-in.
+- **Global console** (for example, `https://admin.example.org`). Instance administrators create projects, bind and verify login domains, enable or suspend projects, and handle project administrator handoffs and emergency recovery.
+- **Project login domain** (for example, `https://id.example1.com`). Each tenant has its own domain. Members sign in at the root path, manage passwords and passkeys, and launch authorized apps. At `/admin`, project administrators manage the project's members, groups, OAuth apps, API resources, and audit logs.
 
 ## Documentation
 
-| Task | Guide |
+For your first deployment, follow the **[Quick start](docs/quickstart.md)** to initialize the environment, configure the reverse proxy, and set up sign-in for your first website.
+
+| Topic | Contents |
 | --- | --- |
-| Bring up the instance | [Configure Caddy and check health](docs/quickstart.md#2-configure-caddy-and-check-health) |
-| Run a project | [Verify a login domain](docs/administration.md#custom-login-domains) · [Pause or retire a project](docs/administration.md#pause-resume-or-retire-a-project) · [Hand off administration](docs/administration.md#administrators-and-project-handoff) · [Invite and offboard members](docs/administration.md#members-and-groups) |
-| Connect an app or service | [OIDC website](docs/integrations.md#first-party-oidc-websites) · [Native or CLI app](docs/integrations.md#native-and-cli-apps) · [New API rc.52](docs/integrations.md#new-api-rc52) · [MCP and protected APIs](docs/integrations.md#mcp-and-protected-apis) |
-| Maintain or recover an instance | [Versions and upgrades](docs/operations.md#versions-and-upgrades) · [Rotate signing keys](docs/operations.md#rotate-a-project-signing-key) · [Rotate the KEK](docs/operations.md#rewrap-storage-with-a-new-kek-version) · [Backup and recovery](docs/operations.md#backup-and-isolated-recovery) · [Audit retention](docs/operations.md#audit-events-and-retention) |
-| Understand the architecture | [System architecture and security design (简体中文)](docs/design.md#产品定位与隔离边界) |
+| [Quick start](docs/quickstart.md) | Deploy with Docker Compose, configure Caddy as the reverse proxy, claim the console, and connect your first website |
+| [Project and member administration](docs/administration.md) | [Custom login domains](docs/administration.md#custom-login-domains) · [Pause or retire a project](docs/administration.md#pause-resume-or-retire-a-project) · [Administrator handoff](docs/administration.md#administrators-and-project-handoff) · [Members and groups](docs/administration.md#members-and-groups) · [Passkeys and recovery](docs/administration.md#passkeys-and-account-recovery) |
+| [Application and service integrations](docs/integrations.md) | [OIDC websites](docs/integrations.md#first-party-oidc-websites) · [Native and CLI apps](docs/integrations.md#native-and-cli-apps) · [New API rc.52](docs/integrations.md#new-api-rc52) · [MCP and protected APIs](docs/integrations.md#mcp-and-protected-apis) |
+| [Instance operations](docs/operations.md) | [Versions and upgrades](docs/operations.md#versions-and-upgrades) · [Rotate signing keys](docs/operations.md#rotate-a-project-signing-key) · [Rotate the KEK](docs/operations.md#rewrap-storage-with-a-new-kek-version) · [Backup and isolated recovery](docs/operations.md#backup-and-isolated-recovery) · [Audit retention](docs/operations.md#audit-events-and-retention) |
+| [System architecture and security design (Simplified Chinese)](docs/design.md) | Tenant isolation boundaries, domain lifecycle, real-time permission evaluation, protocol contracts, and runtime security |
 
 ## Local development and tests
 
@@ -73,7 +54,11 @@ for suite in console-focus authorization-native; do
 done
 ```
 
-## Third-party licenses
+## License
+
+Signstead is licensed under the [Mozilla Public License 2.0](LICENSE) (MPL-2.0).
+
+Third-party components retain their respective licenses.
 
 | Component | License and source |
 | --- | --- |
@@ -81,4 +66,4 @@ done
 | `crypto-glue 0.2.3` | MPL-2.0 · [Upstream source archive](https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate) |
 | Modified SQLx 0.8.6 | `MIT OR Apache-2.0` · [sqlx-core](vendor/sqlx-core-0.8.6) · [sqlx-postgres](vendor/sqlx-postgres-0.8.6) |
 
-The upstream SQLx archive hashes are in [patches/sqlx-0.8.6.sha256](patches/sqlx-0.8.6.sha256). Use [tests/check-sqlx-vendor.sh](tests/check-sqlx-vendor.sh) to verify the vendored sources against the cached archives.
+The upstream SQLx archive hashes are in [patches/sqlx-0.8.6.sha256](patches/sqlx-0.8.6.sha256). Pass the directory containing the cached archives to [tests/check-sqlx-vendor.sh](tests/check-sqlx-vendor.sh) to verify the vendored sources.
