@@ -268,7 +268,7 @@ export function DomainPanel({
                 )}
                 {!isPausedFlow && project.host && (
                   <Form
-                    variant="danger-outline"
+                    variant="ghost-danger"
                     size="sm"
                     className="form-inline-action"
                     submit={t('releaseDomainReservation')}
@@ -534,11 +534,12 @@ export function DomainPanel({
                 <span className="kv-label">{t('domainBinding')}</span>
                 <div className="kv-value" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                   <StatusBadge tone="success">{t('active')}</StatusBadge>
-                  <StatusBadge tone="info" dot={false}>
+                  <span aria-hidden="true">·</span>
+                  <span className="tag">
                     {project.domain_operator_bound
                       ? t('operatorBound')
                       : t('verified')}
-                  </StatusBadge>
+                  </span>
                 </div>
               </div>
             </div>

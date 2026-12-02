@@ -460,7 +460,7 @@ const en = {
   optionalNotSet: "Optional · Not set",
   orConfirmWithPasskey: "or confirm with passkey",
   organizeMembersIntoGroupsToGrantApplicationAccessCleanlyAt: "Organize members into groups to grant application access cleanly at scale.",
-  orSignInWithPassword: "or sign in with password",
+  orSignInWithPassword: "Or sign in with password",
   otherSession: "Other session",
   overview: "Overview",
   partiallySet: "Partially set",

@@ -418,7 +418,7 @@ export function RemoveApplication({ name, resource, close, remove, reauth }: {
   );
 }
 
-export function ApplicationHeader({ name, badge, enabled, launchUrl, actions }: { name: string; badge: string; enabled: boolean; launchUrl?: string | null; actions?: ReactNode }) {
+export function ApplicationHeader({ name, badge, enabled, launchUrl, actions, meta }: { name: string; badge: string; enabled: boolean; launchUrl?: string | null; actions?: ReactNode; meta?: ReactNode }) {
   const { t } = useI18n();
 
   return (
@@ -426,11 +426,11 @@ export function ApplicationHeader({ name, badge, enabled, launchUrl, actions }: 
       <div className="card-header-copy">
         <div className="item-row-title">
           <h2>{name}</h2>
-          <StatusBadge tone="info" dot={false}>{badge}</StatusBadge>
           <StatusBadge tone={enabled ? 'success' : 'neutral'}>
             {enabled ? t('enabled') : t('disabled')}
           </StatusBadge>
         </div>
+        <div className="meta-inline"><span>{badge}</span>{meta}</div>
         {launchUrl
           ? <a className="card-description mono" target="_blank" rel="noreferrer" href={launchUrl}>{launchUrl}</a>
           : launchUrl === null && <p className="card-description">{t('launchURLNotSet')}</p>}
@@ -457,7 +457,7 @@ export function ClientEndpoints({ id, redirectUris, issuer, resource, apiClient 
         </>
       )}
       {redirectUris?.length ? (
-        <div className="field field-full">
+        <div className="field field-full copy-field">
           <span className="field-label">{t('redirectURIs')}</span>
           <ul className="application-uri-list mono">{redirectUris.map(uri => <li key={uri}>{uri}</li>)}</ul>
         </div>

@@ -117,7 +117,7 @@ async function pauseAndResumePersonalProject(operator,whilePaused) {
   await openInstanceProject(operator,'Personal');
   await operator.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
   await operator.getByRole('button',{name:'Pause login domain',exact:true}).click();
-  await expect(operator.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
+  await expect(operator.locator('.page-header').getByText('Paused',{exact:true})).toBeVisible();
   await whilePaused();
   await operator.getByRole('checkbox',{name:/still points to this Signstead instance/}).check();
   await operator.getByRole('button',{name:'Confirm & resume domain',exact:true}).click();

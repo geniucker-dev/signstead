@@ -60,7 +60,7 @@ export function SecretRotation({
           {active && (
             <>
               <Form
-                variant="danger-outline"
+                variant="ghost-danger"
                 size="sm"
                 submit={t('revokePreviousSecret')}
                 action={() => perform('revoke_previous')}

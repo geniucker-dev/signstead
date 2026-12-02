@@ -85,7 +85,7 @@ export function Administrators({ session, beginDelivery }: {
           <div className="item-row-title">{user.email}
             <StatusBadge tone={user.disabled ? 'danger' : 'success'}>{t(user.disabled ? 'disabled2' : 'enabled')}</StatusBadge>
           </div>
-          <Form variant={user.disabled ? 'secondary' : 'danger-outline'} size="sm" className="form-inline-action"
+          <Form variant={user.disabled ? 'secondary' : 'ghost-danger'} size="sm" className="form-inline-action"
             submit={t(user.disabled ? 'enableAdministrator' : 'disableAdministrator')} action={async () => {
               await api(`${base}/administrators/${user.id}/access`, { operation: user.disabled ? 'enable' : 'disable' });
               await refresh();
@@ -99,7 +99,7 @@ export function Administrators({ session, beginDelivery }: {
             <div className="item-row-title">{invite.email}</div>
             <div className="item-row-meta">{t('expires')} <time dateTime={invite.expires_at}>{formatDateTime(invite.expires_at)}</time></div>
           </div>
-          <Form variant="danger-outline" size="sm" className="form-inline-action" submit={t('revokeInvitation')} action={async () => {
+          <Form variant="ghost-danger" size="sm" className="form-inline-action" submit={t('revokeInvitation')} action={async () => {
             await api(`${base}/administrators/invites/${invite.id}/revoke`, {});
             await refresh();
           }} />
@@ -187,14 +187,10 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
 
   return (
     <>
-      <Topbar homeHref="/console" />
+      <Topbar auth homeHref="/console" />
       <main className="auth-stage">
         <section className="auth-card">
           <div className="auth-header">
-            <span className="auth-context-chip">
-              <Icon name="shield" size={14} />
-              {recovery ? t('consoleRecovery') : t('administratorInvitation2')}
-            </span>
             <h1>{title}</h1>
           </div>
 
@@ -237,7 +233,7 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                 <div className="kv-item">
                   <span className="kv-label">{t('grantedScope')}</span>
                   <div className="tag-list">
-                    <StatusBadge tone="info" dot={false}>{t('instanceAdministrator')}</StatusBadge>
+                    <span className="tag">{t('instanceAdministrator')}</span>
                   </div>
                 </div>
               </div>

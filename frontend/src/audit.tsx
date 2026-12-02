@@ -233,7 +233,7 @@ export function AuditPanel({ path }: { path: string }) {
                       )}
                       <time
                         dateTime={event.at}
-                        style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--ink-muted)' }}
+                        style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--ink-muted)' }}
                       >
                         {formatDateTime(event.at)}
                       </time>

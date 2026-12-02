@@ -1,3 +1,4 @@
+import { ConsentTrust } from './consent-trust';
 import { useI18n } from './i18n/context';
 import { useState, type ReactNode } from 'react';
 import {
@@ -68,14 +69,10 @@ export function McpConsent() {
 
   return (
     <>
-      <Topbar projectName={request?.project || pending.project || undefined} />
+      <Topbar auth projectName={request?.project || pending.project || undefined} />
       <main className="auth-stage">
-        <section className="auth-card">
+        <section className="auth-card auth-card-consent">
           <div className="auth-header">
-            <span className="auth-context-chip">
-              <Icon name="plug" size={14} />
-              {t('mcpAuthorizationRequest')}
-            </span>
             <h1>
               {request
                 ? t('connectClient', { client: request.client })
@@ -114,37 +111,12 @@ export function McpConsent() {
 
           {request && !failed && (
             <>
-              <div className="surface-inset">
-                <div className="kv-grid">
-                  <div className="kv-item">
-                    <span className="kv-label">{t('requestingClient')}</span>
-                    <strong className="kv-value">{request.client}</strong>
-                  </div>
-                  <div className="kv-item">
-                    <span className="kv-label">{t('targetResource')}</span>
-                    <strong className="kv-value">{request.resource}</strong>
-                    <span className="mono" style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)' }}>
-                      {request.uri}
-                    </span>
-                  </div>
-                  <div className="kv-item">
-                    <span className="kv-label">{t('callbackURL')}</span>
-                    <span className="kv-value mono" style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)' }}>
-                      {request.callback}
-                    </span>
-                  </div>
-                  {request.email && (
-                    <div className="kv-item">
-                      <span className="kv-label">{t('signedInAccount')}</span>
-                      <strong className="kv-value">{request.email}</strong>
-                    </div>
-                  )}
-                </div>
-              </div>
+              <ConsentTrust client={request.client} target={request.resource} targetLabel={t('targetResource')}
+                uri={request.uri} callback={request.callback} email={request.email} />
 
               {request.scopes && (
-                <div>
-                  <h2 style={{ fontSize: '0.875rem', marginBottom: '0.5rem' }}>
+                <div className="consent-scopes">
+                  <h2>
                     {t('requestedOperations')}
                   </h2>
                   <ul className="scope-list">
@@ -208,10 +180,11 @@ export function McpConsent() {
               {request.status === 'consent' && (
                 <Form
                   key={request.review}
-                  fullWidth
+                  className="form-stack consent-actions"
                   disabled={blocked}
                   submit={t('allowConnection')}
-                  action={fields => decide(true, fields.offline === 'on')}
+                  extraActions={<button className="btn btn-ghost-danger" name="deny" value="yes" type="submit" disabled={blocked}>{t('denyConnection')}</button>}
+                  action={fields => decide(!fields.deny, !fields.deny && fields.offline === 'on')}
                 >
                   {request.offline && (
                     <label
@@ -232,39 +205,24 @@ export function McpConsent() {
                 </Form>
               )}
 
-              <div className="btn-stack">
-                {request.review && (
-                  <Form
-                    variant="secondary"
-                    fullWidth
-                    disabled={blocked}
-                    submit={t('switchAccount')}
-                    action={() =>
-                      act(async () => {
-                        await api(projectApi + '/mcp/switch-account', {
-                          transaction,
-                          review: request.review,
-                        });
-                        refresh();
-                      })
-                    }
-                  />
-                )}
-                <Form
-                  variant="danger-outline"
-                  fullWidth
-                  disabled={blocked}
-                  submit={t('denyConnection')}
-                  action={() => decide(false)}
-                />
-              </div>
+              {request.status !== 'consent' && (
+                <Form variant="ghost-danger" disabled={blocked} submit={t('denyConnection')} action={() => decide(false)} />
+              )}
             </>
           )}
 
-          <div style={{ textAlign: 'center' }}>
-            <a href="/account" style={{ fontSize: 'var(--text-sm)' }}>
-              {t('backToYourAccount')}
-            </a>
+          <div className="consent-secondary">
+            {request?.review && !failed && (
+              <Form variant="ghost" className="form-inline-action" disabled={blocked} submit={t('switchAccount')}
+                action={() => act(async () => {
+                  await api(projectApi + '/mcp/switch-account', {
+                    transaction,
+                    review: request.review,
+                  });
+                  refresh();
+                })} />
+            )}
+            <a href="/account">{t('backToYourAccount')}</a>
           </div>
         </section>
       </main>
@@ -355,7 +313,7 @@ export function McpConnections({
               )}
             </div>
             <Form
-              variant="danger-outline"
+              variant="ghost-danger"
               size="sm"
               className="form-inline-action"
               disabled={disabled}

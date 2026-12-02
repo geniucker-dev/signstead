@@ -474,7 +474,7 @@ export function AccountSecurity({ base }: { base: string }) {
                         </button>
                         <button
                           type="button"
-                          className="btn btn-danger-outline btn-sm"
+                          className="btn btn-ghost-danger btn-sm"
                           disabled={confirm}
                           aria-expanded={isRemoving}
                           onClick={() =>
@@ -605,7 +605,7 @@ export function AccountSecurity({ base }: { base: string }) {
                     </div>
                   </div>
                   <Form
-                    variant={session.current ? 'secondary' : 'danger-outline'}
+                    variant={session.current ? 'secondary' : 'ghost-danger'}
                     size="sm"
                     className="form-inline-action"
                     submit={

@@ -77,18 +77,6 @@ type Section = 'overview' | 'members' | 'groups' | 'applications' | 'resources' 
 const base = '/api/project';
 const path = base + '/admin';
 
-function stateTone(state: Project['state']): BadgeTone {
-  switch (state) {
-    case 'active':
-      return 'success';
-    case 'draft':
-    case 'suspended':
-      return 'warning';
-    case 'retired':
-      return 'neutral';
-  }
-}
-
 function inviteTone(status: InviteStatus): BadgeTone {
   switch (status) {
     case 'accepted':
@@ -145,7 +133,6 @@ export default function ProjectAdmin() {
   const listing = details;
   const credential = delivery?.credential;
   const activeAdminCount = details?.members.filter(member => member.role === 'admin' && !member.disabled).length;
-  const stateLabel = (state: Project['state']) => t(state === 'active' ? 'active2' : state === 'draft' ? 'draft' : state === 'suspended' ? 'paused' : 'retired');
 
   function loseAccess() {
     workspaceVersion.current++;
@@ -340,7 +327,7 @@ export default function ProjectAdmin() {
           {!modalOpen && reauthenticated && <ReauthenticatedNotice />}
           {section === 'overview' && <>
             <header className="page-header"><div className="page-header-copy"><h1>{project.name}</h1></div></header>
-            <div className="stat-grid project-stat-grid">
+            <div className="project-stat-grid">
               {([
                 ['applications', t('applications'), details.applications.length],
                 ['resources', t('apiResources'), details.resources.length],
@@ -356,11 +343,13 @@ export default function ProjectAdmin() {
             <section className="card"><div className="card-body">
               <CopyValueField label={t('issuerURL')} value={project.issuer} />
               <CopyValueField label={t('oidcDiscoveryURL2')} value={project.issuer + '/.well-known/openid-configuration'} />
-              <details className="surface-inset">
-                <summary>{t('renameProject')}</summary>
-                <Form submit={t('saveChanges')} action={fields => changeProject('/rename', { name: fields.name })}>
-                  <Field name="name" label={t('projectName')} initial={project.name} />
-                </Form>
+              <details className="disclosure">
+                <summary>{t('renameProject')} <Icon name="chevron-down" /></summary>
+                <div className="disclosure-body">
+                  <Form submit={t('saveChanges')} action={fields => changeProject('/rename', { name: fields.name })}>
+                    <Field name="name" label={t('projectName')} initial={project.name} />
+                  </Form>
+                </div>
               </details>
             </div></section>
           </>}
@@ -369,13 +358,6 @@ export default function ProjectAdmin() {
             <>
               <div className="page-header">
                 <div className="page-header-copy">
-                  <span className="page-eyebrow">
-                    <span>{project.name}</span>
-                    <span>·</span>
-                    <StatusBadge tone={stateTone(project.state)}>
-                      {stateLabel(project.state)}
-                    </StatusBadge>
-                  </span>
                   <h1>{t('membersInvites')}</h1>
                   <p className="page-subtitle">
                     {t('manageProjectAccountsGeneratePrivateSingleUseInvitationLinksAnd')}
@@ -448,17 +430,10 @@ export default function ProjectAdmin() {
                               <div className="item-row-title">
                                 <AccountAvatar />
                                 <span>{member.email}</span>
-                                <StatusBadge tone={member.role === 'admin' ? 'info' : 'neutral'} dot={false}>{t(member.role === 'admin' ? 'adminRole' : 'memberRole')}</StatusBadge>
-                                {self && <span className="tag">{t('youLabel')}</span>}
-                                {member.disabled ? (
-                                  <StatusBadge tone="danger">
-                                    {t('disabled2')}
-                                  </StatusBadge>
-                                ) : (
-                                  <StatusBadge tone="success">
-                                    {t('active2')}
-                                  </StatusBadge>
-                                )}
+                              </div>
+                              <div className="item-row-meta">
+                                <span>{t(member.role === 'admin' ? 'adminRole' : 'memberRole')}</span>
+                                {self && <><span aria-hidden="true">·</span><span>{t('youLabel')}</span></>}
                               </div>
                               {lastAdmin && <p className="field-help">{t('lastProjectAdminHelp')}</p>}
                               {memberGroups.length > 0 && (
@@ -472,6 +447,9 @@ export default function ProjectAdmin() {
                               )}
                             </div>
 
+                            <StatusBadge tone={member.disabled ? 'danger' : 'success'}>
+                              {t(member.disabled ? 'disabled2' : 'active2')}
+                            </StatusBadge>
                             {project.state === 'active' && (
                               <div className="btn-group">
                                 <button type="button" className="btn btn-secondary btn-sm" disabled={lastAdmin}
@@ -497,7 +475,7 @@ export default function ProjectAdmin() {
                                 <button
                                   type="button"
                                   className={`btn btn-sm ${
-                                    member.disabled ? 'btn-secondary' : 'btn-danger-outline'
+                                    member.disabled ? 'btn-secondary' : 'btn-ghost-danger'
                                   }`}
                                   disabled={self || lastAdmin}
                                   aria-expanded={isStatusEditing}
@@ -650,7 +628,7 @@ export default function ProjectAdmin() {
                             <div className="item-row-main">
                               <div className="item-row-title">
                                 <span>{invite.email}</span>
-                                <StatusBadge tone={invite.role === 'admin' ? 'info' : 'neutral'} dot={false}>{t(invite.role === 'admin' ? 'adminRole' : 'memberRole')}</StatusBadge>
+                                <span className="tag">{t(invite.role === 'admin' ? 'adminRole' : 'memberRole')}</span>
                                 <StatusBadge tone={inviteTone(invite.status)}>
                                   {statusLabels[invite.status]}
                                 </StatusBadge>
@@ -674,7 +652,7 @@ export default function ProjectAdmin() {
                               <div className="btn-group">
                                 {invite.status === 'pending' && !['bootstrap', 'emergency'].includes(invite.purpose) && (
                                   <Form
-                                    variant="danger-outline"
+                                    variant="ghost-danger"
                                     size="sm"
                                     className="form-inline-action"
                                     submit={t('revokeInvitation')}
@@ -862,13 +840,6 @@ export default function ProjectAdmin() {
             <>
               <div className="page-header">
                 <div className="page-header-copy">
-                  <span className="page-eyebrow">
-                    <span>{project.name}</span>
-                    <span>·</span>
-                    <StatusBadge tone={stateTone(project.state)}>
-                      {stateLabel(project.state)}
-                    </StatusBadge>
-                  </span>
                   <h1>{t('groups')}</h1>
                   <p className="page-subtitle">
                     {t('organizeMembersIntoGroupsToGrantApplicationAccessCleanlyAt')}
@@ -929,9 +900,9 @@ export default function ProjectAdmin() {
                         <div className="card-header-copy">
                           <div className="item-row-title">
                             <h2>{group.name}</h2>
-                            <StatusBadge tone="neutral" dot={false}>
+                            <span className="tag">
                               {formatPlural(group.member_ids.length, { one: 'groupMembersOne', other: 'groupMembersOther' })}
-                            </StatusBadge>
+                            </span>
                           </div>
                           {assignedApps.length > 0 && (
                             <p className="card-description">
@@ -972,7 +943,7 @@ export default function ProjectAdmin() {
                         <div>
                           <h3
                             style={{
-                              fontSize: '0.875rem',
+                              fontSize: 'var(--text-body)',
                               color: 'var(--ink-muted)',
                               marginBottom: '0.5rem',
                             }}
@@ -1099,11 +1070,11 @@ export default function ProjectAdmin() {
                     <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAppDialog({ kind: 'edit', application })}>
                       {t('edit')}
                     </button>
-                    <Form size="sm" variant={application.enabled ? 'danger-outline' : 'secondary'}
+                    <Form size="sm" variant={application.enabled ? 'ghost-danger' : 'secondary'}
                       className="form-inline-action"
                       submit={application.enabled ? t('disable') : t('enable')}
                       action={() => changeProject(endpoint, { revision: application.revision, enabled: !application.enabled }, 'PATCH')} />
-                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => setAppDialog({ kind: 'delete', application })}>
+                    <button type="button" className="btn btn-ghost-danger btn-sm" onClick={() => setAppDialog({ kind: 'delete', application })}>
                       {t('deleteApplication')}
                     </button>
                   </div>
@@ -1119,18 +1090,18 @@ export default function ProjectAdmin() {
                   <section className="card" key={application.id} aria-label={application.name}>
                     <ApplicationHeader name={application.name} enabled={application.enabled}
                       badge={t(!client.oidc_enabled ? 'apiClientBadge' : client.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
+                      meta={<>
+                        <span className="mono">{client.token_auth_method}</span>
+                        <span className={client.allow_no_pkce ? 'meta-warning' : undefined}>
+                          {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}
+                        </span>
+                        {client.oidc_enabled && <span>
+                          {client.consent_mode === 'explicit' ? t('askForConsent') : t('skipConsentFirstParty')}
+                        </span>}
+                      </>}
                       launchUrl={client.oidc_enabled ? client.launch_url : undefined} actions={actions} />
                     <div className="card-body">
                       <ClientEndpoints id={client.id} issuer={project.issuer} redirectUris={client.redirect_uris} apiClient={!client.oidc_enabled} />
-                      <div className="tag-list">
-                        <StatusBadge tone="info" dot={false}>{client.token_auth_method}</StatusBadge>
-                        <StatusBadge tone={client.allow_no_pkce ? 'warning' : 'neutral'} dot={false}>
-                          {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}
-                        </StatusBadge>
-                        {client.oidc_enabled && <StatusBadge tone="neutral" dot={false}>
-                          {client.consent_mode === 'explicit' ? t('askForConsent') : t('skipConsentFirstParty')}
-                        </StatusBadge>}
-                      </div>
                       {client.client_type === 'confidential_web' && (
                         <SecretRotation object={client} kind={client.oidc_enabled ? 'website' : 'mcp-client'} active={active}
                           change={(name, body) => changeSecret(project, name, body)} />
@@ -1139,7 +1110,7 @@ export default function ProjectAdmin() {
                       <div className="form-grid-2">
                         {/* Group Assignments */}
                         <div className="surface-inset">
-                          <h3 style={{ fontSize: '0.9rem' }}>
+                          <h3 style={{ fontSize: 'var(--text-body)' }}>
                             {t('groupAssignments')}
                           </h3>
                           {groupGrants.length === 0 ? (
@@ -1207,7 +1178,7 @@ export default function ProjectAdmin() {
 
                         {/* Direct Member Access */}
                         <div className="surface-inset">
-                          <h3 style={{ fontSize: '0.9rem' }}>
+                          <h3 style={{ fontSize: 'var(--text-body)' }}>
                             {t('directMemberAccess')}
                           </h3>
                           {directGrants.length === 0 ? (
@@ -1278,7 +1249,7 @@ export default function ProjectAdmin() {
                         <div>
                           <h3
                             style={{
-                              fontSize: '0.875rem',
+                              fontSize: 'var(--text-body)',
                               color: 'var(--ink-muted)',
                               marginBottom: '0.5rem',
                             }}
@@ -1325,7 +1296,7 @@ export default function ProjectAdmin() {
                                   <strong>{connection.member}</strong>
                                   <p>{connection.scopes.join(' · ')}</p>
                                 </div>
-                                {active && <Form size="sm" variant="danger-outline" submit={t('disconnect')}
+                                {active && <Form size="sm" variant="ghost-danger" submit={t('disconnect')}
                                   action={() => changeProject(endpoint + '/disconnect', { id: connection.user_id, kind: 'website' })} />}
                               </li>
                             ))}
@@ -1345,7 +1316,7 @@ export default function ProjectAdmin() {
                                   setSection('resources');
                                   setResourceTarget(grant.resource_id);
                                 }}>{grant.resource_name}</a>
-                                {grant.allow_offline && <StatusBadge tone="info" dot={false}>{t('offlineAllowed')}</StatusBadge>}
+                                {grant.allow_offline && <span className="tag">{t('offlineAllowed')}</span>}
                               </div>
                               <div className="tag-list">{grant.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
                             </div>
@@ -1361,7 +1332,7 @@ export default function ProjectAdmin() {
                               <strong>{connection.member}</strong>
                               <p>{connection.resource} · {connection.scopes.join(' · ')}</p>
                             </div>
-                            {active && <Form size="sm" variant="danger-outline" submit={t('disconnect')}
+                            {active && <Form size="sm" variant="ghost-danger" submit={t('disconnect')}
                               action={() => changeProject(endpoint + '/disconnect', { id: connection.id, kind: 'resource' })} />}
                           </li>)}
                         </ul>
@@ -1406,10 +1377,10 @@ export default function ProjectAdmin() {
                     <button type="button" className="btn btn-secondary btn-sm" onClick={() => setResourceDialog({ kind: 'edit', resource })}>
                       {t('edit')}
                     </button>
-                    <Form size="sm" variant={resource.enabled ? 'danger-outline' : 'secondary'} className="form-inline-action"
+                    <Form size="sm" variant={resource.enabled ? 'ghost-danger' : 'secondary'} className="form-inline-action"
                       submit={resource.enabled ? t('disable') : t('enable')}
                       action={() => changeProject('/resources/' + resource.id, { revision: resource.revision, enabled: !resource.enabled }, 'PATCH')} />
-                    <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => setResourceDialog({ kind: 'delete', resource })}>
+                    <button type="button" className="btn btn-ghost-danger btn-sm" onClick={() => setResourceDialog({ kind: 'delete', resource })}>
                       {t('deleteApiResource')}
                     </button>
                   </div>} />;
@@ -1448,13 +1419,6 @@ export default function ProjectAdmin() {
             <>
               <div className="page-header">
                 <div className="page-header-copy">
-                  <span className="page-eyebrow">
-                    <span>{project.name}</span>
-                    <span>·</span>
-                    <StatusBadge tone={stateTone(project.state)}>
-                      {stateLabel(project.state)}
-                    </StatusBadge>
-                  </span>
                   <h1>{t('auditLog')}</h1>
                   <p className="page-subtitle">
                     {t('filterSecuritySensitiveProjectEventsByPrefixOutcomeUTCRange')}
@@ -1534,7 +1498,7 @@ export default function ProjectAdmin() {
                     </div>
                     <div className="kv-item">
                       <span className="kv-label">{t('loginDomain')}</span>
-                      <span className="kv-value mono" style={{ fontSize: '0.84rem' }}>
+                      <span className="kv-value mono" style={{ fontSize: 'var(--text-sm)' }}>
                         {delivery.project.host}
                       </span>
                     </div>

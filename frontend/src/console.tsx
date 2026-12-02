@@ -353,7 +353,7 @@ function Console() {
   const consoleHome = claimPage ? '/console' : entry;
 
   return <>
-    <Topbar homeHref="/console" email={listing?.email} onToggleMobileMenu={listing ? () => setMenuOpen(!menuOpen) : undefined}
+    <Topbar auth={!listing} homeHref="/console" email={listing?.email} onToggleMobileMenu={listing ? () => setMenuOpen(!menuOpen) : undefined}
       mobileMenuOpen={menuOpen} rightSlot={listing && <Form variant="secondary" size="sm" submitIcon="logout"
         className="form-inline-action" disabled={deliveryBusy} submit={t('signOut')} action={async () => {
           await api(base + '/logout', {});
@@ -364,10 +364,6 @@ function Console() {
         <main className="auth-stage">
           <section className="auth-card">
             <div className="auth-header">
-              <span className="auth-context-chip">
-                <Icon name={claimPage ? 'shield' : 'lock'} size={14} />
-                {claimPage ? t('initialInstanceSetup') : t('adminConsole')}
-              </span>
               <h1>
                 {claimPage
                   ? t('createYourAdministratorAccount')
@@ -483,7 +479,7 @@ function Console() {
               setInitialEnabled(true); setInitialEmail(listing.email); setCreateHost(''); setCreate(true);
             }}><Icon name="plus" /> {t('newProject')}</button>}
           </header>
-          {listing.projects.length ? <section className="card">
+          {listing.projects.length ? <section className="card project-index">
             <ul className="item-list">{listing.projects.map(item => <li className="item-row" key={item.id}>
               <div className="item-row-main">
                 <div className="item-row-title">
@@ -507,9 +503,9 @@ function Console() {
           {!details && !error && <p role="status">{t('loading')}</p>}
           {project && details && <>
             <header className="page-header">
-              <div className="page-header-copy">
-                <div className="page-eyebrow"><StatusBadge tone={stateTone(project.state)}>{stateLabel(project.state)}</StatusBadge></div>
+              <div className="page-heading-status">
                 <h1>{project.name}</h1>
+                <StatusBadge tone={stateTone(project.state)}>{stateLabel(project.state)}</StatusBadge>
               </div>
               {active && details.summary.active_admin_count > 0 && <a className="btn btn-primary" href={project.issuer + '/admin'} target="_blank" rel="noreferrer">
                 {t('openProjectAdmin')} <Icon name="external" /></a>}
@@ -547,7 +543,7 @@ function Console() {
                     <div className="item-row-main"><div className="item-row-title">{invite.email} <StatusBadge tone="warning">{t('pending')}</StatusBadge></div>
                       <div className="item-row-meta">{t('expires')} <time dateTime={invite.expires_at}>{formatDateTime(invite.expires_at)}</time></div>
                     </div>
-                    <Form variant="danger-outline" size="sm" className="form-inline-action" submit={t('revokeInvitation')}
+                    <Form variant="ghost-danger" size="sm" className="form-inline-action" submit={t('revokeInvitation')}
                       action={() => changeProject('/admin-invites/' + invite.id + '/revoke', {})} />
                   </li>)}
                 </ul>}
@@ -555,7 +551,7 @@ function Console() {
               <section className="card">
                 <div className="card-header"><h2>{t('accessApplicationSummary')}</h2></div>
                 <div className="card-body">
-                  <div className="stat-grid project-stat-grid">
+                  <div className="project-stat-grid">
                     {[
                       [t('applications'), details.summary.application_count], [t('apiResources'), details.summary.resource_count], [t('members'), details.summary.member_count],
                       [t('projectAdminDirectory'), details.summary.active_admin_count], [t('groups'), details.summary.group_count],
@@ -604,7 +600,7 @@ function Console() {
                           {t('stopsMemberSignInAndImmediatelyRevokesSignsteadSessionsPending')}
                         </p>
                         <Form
-                          variant="danger-outline"
+                          variant="ghost-danger"
                           size="sm"
                           submit={t('pauseLoginDomain')}
                           action={() => changeProjectLifecycle('/domain/pause', {})}

@@ -356,7 +356,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   try {
     await page.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
     await page.getByRole('button',{name:'Pause login domain'}).click();
-    await expect(page.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
+    await expect(page.locator('.page-header').getByText('Paused',{exact:true})).toBeVisible();
   } finally {
     await latePost.release();
   }
@@ -403,7 +403,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   try {
     await page.getByLabel('Confirm this change').check();
     await page.getByRole('button',{name:'Permanently retire project'}).click();
-    await expect(page.locator('.page-eyebrow').getByText('Retired',{exact:true})).toBeVisible();
+    await expect(page.locator('.page-header').getByText('Retired',{exact:true})).toBeVisible();
   } finally {
     await releaseRetire();
   }
@@ -420,7 +420,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await openOverview(page,'Second');
   await page.getByRole('checkbox',{name:/Pause sign-in and revoke/}).check();
   await page.getByRole('button',{name:'Pause login domain'}).click();
-  await expect(page.locator('.page-eyebrow').getByText('Paused',{exact:true})).toBeVisible();
+  await expect(page.locator('.page-header').getByText('Paused',{exact:true})).toBeVisible();
   const secondPath='/projects/'+(await control(page,'/projects')).body.projects.find(project=>project.name==='Second').id;
   const secondProject=(await control(page,secondPath)).body.project;
   const review=await control(page,secondPath+'/domain/recheck',{

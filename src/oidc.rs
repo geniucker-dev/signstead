@@ -702,9 +702,15 @@ async fn authorization_context(
         ("login", None, None)
     };
     tx.commit().await?;
-    Ok(Json(
-        json!({"status":status,"email":email,"client":website.name,"application":website.name,"scopes":request.scopes(),"review":review}),
-    ))
+    Ok(Json(json!({
+        "status": status,
+        "email": email,
+        "client": website.name,
+        "application": website.name,
+        "scopes": request.scopes(),
+        "review": review,
+        "callback": request.redirect_uri,
+    })))
 }
 
 async fn cancel_authorization(

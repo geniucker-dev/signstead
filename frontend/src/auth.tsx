@@ -2,6 +2,7 @@ import { I18nProvider, useI18n } from './i18n/context';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { McpConnections, McpConsent, type McpConnection } from './mcp';
+import { ConsentTrust, Monogram } from './consent-trust';
 import { AccountSecurity, ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { usePendingAuthorization } from './pending-authorization';
 import {
@@ -17,7 +18,6 @@ import {
   MemberProfileFields,
 
   PasswordField,
-  StatusBadge,
   Topbar,
 
   useLinkToken,
@@ -40,7 +40,7 @@ const authorizationPath =
 
 type Authorization = { email?: string; client: string } & (
   | { status: 'login' | 'denied' }
-  | { status: 'ready' | 'consent_required'; review: string; scopes: string[] }
+  | { status: 'ready' | 'consent_required'; review: string; scopes: string[]; callback: string }
 );
 type Profile = { display_name: string | null; username: string | null; revision: string };
 type Account = {
@@ -52,12 +52,6 @@ type Account = {
   apps: { id: string; name: string; launch_url: string; kind: 'website' | 'resource' }[];
   connections: McpConnection[];
 };
-
-function appMonogram(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) return (Array.from(parts[0])[0] + Array.from(parts[1])[0]).toUpperCase();
-  return Array.from(name.trim()).slice(0, 2).join('').toUpperCase() || 'A';
-}
 
 function safeHost(uri: string): string {
   try {
@@ -247,21 +241,12 @@ function Auth() {
 
   // ======================== MEMBER PORTAL & SECURITY (/account, /account/security) ========================
   if (account) {
-    const savedDisplayName = member?.profile.display_name?.trim() || '';
-    const savedUsername = member?.profile.username?.trim() || '';
-    const profileState: 'unset' | 'partial' | 'set' =
-      !savedDisplayName && !savedUsername
-        ? 'unset'
-        : savedDisplayName && savedUsername
-          ? 'set'
-          : 'partial';
-
     return (
       <>
         <Topbar projectName={projectName || undefined} rightSlot={member?.role === 'admin' && (
           <a className="btn btn-primary btn-sm" href="/admin">{t('manageProject')}</a>
         )} />
-        <main className="portal-stage">
+        <main className={securityPage ? 'portal-stage' : 'portal-stage portal-account'}>
           {Boolean(error) && (
             <Callout tone="danger" role="alert">
               {formatError(error)}
@@ -313,16 +298,14 @@ function Auth() {
                     <div className="app-grid">
                       {member.apps.map(app => (
                         <a className="app-tile" key={app.kind + app.id} href={app.launch_url}>
-                          <span className="app-tile-icon" aria-hidden="true">
-                            {appMonogram(app.name)}
-                          </span>
+                          <Monogram name={app.name} />
                           <div style={{ minWidth: 0, flex: 1 }}>
-                            <strong style={{ display: 'block', fontSize: '0.92rem' }}>
+                            <strong style={{ display: 'block', fontSize: 'var(--text-body)' }}>
                               {app.name}
                             </strong>
                             <span
                               className="field-help mono truncate"
-                              style={{ display: 'block', fontSize: 'var(--text-xs)' }}
+                              style={{ display: 'block', fontSize: 'var(--text-sm)' }}
                             >
                               {safeHost(app.launch_url)}
                             </span>
@@ -344,37 +327,13 @@ function Auth() {
               <section className="card">
                 <div className="card-header">
                   <div className="card-header-copy">
-                    <div className="item-row-title">
-                      <h2>{t('profile')}</h2>
-                      {profileState === 'unset' ? (
-                        <StatusBadge tone="neutral" dot={false}>
-                          {t('notSet')}
-                        </StatusBadge>
-                      ) : profileState === 'partial' ? (
-                        <StatusBadge tone="info" dot={false}>
-                          {t('partiallySet')}
-                        </StatusBadge>
-                      ) : (
-                        <StatusBadge tone="success" dot={false}>
-                          {t('configured')}
-                        </StatusBadge>
-                      )}
-                    </div>
+                    <h2>{t('profile')}</h2>
                     <p className="card-description">
                       {t('sharedProfileInformation')}
                     </p>
                   </div>
                 </div>
                 <div className="card-body">
-                  {profileState === 'unset' && (
-                    <Callout
-                      tone="info"
-                      title={t('profileDetailsAreOptional')}
-                    >
-                      {t('neitherYourDisplayNameNorUsernameIsSetYetBoth')}
-                    </Callout>
-                  )}
-
                   {Boolean(profileChanged) && (
                     <Callout tone="danger" role="alert">
                       {formatError(profileChanged)}
@@ -457,16 +416,10 @@ function Auth() {
 
   return (
     <>
-      <Topbar projectName={projectName || undefined} />
+      <Topbar auth projectName={projectName || undefined} />
       <main className="auth-stage">
-        <section className="auth-card">
+        <section className={authorization?.status === 'consent_required' ? 'auth-card auth-card-consent' : 'auth-card'}>
           <div className="auth-header">
-            {projectName && (
-              <span className="auth-context-chip">
-                <Icon name="globe" size={14} />
-                {projectName}
-              </span>
-            )}
             <h1>{authHeading}</h1>
             {authorization?.status === 'login' && !failed && (
               <p className="card-description">
@@ -540,7 +493,7 @@ function Auth() {
               {inviteRole === 'admin' && (
                 <div className="form-stack">
                   <div className="item-row-title">
-                    <StatusBadge tone="info" dot={false}>{t('projectAdminRole')}</StatusBadge>
+                    <span className="tag">{t('projectAdminRole')}</span>
                   </div>
                   <p className="field-help">{t('projectAdminInviteExplanation')}</p>
                 </div>
@@ -712,9 +665,11 @@ function Auth() {
 
               {authorization.status === 'consent_required' && (
                 <>
-                  <div className="surface-inset">
-                    <p>{t('signedInAccount')} · <strong>{authorization.email}</strong></p>
-                    <p>{t('requestedInformation')}</p>
+                  <ConsentTrust client={authorization.client}
+                    target={projectName || location.hostname} targetLabel={t('project')}
+                    callback={authorization.callback} email={authorization.email} />
+                  <div className="consent-scopes">
+                    <h2>{t('requestedInformation')}</h2>
                     <ul className="scope-list">
                       {authorization.scopes.map(scope => (
                         <li className="scope-item" key={scope}>
@@ -725,9 +680,9 @@ function Auth() {
                       ))}
                     </ul>
                   </div>
-                  <Form fullWidth disabled={pending.blocked}
+                  <Form className="form-stack consent-actions" disabled={pending.blocked}
                     submit={t('allow')}
-                    extraActions={<button className="btn btn-secondary btn-full" name="deny" value="yes" type="submit" disabled={pending.blocked}>{t('deny')}</button>}
+                    extraActions={<button className="btn btn-ghost-danger" name="deny" value="yes" type="submit" disabled={pending.blocked}>{t('deny')}</button>}
                     action={async fields => {
                       if (!pending.canSubmit()) return;
                       try {
@@ -770,42 +725,47 @@ function Auth() {
                 </>
               )}
 
-              {authorization.status !== 'login' && (
-                <Form
-                  variant="secondary"
-                  fullWidth
-                  disabled={pending.blocked}
-                  submit={t('switchAccount')}
-                  action={async () => {
-                    if (!pending.canSubmit()) return;
-                    await api(base + '/logout', {});
-                    pending.refresh();
-                  }}
-                />
-              )}
+              <div className={authorization.status === 'consent_required' ? 'consent-secondary' : 'btn-stack'}>
+                {authorization.status !== 'login' && (
+                  <Form
+                    variant={authorization.status === 'consent_required' ? 'ghost' : 'secondary'}
+                    className={authorization.status === 'consent_required' ? 'form-inline-action' : undefined}
+                    fullWidth={authorization.status !== 'consent_required'}
+                    disabled={pending.blocked}
+                    submit={t('switchAccount')}
+                    action={async () => {
+                      if (!pending.canSubmit()) return;
+                      await api(base + '/logout', {});
+                      pending.refresh();
+                    }}
+                  />
+                )}
 
-              {authorization.status !== 'consent_required' && (
-                <Form
-                  variant="ghost"
-                  fullWidth
-                  disabled={pending.blocked}
-                  submit={t('returnToApplication')}
-                  action={async () => {
-                    if (!pending.canSubmit()) return;
-                    try {
-                      const result = await api<{ location: string }>(
-                        base + '/authorization/cancel',
-                        { transaction },
-                      );
-                      location.assign(result.location);
-                    } catch (err) {
-                      if (err instanceof ApiError && err.message === 'invalid_authorization') {
-                        pending.fail(err);
-                      } else throw err;
-                    }
-                  }}
-                />
-              )}
+                {authorization.status === 'consent_required' ? (
+                  <a href="/account">{t('backToYourAccount')}</a>
+                ) : (
+                  <Form
+                    variant="ghost"
+                    fullWidth
+                    disabled={pending.blocked}
+                    submit={t('returnToApplication')}
+                    action={async () => {
+                      if (!pending.canSubmit()) return;
+                      try {
+                        const result = await api<{ location: string }>(
+                          base + '/authorization/cancel',
+                          { transaction },
+                        );
+                        location.assign(result.location);
+                      } catch (err) {
+                        if (err instanceof ApiError && err.message === 'invalid_authorization') {
+                          pending.fail(err);
+                        } else throw err;
+                      }
+                    }}
+                  />
+                )}
+              </div>
             </div>
           )}
         </section>

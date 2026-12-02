@@ -1,162 +1,135 @@
-/* ==========================================================================
-   Signstead Design Tokens — "Steadfast Precision"
-   Zero-dependency CSS custom properties for React + Radix self-hosted console
-   and project authentication portal. WCAG AA/AAA verified in EN & 简体中文.
-   ========================================================================== */
-
+/* Signstead design tokens */
 :root {
   color-scheme: light;
 
-  /* ---- 1. Primitive Palette ---------------------------------------------- */
-  /* Warm Architectural Stone Neutrals */
-  --st-stone-25: #fcfcfb;
-  --st-stone-50: #f6f7f5;
-  --st-stone-100: #eef0ec;
-  --st-stone-150: #e5e8e3;
-  --st-stone-200: #d9ddd7;
-  --st-stone-300: #c0c6be;
-  --st-stone-400: #8d968f;
-  --st-stone-500: #636e6b;
-  --st-stone-600: #485354;
-  --st-stone-700: #2f3a3d;
-  --st-stone-800: #1d262b;
-  --st-stone-900: #11181c;
+  --st-slate-0: #ffffff;
+  --st-slate-25: #fafbfc;
+  --st-slate-50: #f4f6f9;
+  --st-slate-100: #eceff4;
+  --st-slate-150: #e2e6ee;
+  --st-slate-200: #d5dbe5;
+  --st-slate-300: #bac3d2;
+  --st-slate-400: #8792a6;
+  --st-slate-500: #5c677d;
+  --st-slate-600: #3d4658;
+  --st-slate-800: #18202c;
+  --st-slate-900: #0b1018;
 
-  /* Sovereign Deep Petrol (Brand Primary — 9.2:1 contrast vs white) */
-  --st-petrol-50: #edf6f7;
-  --st-petrol-100: #d5eaed;
-  --st-petrol-200: #aad3d9;
-  --st-petrol-500: #186e7c;
-  --st-petrol-600: #0f5663;
-  --st-petrol-700: #0b444f;
-  --st-petrol-800: #08333c;
+  --st-action-bg: #0f172a;
+  --st-action-hover: #1e293b;
+  --st-action-active: #020617;
+  --st-cobalt: #1d4ed8;
+  --st-cobalt-hover: #1e40af;
+  --st-cobalt-soft: #eff4ff;
+  --st-cobalt-halo: rgba(29, 78, 216, 0.16);
 
-  /* Semantic Status Hues */
-  --st-green-50: #edf8f1;
-  --st-green-200: #b7e4c7;
-  --st-green-700: #146c43;
-  --st-green-800: #0f5132;
+  --bg-canvas: var(--st-slate-0);
+  --bg-surface: var(--st-slate-0);
+  --bg-surface-subtle: var(--st-slate-25);
+  --bg-surface-muted: var(--st-slate-100);
+  --bg-surface-hover: var(--st-slate-50);
+  --bg-sidebar: var(--st-slate-25);
+  --bg-auth: var(--st-slate-50);
+  --bg-code: var(--st-slate-50);
+  --bg-overlay: rgba(15, 23, 42, 0.46);
 
-  --st-amber-50: #fef9ec;
-  --st-amber-200: #f6dc9b;
-  --st-amber-700: #9a5b08;
-  --st-amber-800: #784505;
+  --ink-primary: var(--st-slate-900);
+  --ink-secondary: var(--st-slate-600);
+  --ink-muted: var(--st-slate-500);
+  --ink-inverse: var(--st-slate-0);
 
-  --st-red-50: #fef2f2;
-  --st-red-100: #fde2e2;
-  --st-red-200: #f6bdbd;
-  --st-red-600: #b42318;
-  --st-red-700: #911b12;
+  --border-subtle: var(--st-slate-150);
+  --border-default: var(--st-slate-150);
+  --border-strong: var(--st-slate-300);
+  --border-input: var(--st-slate-300);
+  --border-input-hover: var(--st-slate-400);
 
-  --st-blue-50: #eff5fe;
-  --st-blue-200: #c3d8fb;
-  --st-blue-700: #1d4ed8;
+  --brand: var(--st-cobalt);
+  --brand-hover: var(--st-cobalt-hover);
+  --brand-soft: var(--st-cobalt-soft);
+  --brand-soft-border: #cbd9fa;
+  --brand-ink: var(--st-cobalt-hover);
+  --focus-ring: var(--st-cobalt);
+  --focus-ring-halo: var(--st-cobalt-halo);
 
-  /* ---- 2. Semantic Surfaces, Text & Borders ------------------------------ */
-  --bg-canvas: var(--st-stone-50);
-  --bg-surface: #ffffff;
-  --bg-surface-subtle: var(--st-stone-25);
-  --bg-surface-muted: var(--st-stone-100);
-  --bg-surface-hover: #f2f4f1;
-  --bg-sidebar: #fbfbfa;
-  --bg-code: #f0f2ef;
-  --bg-overlay: rgba(17, 24, 28, 0.52);
+  --status-success-bg: #ecfdf5;
+  --status-success-border: #a7f3d0;
+  --status-success-dot: #059669;
+  --status-success-ink: #065f46;
+  --status-warning-bg: #fffbeb;
+  --status-warning-border: #fde68a;
+  --status-warning-dot: #d97706;
+  --status-warning-ink: #92400e;
+  --status-danger-bg: #fef2f2;
+  --status-danger-border: #fecaca;
+  --status-danger-solid: #dc2626;
+  --status-danger-dot: var(--status-danger-solid);
+  --status-danger-ink: #b91c1c;
+  --status-danger-solid-hover: var(--status-danger-ink);
+  --status-info-bg: var(--brand-soft);
+  --status-info-border: var(--brand-soft-border);
+  --status-info-ink: var(--brand);
+  --status-neutral-bg: var(--st-slate-100);
+  --status-neutral-border: var(--st-slate-200);
+  --status-neutral-ink: var(--ink-secondary);
 
-  --ink-primary: var(--st-stone-900);
-  --ink-secondary: var(--st-stone-600);
-  --ink-muted: var(--st-stone-500);
-  --ink-inverse: #ffffff;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace;
 
-  --border-subtle: var(--st-stone-150);
-  --border-default: var(--st-stone-200);
-  --border-strong: var(--st-stone-300);
-  --border-input: #c6ccc4;
-  --border-input-hover: #9ca59e;
+  --text-display: clamp(1.625rem, 2.2vw, 1.875rem);
+  --text-wordmark: 1.0625rem;
+  --text-heading: 1.0625rem;
+  --text-body: 0.9375rem;
+  --text-sm: 0.8125rem;
+  --text-input: var(--text-body);
+  --text-xs: var(--text-sm);
+  --text-base: var(--text-body);
+  --text-md: var(--text-heading);
+  --text-lg: var(--text-heading);
+  --text-xl: var(--text-display);
 
-  /* Brand & Interactive */
-  --brand: var(--st-petrol-600);
-  --brand-hover: var(--st-petrol-700);
-  --brand-active: var(--st-petrol-800);
-  --brand-soft: var(--st-petrol-50);
-  --brand-soft-border: var(--st-petrol-200);
-  --brand-ink: var(--st-petrol-700);
-  --focus-ring: #186e7c;
-  --focus-ring-halo: rgba(24, 110, 124, 0.22);
-
-  /* Semantic Status Tokens */
-  --status-success-bg: var(--st-green-50);
-  --status-success-border: var(--st-green-200);
-  --status-success-ink: var(--st-green-800);
-  --status-success-dot: var(--st-green-700);
-
-  --status-warning-bg: var(--st-amber-50);
-  --status-warning-border: var(--st-amber-200);
-  --status-warning-ink: var(--st-amber-800);
-  --status-warning-dot: var(--st-amber-700);
-
-  --status-danger-bg: var(--st-red-50);
-  --status-danger-border: var(--st-red-200);
-  --status-danger-ink: var(--st-red-700);
-  --status-danger-solid: var(--st-red-600);
-  --status-danger-solid-hover: var(--st-red-700);
-
-  --status-info-bg: var(--st-blue-50);
-  --status-info-border: var(--st-blue-200);
-  --status-info-ink: var(--st-blue-700);
-
-  --status-neutral-bg: var(--st-stone-100);
-  --status-neutral-border: var(--st-stone-200);
-  --status-neutral-ink: var(--st-stone-600);
-
-  /* ---- 3. Typography (Self-Hosted Safe, Latin + CJK Balanced) ------------ */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Mono',
-    'Menlo', 'Consolas', monospace;
-
-  --text-xs: 0.75rem;      /* 12px */
-  --text-sm: 0.8125rem;    /* 13px */
-  --text-base: 0.9375rem;  /* 15px — crisp console body */
-  --text-input: 1rem;      /* 16px — avoids iOS zoom on focus */
-  --text-md: 1.0625rem;    /* 17px — section heading */
-  --text-lg: 1.25rem;      /* 20px — card / dialog title */
-  --text-xl: 1.5rem;       /* 24px — page title */
-
-  --leading-tight: 1.25;
+  --leading-tight: 1.16;
   --leading-snug: 1.4;
   --leading-normal: 1.55;
 
-  /* ---- 4. Spacing, Layout, Radii & Elevation ----------------------------- */
-  --space-1: 0.25rem;   /* 4px */
-  --space-2: 0.5rem;    /* 8px */
-  --space-3: 0.75rem;   /* 12px */
-  --space-4: 1rem;      /* 16px */
-  --space-5: 1.25rem;   /* 20px */
-  --space-6: 1.5rem;    /* 24px */
-  --space-8: 2rem;      /* 32px */
-  --space-10: 2.5rem;   /* 40px */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
 
-  --topbar-height: 3.75rem;       /* 60px */
-  --sidebar-width: 15.75rem;      /* 252px */
-  --content-max-width: 64rem;     /* 1024px */
-  --auth-max-width: 28rem;        /* 448px */
-  --portal-max-width: 52rem;      /* 832px */
-  --control-height: 2.625rem;     /* 42px desktop, 44px touch min-height */
-  --touch-target: 2.75rem;        /* 44px WCAG touch target */
+  --topbar-height: 3.25rem;
+  --sidebar-width: 14.75rem;
+  --content-max-width: 72rem;
+  --auth-max-width: 26.5rem;
+  --consent-max-width: 30rem;
+  --portal-max-width: 52rem;
+  --control-height: 2.375rem;
+  --touch-target: 2.75rem;
 
-  --radius-sm: 0.375rem;   /* 6px */
-  --radius-md: 0.5rem;     /* 8px */
-  --radius-lg: 0.75rem;    /* 12px */
-  --radius-xl: 1rem;       /* 16px */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.875rem;
   --radius-pill: 9999px;
 
-  --shadow-xs: 0 1px 2px rgba(17, 24, 28, 0.04);
-  --shadow-sm: 0 1px 3px rgba(17, 24, 28, 0.06), 0 1px 2px rgba(17, 24, 28, 0.03);
-  --shadow-md: 0 8px 24px -6px rgba(17, 24, 28, 0.1), 0 2px 6px -1px rgba(17, 24, 28, 0.05);
-  --shadow-dialog: 0 24px 48px -12px rgba(17, 24, 28, 0.22), 0 4px 12px rgba(17, 24, 28, 0.08);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.10), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --shadow-auth: 0 16px 44px -20px rgba(15, 23, 42, 0.28), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --shadow-dialog: 0 24px 48px -12px rgba(15, 23, 42, 0.22), 0 4px 12px rgba(15, 23, 42, 0.08);
 
-  /* ---- 5. Motion --------------------------------------------------------- */
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --duration-fast: 140ms;
-  --duration-base: 200ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 150ms;
+  --duration-base: 210ms;
+}
+
+@media (max-width: 768px) {
+  :root {
+    --text-input: 1rem;
+    --control-height: var(--touch-target);
+  }
 }

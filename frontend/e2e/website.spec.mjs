@@ -808,7 +808,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await openInstanceProject(page,'Second');
   await page.getByLabel('Confirm this change').check();
   await page.getByRole('button',{name:'Permanently retire project'}).click();
-  await expect(page.locator('.page-eyebrow').getByText('Retired',{exact:true})).toBeVisible();
+  await expect(page.locator('.page-header').getByText('Retired',{exact:true})).toBeVisible();
   expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(404);
   expect((await fixtureFetch(secondary+'/api/project/account',{headers:bHeaders})).status).toBe(404);
   expect((await userinfo(secondary,activeB.access)).status).toBe(404);

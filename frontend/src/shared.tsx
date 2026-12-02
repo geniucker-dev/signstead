@@ -397,6 +397,7 @@ export function Topbar({
   onToggleMobileMenu,
   mobileMenuOpen,
   rightSlot,
+  auth = false,
 }: {
   projectName?: string;
   homeHref?: string;
@@ -406,10 +407,11 @@ export function Topbar({
   onToggleMobileMenu?: () => void;
   mobileMenuOpen?: boolean;
   rightSlot?: ReactNode;
+  auth?: boolean;
 }) {
   const { t } = useI18n();
   return (
-    <header className="topbar">
+    <header className={auth ? 'topbar topbar-auth' : 'topbar'}>
       <div className="topbar-left">
         {onToggleMobileMenu && (
           <button
@@ -456,15 +458,13 @@ export type BadgeTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 export function StatusBadge({
   tone,
   children,
-  dot = true,
 }: {
   tone: BadgeTone;
   children: ReactNode;
-  dot?: boolean;
 }) {
   return (
     <span className={`badge badge-${tone}`}>
-      {dot && <span className="badge-dot" aria-hidden="true" />}
+      <span className="badge-dot" aria-hidden="true" />
       {children}
     </span>
   );
@@ -585,7 +585,7 @@ export function Field({
   );
 }
 
-export type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'danger-outline' | 'ghost';
+export type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost-danger' | 'ghost';
 
 export function Form({
   children,
@@ -900,7 +900,7 @@ export function CopyValueField({
   const [status, setStatus] = useState<'idle' | 'copied' | 'manual'>('idle');
   const id = useId();
   return (
-    <div className="field field-full">
+    <div className="field field-full copy-field">
       <Label.Root className="field-label" htmlFor={id}>
         {label}
       </Label.Root>
@@ -915,7 +915,7 @@ export function CopyValueField({
         />
         <button
           type="button"
-          className="btn btn-secondary"
+          className="btn btn-ghost btn-sm"
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(value);
@@ -1036,9 +1036,10 @@ export function MemberIdentityHeader({
 
   const cleanName = displayName?.trim() || null;
   const cleanUser = username?.trim() || null;
+  const domainStart = Math.max(0, email.lastIndexOf('@'));
 
   return (
-    <section className="card">
+    <section className="card portal-identity">
       <div
         className="card-body"
         style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}
@@ -1046,8 +1047,8 @@ export function MemberIdentityHeader({
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', minWidth: 0 }}>
           <AccountAvatar displayName={cleanName} large />
           <div style={{ minWidth: 0 }}>
-            <h1 style={{ fontSize: 'clamp(1.05rem, 4vw, 1.25rem)', overflowWrap: 'anywhere' }}>
-              {cleanName ?? email}
+            <h1 style={{ overflowWrap: 'anywhere' }}>
+              {cleanName ?? <>{email.slice(0, domainStart)}<wbr />{email.slice(domainStart)}</>}
             </h1>
             <div className="item-row-meta" style={{ marginTop: '0.2rem' }}>
               {cleanName ? <span>{email}</span> : <span>{t('displayNameNotSet')}</span>}
@@ -1237,7 +1238,7 @@ export function Delivery({
         </button>
       }
     >
-      {children}
+      <div className="form-stack reviewed-delivery">{children}</div>
     </ModalDialog>
   );
 }

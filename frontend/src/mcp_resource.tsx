@@ -31,7 +31,7 @@ export function ResourceCard({
         <CopyValueField label={t('resourceURI')} value={resource.uri} />
       {/* Defined Scopes */}
       <div>
-        <h3 style={{ fontSize: '0.875rem', color: 'var(--ink-muted)', marginBottom: '0.5rem' }}>
+        <h3 style={{ fontSize: 'var(--text-body)', color: 'var(--ink-muted)', marginBottom: '0.5rem' }}>
           {t('definedScopes')}
         </h3>
         <ul className="scope-list">
@@ -55,7 +55,7 @@ export function ResourceCard({
       {/* 2-Column Permission Sources + Active Member Connections */}
       <div className="form-grid-2">
         <div className="surface-inset">
-          <h3 style={{ fontSize: '0.9rem' }}>{t('permissionSources')}</h3>
+          <h3 style={{ fontSize: 'var(--text-body)' }}>{t('permissionSources')}</h3>
           {!sources.length ? (
             <p className="field-help">{t('noPermissionsAssigned')}</p>
           ) : (
@@ -167,7 +167,7 @@ export function ResourceCard({
         </div>
 
         <div className="surface-inset">
-          <h3 style={{ fontSize: '0.9rem' }}>{t('memberConnections')}</h3>
+          <h3 style={{ fontSize: 'var(--text-body)' }}>{t('memberConnections')}</h3>
           {!connections.length ? (
             <p className="field-help">{t('noMemberConnections')}</p>
           ) : (
@@ -178,7 +178,7 @@ export function ResourceCard({
                     <div className="item-row-title" style={{ fontSize: 'var(--text-sm)' }}>
                       <span>{connection.member}</span>
                       {connection.offline_until && (
-                        <StatusBadge tone="info" dot={false}>
+                        <StatusBadge tone="info">
                           {t('offlineAccess')}
                         </StatusBadge>
                       )}
@@ -191,7 +191,7 @@ export function ResourceCard({
                   </div>
                   {active && (
                     <Form
-                      variant="danger-outline"
+                      variant="ghost-danger"
                       size="sm"
                       className="form-inline-action"
                       submit={t('disconnectMember')}
@@ -220,8 +220,10 @@ export function ResourceCard({
                 <StatusBadge tone={client.enabled ? 'success' : 'neutral'}>
                   {client.enabled ? t('enabled') : t('disabled')}
                 </StatusBadge>
-                <StatusBadge tone="neutral" dot={false}>{client.token_endpoint_auth_method}</StatusBadge>
-                {client.allow_offline && <StatusBadge tone="info" dot={false}>{t('offlineAllowed')}</StatusBadge>}
+              </div>
+              <div className="meta-inline">
+                <span className="mono">{client.token_endpoint_auth_method}</span>
+                {client.allow_offline && <span>{t('offlineAllowed')}</span>}
               </div>
               <div className="tag-list">{client.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
               {active && (
