@@ -55,16 +55,15 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
     .bind(id)
     .fetch_all(&mut **tx)
     .await?;
-    for resource in &mut resources {
-        for (field, entries) in [
-            ("clients", &clients),
-            ("sources", &sources),
-            ("connections", &connections),
-        ] {
-            let associated: Vec<_> = entries
-                .iter()
-                .filter(|entry| entry["resource_id"] == resource["id"])
-                .collect();
+    for (field, entries) in [
+        ("clients", &clients),
+        ("sources", &sources),
+        ("connections", &connections),
+    ] {
+        let indexed = project_admin::group_by_id(entries, "resource_id");
+        for resource in &mut resources {
+            let id = resource["id"].as_str().unwrap_or_default();
+            let associated = indexed.get(id).map_or(&[][..], Vec::as_slice);
             resource[field] = json!(associated);
         }
     }
@@ -643,6 +642,8 @@ async fn revoke_offline(
     .bind(resource)
     .execute(&mut **tx)
     .await?;
+    sqlx::query("UPDATE mcp_grants SET offline_approved=false WHERE (project_id,client_id,resource_id)=($1,$2,$3)")
+        .bind(project).bind(client).bind(resource).execute(&mut **tx).await?;
     sqlx::query(
         "DELETE FROM mcp_refresh_families f USING mcp_grants g
         WHERE (f.project_id,f.grant_id)=(g.project_id,g.id)
@@ -653,7 +654,5 @@ async fn revoke_offline(
     .bind(resource)
     .execute(&mut **tx)
     .await?;
-    sqlx::query("UPDATE mcp_grants SET offline_approved=false WHERE (project_id,client_id,resource_id)=($1,$2,$3)")
-        .bind(project).bind(client).bind(resource).execute(&mut **tx).await?;
     Ok(())
 }

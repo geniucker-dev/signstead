@@ -1,8 +1,161 @@
 use crate::*;
+use ring::{rand::SystemRandom, rsa::KeyPair, signature::RSA_PKCS1_SHA256};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 pub(crate) const JWKS_MAX_AGE: i64 = 60;
 pub(crate) const TOKEN_LIFETIME: i64 = 300;
+pub(crate) const EXPIRY_LEASE: i64 = 60;
 const CLOCK_SKEW: i64 = 60;
+const CACHE_CAPACITY: usize = 128;
+const CACHE_IDLE: Duration = Duration::from_secs(300);
+
+type ParsedKey = OnceLock<Result<KeyPair>>;
+
+#[derive(PartialEq, Eq)]
+struct EnvelopeId {
+    kid: Uuid,
+    version: i32,
+    digest: [u8; 32],
+}
+
+struct CachedKey {
+    envelope: EnvelopeId,
+    parsed: Arc<ParsedKey>,
+    last_used: Instant,
+}
+
+pub(crate) struct Signers {
+    keys: Mutex<HashMap<Uuid, CachedKey>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Signers {
+    fn default() -> Self {
+        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        Self {
+            keys: Mutex::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(parallelism)),
+        }
+    }
+}
+
+impl Signers {
+    pub(crate) fn evict_idle(&self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.retain(|_, cached| cached.last_used.elapsed() < CACHE_IDLE);
+        }
+    }
+
+    fn observe(&self, project: Uuid, envelope: EnvelopeId) -> Result<Arc<ParsedKey>> {
+        let mut keys = self.keys.lock().map_err(|_| Error::internal())?;
+        let now = Instant::now();
+        if let Some(cached) = keys.get_mut(&project)
+            && cached.envelope == envelope
+            && now.duration_since(cached.last_used) < CACHE_IDLE
+        {
+            cached.last_used = now;
+            return Ok(cached.parsed.clone());
+        }
+        keys.remove(&project);
+        keys.retain(|_, cached| now.duration_since(cached.last_used) < CACHE_IDLE);
+        if keys.len() >= CACHE_CAPACITY
+            && let Some(oldest) = keys.iter().min_by_key(|(_, cached)| cached.last_used)
+        {
+            let project = *oldest.0;
+            keys.remove(&project);
+        }
+        let parsed = Arc::new(OnceLock::new());
+        keys.insert(
+            project,
+            CachedKey {
+                envelope,
+                parsed: parsed.clone(),
+                last_used: now,
+            },
+        );
+        Ok(parsed)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ActiveSigner {
+    pub(crate) kid: Uuid,
+    pub(crate) last_token_expires: i64,
+    kek_version: i32,
+    encrypted_key: Vec<u8>,
+}
+
+impl ActiveSigner {
+    pub(crate) async fn load(tx: &mut Tx<'_>, project: Uuid) -> Result<Self> {
+        Ok(sqlx::query_as(
+            "SELECT kid,kek_version,encrypted_key,last_token_expires
+             FROM signing_keys WHERE project_id=$1 AND state='active'",
+        )
+        .bind(project)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    pub(crate) async fn sign(self, app: &App, project: Uuid, claims: Value) -> Result<String> {
+        let Self {
+            kid,
+            kek_version,
+            encrypted_key,
+            ..
+        } = self;
+        let parsed = app.0.signers.observe(
+            project,
+            EnvelopeId {
+                kid,
+                version: kek_version,
+                digest: Sha256::digest(&encrypted_key).into(),
+            },
+        )?;
+        let permit = app
+            .0
+            .signers
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::internal())?;
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let key = parsed
+                .get_or_init(|| {
+                    let der = security::decrypt(
+                        app.0.keys.key(kek_version)?,
+                        kek_version,
+                        project,
+                        kid,
+                        &encrypted_key,
+                    )?;
+                    KeyPair::from_der(&der).map_err(|_| Error::internal())
+                })
+                .as_ref()
+                .map_err(|error| Error(error.0, error.1))?;
+            let header = json!({"typ":"JWT","alg":"RS256","kid":kid});
+            let encode = |value: &Value| -> Result<String> {
+                let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
+                Ok(security::encode(&bytes))
+            };
+            let message = format!("{}.{}", encode(&header)?, encode(&claims)?);
+            let mut signature = vec![0; key.public().modulus_len()];
+            key.sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| Error::internal())?;
+            Ok(format!("{message}.{}", security::encode(&signature)))
+        })
+        .await
+        .map_err(|_| Error::internal())?
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct Key {
@@ -27,12 +180,8 @@ async fn get(tx: &mut Tx<'_>, project: Uuid, kid: Uuid) -> Result<Option<Key>> {
 }
 
 async fn active_key(tx: &mut Tx<'_>, project: Uuid) -> Result<(Uuid, i32, Vec<u8>)> {
-    Ok(sqlx::query_as(
-        "SELECT kid,kek_version,encrypted_key FROM signing_keys WHERE project_id=$1 AND state='active'",
-    )
-    .bind(project)
-    .fetch_one(&mut **tx)
-    .await?)
+    let active = ActiveSigner::load(tx, project).await?;
+    Ok((active.kid, active.kek_version, active.encrypted_key))
 }
 
 async fn status(tx: &mut Tx<'_>, project: Uuid) -> Result<Value> {

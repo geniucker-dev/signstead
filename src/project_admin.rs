@@ -4,6 +4,19 @@ use security::{digest, require_delivery_session};
 
 pub(crate) const ADMIN_COUNT_BY_PROJECT: &str = "SELECT count(*) FROM project_users WHERE project_id=p.id AND role='admin' AND disabled_at IS NULL";
 
+pub(crate) fn group_by_id<'a>(
+    entries: impl IntoIterator<Item = &'a Value>,
+    field: &str,
+) -> HashMap<&'a str, Vec<&'a Value>> {
+    let mut grouped: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in entries {
+        if let Some(id) = entry[field].as_str() {
+            grouped.entry(id).or_default().push(entry);
+        }
+    }
+    grouped
+}
+
 pub(crate) fn router() -> Router<App> {
     Router::new()
         .merge(applications::router())
@@ -80,11 +93,12 @@ async fn authorize(
     // The project is locked before reading or touching its sessions.
     let proof = security::cookie(headers, project::COOKIE).ok_or_else(Error::unauthorized)?;
     let proof = digest(&proof);
-    let (user, email, role, id, recent): (Uuid, String, String, Uuid, bool) =
+    let (user, email, role, id, recent, touch_due): (Uuid, String, String, Uuid, bool, bool) =
         sqlx::query_as(&format!(
             "SELECT u.id,u.email,u.role,s.id,
-            s.authenticated_at>clock_timestamp()-interval '10 minutes'
+            s.authenticated_at>clock_timestamp()-interval '10 minutes',{}
             FROM project_sessions s,project_users u WHERE {}",
+            project::SESSION_TOUCH_DUE,
             project::SESSION_VALID
         ))
         .bind(&proof)
@@ -101,9 +115,8 @@ async fn authorize(
     if headers.contains_key("x-signstead-delivery-session") {
         require_delivery_session(headers, id)?;
     }
-    if touch {
-        sqlx::query("UPDATE project_sessions SET last_seen=clock_timestamp() WHERE project_id=$1 AND digest=$2")
-            .bind(project.id).bind(proof).execute(&mut *tx).await?;
+    if touch && touch_due {
+        project::touch_session(&mut tx, project.id, &proof).await?;
     }
     Ok((tx, AdminSession { user, id, email }))
 }

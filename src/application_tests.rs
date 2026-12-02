@@ -926,7 +926,41 @@ async fn upgrade_and_application_protocol() {
         .execute(&db)
         .await
         .unwrap();
+    migrate_through(&db, 26).await;
     MIGRATOR.run(&db).await.unwrap();
+    for (table, columns) in [
+        ("authorization_codes", "project_id, user_id, session_digest"),
+        ("access_tokens", "project_id, user_id, session_digest"),
+        ("mcp_codes", "project_id, user_id, session_digest"),
+        ("mcp_codes", "project_id, grant_id"),
+        ("mcp_tokens", "project_id, grant_id"),
+        ("mcp_requests", "project_id, client_id, resource_id"),
+        ("authorizations", "expires_at"),
+        ("authorization_codes", "expires_at"),
+        ("access_tokens", "expires_at"),
+        ("mcp_requests", "expires_at"),
+        ("mcp_codes", "expires_at"),
+        ("mcp_tokens", "expires_at"),
+        ("project_recoveries", "expires_at"),
+        ("console_recoveries", "expires_at"),
+        ("project_sessions", "expires_at"),
+        ("project_sessions", "last_seen"),
+        ("console_sessions", "expires_at"),
+        ("console_sessions", "last_seen"),
+        ("passkey_ceremonies", "expires_at"),
+        ("mcp_refresh_families", "expires_at"),
+    ] {
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
+             AND tablename=$1 AND indexdef LIKE $2",
+        )
+        .bind(table)
+        .bind(format!("% USING btree ({columns})"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(indexes, 1, "{table} ({columns})");
+    }
     for (table, before) in preserved {
         assert_eq!(snapshot(table, "").await, before, "{table}");
     }
@@ -1006,6 +1040,7 @@ async fn upgrade_and_application_protocol() {
         dummy_hash: String::new(),
         password_slots: tokio::sync::Semaphore::new(1),
         key_slots: tokio::sync::Semaphore::new(1),
+        signers: signing_keys::Signers::default(),
     }));
     let mut instance = Browser {
         router: console::router()
@@ -2029,7 +2064,32 @@ async fn upgrade_and_application_protocol() {
     drop_test_schema(control, db, schema).await;
 }
 
+const TEST_KEK: [u8; 32] = [19; 32];
+
+fn oauth_test_app(db: &PgPool) -> App {
+    App(Arc::new(Config {
+        db: db.clone(),
+        rates: Mutex::default(),
+        admin: ADMIN.into(),
+        reserved: HashSet::from([LOGIN.into()]),
+        domain_dns: None,
+        keys: kek::Keyring::test_only(TEST_KEK),
+        passkey_decoy_key: zeroize::Zeroizing::new([0; 32]),
+        dummy_hash: String::new(),
+        password_slots: tokio::sync::Semaphore::new(1),
+        key_slots: tokio::sync::Semaphore::new(1),
+        signers: signing_keys::Signers::default(),
+    }))
+}
+
 async fn oauth_test_project(db: &PgPool) -> (Browser, Uuid, Uuid) {
+    oauth_test_project_with_ui(db, None).await
+}
+
+async fn oauth_test_project_with_ui(
+    db: &PgPool,
+    ui: Option<&std::path::Path>,
+) -> (Browser, Uuid, Uuid) {
     let project = Uuid::new_v4();
     let member = Uuid::new_v4();
     let proof = security::token();
@@ -2063,27 +2123,22 @@ async fn oauth_test_project(db: &PgPool) -> (Browser, Uuid, Uuid) {
     .fetch_one(db)
     .await
     .unwrap();
-    let app = App(Arc::new(Config {
-        db: db.clone(),
-        rates: Mutex::default(),
-        admin: ADMIN.into(),
-        reserved: HashSet::from([LOGIN.into()]),
-        domain_dns: None,
-        keys: kek::Keyring::test_only([19; 32]),
-        passkey_decoy_key: zeroize::Zeroizing::new([0; 32]),
-        dummy_hash: String::new(),
-        password_slots: tokio::sync::Semaphore::new(1),
-        key_slots: tokio::sync::Semaphore::new(1),
-    }));
+    let app = oauth_test_app(db);
+    let mut router = project::router()
+        .merge(project_admin::router())
+        .merge(passkeys::router("/api/project"))
+        .merge(oidc::router())
+        .merge(mcp::router());
+    if let Some(ui) = ui {
+        router = static_files_in(router, ui, "auth", &["/login"]);
+    }
     let browser = Browser {
-        router: project_admin::router()
-            .merge(passkeys::router("/api/project"))
-            .merge(oidc::router())
-            .merge(mcp::router())
+        router: router
             .route_layer(middleware::from_fn_with_state(
                 app.clone(),
                 project::boundary,
             ))
+            .layer(middleware::from_fn(protect))
             .with_state(app),
         host: LOGIN,
         session: format!("{}={proof}", project::COOKIE),
@@ -3801,4 +3856,542 @@ async fn handoff_and_authority(
             .unwrap();
     assert_eq!(saved_role, "member");
     winner
+}
+
+#[tokio::test]
+async fn oidc_codes_exchange_concurrently_under_a_signing_expiry_lease() {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, user) = oauth_test_project(&db).await;
+    let client = json(
+        browser
+            .json(
+                Method::POST,
+                "/api/project/admin/applications",
+                json!({
+                    "name":"Concurrent OIDC client","oidc_enabled":true,"consent_mode":"implicit",
+                    "token_auth_method":"client_secret_post","redirect_uris":[WEBSITE_URI],
+                }),
+                "",
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let client_id = client["id"].as_str().unwrap();
+    sqlx::query("INSERT INTO website_grants (project_id,client_id,user_id) VALUES ($1,$2,$3)")
+        .bind(project)
+        .bind(client_id.parse::<Uuid>().unwrap())
+        .bind(user)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let kid = Uuid::new_v4();
+    let (encrypted, jwk) = security::signing_key(&TEST_KEK, 1, project, kid)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
+        .bind(project).bind(kid).bind(&encrypted).bind(&jwk).execute(&db).await.unwrap();
+
+    let verifier = security::token();
+    let issue_code = async || {
+        let path = authorization_path(client_id, WEBSITE_URI, &verifier, "none", "openid", None);
+        param(&location(&browser.get(&path, "").await), "code")
+    };
+    let exchange = async |code: &str| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", client_id),
+                    ("client_secret", client["secret"].as_str().unwrap()),
+                    ("redirect_uri", WEBSITE_URI),
+                    ("code_verifier", &verifier),
+                    ("code", code),
+                ],
+            )
+            .await
+    };
+    let verify = |response: &Value| {
+        let token = response["id_token"].as_str().unwrap();
+        assert_eq!(decode_header(token).unwrap().kid, Some(kid.to_string()));
+        let key = DecodingKey::from_rsa_components(
+            jwk["n"].as_str().unwrap(),
+            jwk["e"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut rules = Validation::new(Algorithm::RS256);
+        rules.set_audience(&[client_id]);
+        rules.set_issuer(&[format!("https://{LOGIN}")]);
+        let claims = decode::<Value>(token, &key, &rules).unwrap().claims;
+        assert_eq!(claims["sub"], user.to_string());
+        claims["exp"].as_i64().unwrap()
+    };
+    let first = json(exchange(&issue_code().await).await, StatusCode::OK).await;
+    let expiry = verify(&first);
+    let lease: i64 = sqlx::query_scalar("SELECT last_token_expires FROM signing_keys")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(lease, expiry + signing_keys::EXPIRY_LEASE);
+
+    let code_a = issue_code().await;
+    let code_b = issue_code().await;
+    let mut lock = db.begin().await.unwrap();
+    sqlx::query("SELECT kid FROM signing_keys FOR UPDATE")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    let (distinct, a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(exchange(&code_a), exchange(&code_b), exchange(&code_b))
+    })
+    .await
+    .expect("covered lease should allow exchanges with the signing row locked");
+    lock.rollback().await.unwrap();
+    verify(&json(distinct, StatusCode::OK).await);
+    let (winner, replay) = if a.status() == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    verify(&json(winner, StatusCode::OK).await);
+    assert_eq!(
+        json(replay, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+
+    // A changed envelope with the same key ID and KEK version must miss the cache.
+    let code = issue_code().await;
+    sqlx::query("UPDATE signing_keys SET encrypted_key=decode('01','hex')")
+        .execute(&db)
+        .await
+        .unwrap();
+    status(&exchange(&code).await, StatusCode::INTERNAL_SERVER_ERROR);
+    sqlx::query("UPDATE signing_keys SET encrypted_key=$1")
+        .bind(encrypted)
+        .execute(&db)
+        .await
+        .unwrap();
+    verify(&json(exchange(&code).await, StatusCode::OK).await);
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn mcp_refresh_serializes_replay_per_family_and_leaves_other_requests_free() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, first_user) = oauth_test_project(&db).await;
+    let other_user = Uuid::new_v4();
+    let proof = security::token();
+    sqlx::query("INSERT INTO project_users (project_id,id,email,password_hash) VALUES ($1,$2,'second@example.org','unused')")
+        .bind(project).bind(other_user).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO project_sessions (project_id,user_id,digest) VALUES ($1,$2,$3)")
+        .bind(project)
+        .bind(other_user)
+        .bind(security::digest(&proof))
+        .execute(&db)
+        .await
+        .unwrap();
+    let other = Browser {
+        session: format!("{}={proof}", project::COOKIE),
+        delivery_session: None,
+        ..browser.clone()
+    };
+    let resource = json(
+        browser
+            .json(
+                Method::POST,
+                "/api/project/admin/resources",
+                json!({
+                    "name":"Concurrent resource","uri":MCP_URI,
+                    "scopes":[{"scope":"docs:read","description":"Read documents"}],
+                }),
+                "",
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let resource_id = resource["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let client = json(browser.json(Method::POST, "/api/project/admin/applications", json!({
+        "name":"Concurrent MCP client","oidc_enabled":false,"client_type":"native_public",
+        "token_auth_method":"none",
+        "redirect_uris":[LOOPBACK],
+        "resource_grants":[{"resource_id":resource_id,"scopes":["docs:read"],"allow_offline":true}],
+    }), "").await, StatusCode::OK).await;
+    let client_id = client["id"].as_str().unwrap();
+    for user in [first_user, other_user] {
+        status(&browser.json(Method::POST, "/api/project/admin/mcp/access", json!({
+            "resource":resource_id,"scope":"docs:read","kind":"member","subject":user,"allow":true
+        }), "").await, StatusCode::NO_CONTENT);
+    }
+    let verifier = security::token();
+    let first = approve_resource(&browser, client_id, LOOPBACK, &verifier).await;
+    let second = approve_resource(&other, client_id, LOOPBACK, &verifier).await;
+    let refresh = async |tokens: &Value| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("resource", MCP_URI),
+                    ("client_id", client_id),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ],
+            )
+            .await
+    };
+    let inspect = async |tokens: &Value| {
+        json(
+            browser
+                .basic_form(
+                    "/oauth/introspect",
+                    resource_id,
+                    resource["secret"].as_str().unwrap(),
+                    &[("token", tokens["access_token"].as_str().unwrap())],
+                )
+                .await,
+            StatusCode::OK,
+        )
+        .await["active"]
+            .as_bool()
+            .unwrap()
+    };
+
+    let mut lock = db.begin().await.unwrap();
+    let first_grant: Uuid =
+        sqlx::query_scalar("SELECT id FROM mcp_grants WHERE user_id=$1 FOR UPDATE")
+            .bind(first_user)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+    let concurrent_requests = async {
+        // Both attempts reach their parent locks before their token snapshot.
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity a
+                 WHERE a.wait_event_type='Lock' AND a.query LIKE 'SELECT f.grant_id,g.user_id,g.scopes%'
+                 AND EXISTS(SELECT FROM pg_locks l WHERE l.pid=a.pid AND l.relation='mcp_grants'::regclass)",
+            ).fetch_one(&db).await.unwrap();
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(inspect(&first).await);
+        let unrelated = json(refresh(&second).await, StatusCode::OK).await;
+        assert!(inspect(&unrelated).await);
+        lock.rollback().await.unwrap();
+        unrelated
+    };
+    let (a, b, unrelated) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(refresh(&first), refresh(&first), concurrent_requests)
+    })
+    .await
+    .expect("other families and introspection should proceed while refresh waits");
+    let (winner, replay) = if a.status() == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let winner = json(winner, StatusCode::OK).await;
+    assert_eq!(
+        json(replay, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    assert!(!inspect(&first).await);
+    assert!(!inspect(&winner).await);
+    assert!(inspect(&unrelated).await);
+    assert_eq!(
+        json(refresh(&winner).await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_grant"
+    );
+    for (table, field) in [
+        ("mcp_grants", "id"),
+        ("mcp_refresh_families", "grant_id"),
+        ("mcp_refresh_tokens", "grant_id"),
+        ("mcp_tokens", "grant_id"),
+    ] {
+        assert!(
+            !sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS(SELECT FROM {table} WHERE {field}=$1)"
+            ))
+            .bind(first_grant)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            "{table}"
+        );
+    }
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM audit_events WHERE project_id=$1 AND action='mcp.refresh_replay_revoked'"
+    ).bind(project).fetch_one(&db).await.unwrap(), 1);
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn session_activity_is_throttled_and_prune_preserves_live_sessions() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    let console_user = Uuid::new_v4();
+    let console_proof = security::token();
+    let console_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO console_users (id,email,password_hash)
+         VALUES ($1,'administrator@example.org','unused') RETURNING id",
+    )
+    .bind(console_user)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let console_session: Uuid = sqlx::query_scalar(
+        "INSERT INTO console_sessions (user_id,digest) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(console_id)
+    .bind(security::digest(&console_proof))
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let app = oauth_test_app(&db);
+    let instance = Browser {
+        router: console::router()
+            .route_layer(middleware::from_fn_with_state(
+                app.clone(),
+                console::boundary,
+            ))
+            .with_state(app),
+        host: ADMIN,
+        session: format!("{}={console_proof}", console::COOKIE),
+        csrf: security::token(),
+        delivery_session: Some(console_session),
+    };
+
+    for (browser, route, table, idle) in [
+        (
+            &browser,
+            "/api/project/account",
+            "project_sessions",
+            "7 days",
+        ),
+        (
+            &browser,
+            "/api/project/admin/workspace",
+            "project_sessions",
+            "7 days",
+        ),
+        (
+            &instance,
+            "/api/console/projects",
+            "console_sessions",
+            "12 hours",
+        ),
+    ] {
+        let id = browser.delivery_session.unwrap();
+        let last_seen = async || {
+            sqlx::query_scalar::<_, String>(&format!(
+                "SELECT last_seen::text FROM {table} WHERE id=$1"
+            ))
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let stale: String = sqlx::query_scalar(&format!(
+            "UPDATE {table} SET last_seen=clock_timestamp()-interval '2 minutes'
+             WHERE id=$1 RETURNING last_seen::text"
+        ))
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let (a, b) = tokio::join!(browser.get(route, ""), browser.get(route, ""));
+        status(&a, StatusCode::OK);
+        status(&b, StatusCode::OK);
+        let touched = last_seen().await;
+        assert_ne!(touched, stale, "{route}");
+        status(&browser.get(route, "").await, StatusCode::OK);
+        assert_eq!(last_seen().await, touched, "{route}");
+
+        let expired: String = sqlx::query_scalar(&format!(
+            "UPDATE {table} SET last_seen=clock_timestamp()-interval '{idle}'-interval '1 second'
+             WHERE id=$1 RETURNING last_seen::text"
+        ))
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        status(&browser.get(route, "").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(last_seen().await, expired, "{route}");
+    }
+
+    sqlx::query(
+        "INSERT INTO console_sessions (user_id,digest,expires_at)
+        SELECT $1,convert_to('expired-'||i,'UTF8'),clock_timestamp()-interval '1 day'
+        FROM generate_series(1,$2) i",
+    )
+    .bind(console_id)
+    .bind(PRUNE_BATCH as i32)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO console_sessions (user_id,digest) VALUES ($1,'live')")
+        .bind(console_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO console_recoveries (user_id,digest,expires_at)
+        VALUES ($1,'expired',clock_timestamp()-interval '1 day')",
+    )
+    .bind(console_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    prune_expired(&db).await;
+    let sessions: Vec<Vec<u8>> = sqlx::query_scalar("SELECT digest FROM console_sessions")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(sessions, [b"live".to_vec()]);
+    for table in ["project_sessions", "console_recoveries"] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM projects WHERE id=$1")
+            .bind(project)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "active"
+    );
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn compressed_assets_negotiate_and_cache_only_successful_hashed_files() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    struct UiDirectory(std::path::PathBuf);
+    impl Drop for UiDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = UiDirectory(std::env::temp_dir().join(format!("signstead-static-{schema}")));
+    let assets = root.0.join("auth/assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let name = "entry-AB12_c-d.js";
+    let source = b"export {};\n";
+    let br = STANDARD.decode("CwWAZXhwb3J0IHt9OwoD").unwrap();
+    let gzip = STANDARD
+        .decode("H4sIAAAAAAAAA0utKMgvKlGorrXmAgBRRAdACwAAAA==")
+        .unwrap();
+    std::fs::write(assets.join(name), source).unwrap();
+    std::fs::write(assets.join(format!("{name}.br")), &br).unwrap();
+    std::fs::write(assets.join(format!("{name}.gz")), &gzip).unwrap();
+    std::fs::write(assets.join("entry.js"), source).unwrap();
+    std::fs::write(assets.join("page-AB12_c-d.html"), "<!doctype html>").unwrap();
+    std::fs::write(root.0.join("auth/auth.html"), "<!doctype html>").unwrap();
+
+    let (browser, project, _) = oauth_test_project_with_ui(&db, Some(&root.0)).await;
+    let path = format!("/assets/{name}");
+    let get = async |host: &str, path: &str, accept: &str, since: Option<&str>| {
+        let mut req = Request::get(path)
+            .header(header::HOST, host)
+            .header(header::ACCEPT_ENCODING, accept);
+        if let Some(since) = since {
+            req = req.header(header::IF_MODIFIED_SINCE, since);
+        }
+        browser
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    let immutable = "public, max-age=31536000, immutable";
+    let mut last_modified = String::new();
+    for (accept, content_encoding, expected) in [
+        ("br, gzip;q=0.5", Some("br"), br.as_slice()),
+        ("br;q=0, gzip", Some("gzip"), gzip.as_slice()),
+        ("identity", None, source.as_slice()),
+    ] {
+        let response = get(LOGIN, &path, accept, None).await;
+        status(&response, StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], immutable);
+        assert_eq!(headers[header::VARY], "Accept-Encoding");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            content_encoding
+        );
+        last_modified = headers[header::LAST_MODIFIED].to_str().unwrap().to_owned();
+        assert_eq!(
+            to_bytes(response.into_body(), 512).await.unwrap().as_ref(),
+            expected
+        );
+    }
+    let unchanged = get(LOGIN, &path, "identity", Some(&last_modified)).await;
+    status(&unchanged, StatusCode::NOT_MODIFIED);
+    assert_eq!(unchanged.headers()[header::CACHE_CONTROL], immutable);
+    assert_eq!(unchanged.headers()[header::VARY], "Accept-Encoding");
+
+    for (path, code) in [
+        ("/login", StatusCode::OK),
+        ("/assets/entry.js", StatusCode::OK),
+        ("/assets/page-AB12_c-d.html", StatusCode::OK),
+        ("/assets/missing-AB12_c-d.js", StatusCode::NOT_FOUND),
+        ("/api/project/csrf", StatusCode::OK),
+        ("/.well-known/openid-configuration", StatusCode::OK),
+        ("/.well-known/oauth-authorization-server", StatusCode::OK),
+    ] {
+        let response = get(LOGIN, path, "br", None).await;
+        status(&response, code);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "{path}"
+        );
+    }
+    let token_endpoint = browser
+        .form("/oauth/token", &[("grant_type", "refresh_token")])
+        .await;
+    status(&token_endpoint, StatusCode::UNAUTHORIZED);
+    assert_eq!(token_endpoint.headers()[header::CACHE_CONTROL], "no-store");
+    let wrong_host = get(ADMIN, &path, "br", None).await;
+    status(&wrong_host, StatusCode::NOT_FOUND);
+    assert_eq!(wrong_host.headers()[header::CACHE_CONTROL], "no-store");
+    for state in ["suspended", "retired"] {
+        sqlx::query("UPDATE projects SET state=$2 WHERE id=$1")
+            .bind(project)
+            .bind(state)
+            .execute(&db)
+            .await
+            .unwrap();
+        let response = get(LOGIN, &path, "br", None).await;
+        status(&response, StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    drop_test_schema(control, db, schema).await;
 }

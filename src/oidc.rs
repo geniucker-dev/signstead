@@ -35,15 +35,8 @@ pub fn router() -> Router<App> {
         .route("/oauth/userinfo", get(userinfo).post(userinfo))
 }
 
-fn public(body: Value) -> Response {
-    (
-        [
-            (header::CACHE_CONTROL, "public, max-age=60"),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-        ],
-        Json(body),
-    )
-        .into_response()
+fn metadata(body: Value) -> Response {
+    ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], Json(body)).into_response()
 }
 
 async fn discovery(
@@ -53,7 +46,7 @@ async fn discovery(
     let tx = project::active(&app, &project).await?;
     tx.commit().await?;
     let iss = project.origin()?;
-    Ok(public(json!({
+    Ok(metadata(json!({
         "issuer":iss,
         "authorization_endpoint":format!("{iss}/oauth/authorize"),
         "token_endpoint":format!("{iss}/oauth/token"),
@@ -93,7 +86,7 @@ async fn oauth_metadata(
     }
     tx.commit().await?;
     let iss = project.origin()?;
-    Ok(public(
+    Ok(metadata(
         json!({"issuer":iss,"authorization_endpoint":format!("{iss}/oauth/authorize"),
         "token_endpoint":format!("{iss}/oauth/token"),"introspection_endpoint":format!("{iss}/oauth/introspect"),
         "revocation_endpoint":format!("{iss}/oauth/revoke"),"revocation_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],
@@ -1036,11 +1029,7 @@ async fn exchange(
     else {
         return Ok(invalid_client());
     };
-    let mut tx = if input.grant_type == "refresh_token" {
-        project::changing_session(&app, &project).await?
-    } else {
-        project::active(&app, &project).await?
-    };
+    let mut tx = project::active(&app, &project).await?;
     let Some(configured) =
         authenticate_client(&mut tx, project.id, client, secret.as_deref(), method).await?
     else {
@@ -1080,8 +1069,7 @@ async fn exchange(
             "SELECT c.user_id,c.session_digest,c.request FROM authorization_codes c
          JOIN project_sessions s ON s.project_id=c.project_id AND s.digest=c.session_digest
          WHERE c.project_id=$1 AND c.digest=$2 AND c.client_id=$3 AND c.expires_at>clock_timestamp()
-         AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'
-         FOR UPDATE OF c,s",
+         AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'",
         )
         .bind(project.id)
         .bind(&proof)
@@ -1114,41 +1102,32 @@ async fn exchange(
             .fetch_one(&mut *tx)
             .await?;
     let expiry = now + signing_keys::TOKEN_LIFETIME;
-    let (kid, version, envelope): (Uuid, i32, Vec<u8>) = sqlx::query_as(
-        "UPDATE signing_keys SET last_token_expires=GREATEST(last_token_expires,$2)
-            WHERE project_id=$1 AND state='active' RETURNING kid,kek_version,encrypted_key",
-    )
-    .bind(project.id)
-    .bind(expiry)
-    .fetch_one(&mut *tx)
-    .await?;
-    let der = security::decrypt(
-        app.0.keys.key(version)?,
-        version,
-        project.id,
-        kid,
-        &envelope,
-    )?;
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-    header.kid = Some(kid.to_string());
+    let signer = signing_keys::ActiveSigner::load(&mut tx, project.id).await?;
+    let kid = signer.kid;
+    let advance_expiry = signer.last_token_expires < expiry;
     let mut claims =
         json!({"iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":expiry});
     if let Some(nonce) = request.nonce {
         claims["nonce"] = json!(nonce);
     }
-    let id_token = jsonwebtoken::encode(
-        &header,
-        &claims,
-        &jsonwebtoken::EncodingKey::from_rsa_der(&der),
-    )
-    .map_err(|_| Error::internal())?;
+    let id_token = signer.sign(&app, project.id, claims).await?;
     let access = token();
     let scope = request.scope.ok_or_else(Error::internal)?;
-    sqlx::query("DELETE FROM authorization_codes WHERE project_id=$1 AND digest=$2")
-        .bind(project.id)
-        .bind(proof)
-        .execute(&mut *tx)
-        .await?;
+    // Consume the code atomically after signing. A concurrent exchange can sign
+    // the same claims, but only the transaction that consumes the code can return them.
+    let consumed = sqlx::query(
+        "DELETE FROM authorization_codes c USING project_sessions s
+        WHERE c.project_id=$1 AND c.digest=$2 AND c.expires_at>clock_timestamp()
+        AND (s.project_id,s.user_id,s.digest)=(c.project_id,c.user_id,c.session_digest)
+        AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'",
+    )
+    .bind(project.id)
+    .bind(proof)
+    .execute(&mut *tx)
+    .await?;
+    if consumed.rows_affected() == 0 {
+        return Err(invalid());
+    }
     sqlx::query("INSERT INTO access_tokens (project_id,digest,client_id,user_id,session_digest,scope) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(project.id).bind(digest(&access)).bind(client).bind(user).bind(session).bind(&scope).execute(&mut *tx).await?;
     audit(
@@ -1159,6 +1138,18 @@ async fn exchange(
         &client.to_string(),
     )
     .await?;
+    if advance_expiry {
+        sqlx::query(
+            "UPDATE signing_keys SET last_token_expires=$4
+            WHERE project_id=$1 AND kid=$2 AND last_token_expires<$3",
+        )
+        .bind(project.id)
+        .bind(kid)
+        .bind(expiry)
+        .bind(expiry + signing_keys::EXPIRY_LEASE)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(Json(json!({"token_type":"Bearer","expires_in":300,"access_token":access,"id_token":id_token,"scope":scope})).into_response())
 }

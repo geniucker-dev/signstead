@@ -479,6 +479,7 @@ async fn logout(
 pub(crate) const SESSION_VALID: &str = "s.digest=$1 AND s.project_id=$2
     AND s.expires_at>clock_timestamp() AND s.last_seen>clock_timestamp()-interval '7 days'
     AND (s.project_id,s.user_id)=(u.project_id,u.id) AND u.disabled_at IS NULL";
+pub(crate) const SESSION_TOUCH_DUE: &str = "s.last_seen<clock_timestamp()-interval '60 seconds'";
 
 pub async fn session(
     tx: &mut Tx<'_>,
@@ -488,14 +489,34 @@ pub async fn session(
     let Some(value) = security::cookie(headers, COOKIE) else {
         return Ok(None);
     };
-    Ok(sqlx::query_as(&format!(
-        "UPDATE project_sessions AS s SET last_seen=clock_timestamp()
-           FROM project_users u WHERE {SESSION_VALID} RETURNING s.user_id,s.digest"
+    let proof = digest(&value);
+    let found: Option<(Uuid, bool)> = sqlx::query_as(&format!(
+        "SELECT s.user_id,{SESSION_TOUCH_DUE}
+         FROM project_sessions s,project_users u WHERE {SESSION_VALID}"
     ))
-    .bind(digest(&value))
+    .bind(&proof)
     .bind(project)
     .fetch_optional(&mut **tx)
-    .await?)
+    .await?;
+    let Some((user, touch_due)) = found else {
+        return Ok(None);
+    };
+    if touch_due {
+        touch_session(tx, project, &proof).await?;
+    }
+    Ok(Some((user, proof)))
+}
+
+pub(crate) async fn touch_session(tx: &mut Tx<'_>, project: Uuid, proof: &[u8]) -> Result<()> {
+    sqlx::query(&format!(
+        "UPDATE project_sessions AS s SET last_seen=clock_timestamp()
+         FROM project_users u WHERE {SESSION_VALID} AND {SESSION_TOUCH_DUE}",
+    ))
+    .bind(proof)
+    .bind(project)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 pub(crate) async fn require_recent(
     tx: &mut Tx<'_>,

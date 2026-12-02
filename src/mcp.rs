@@ -546,14 +546,29 @@ pub(crate) async fn exchange(
         .filter(|s| (43..=128).contains(&s.len()) && oidc::pkce(s))
         .ok_or_else(invalid)?;
     let proof = digest(code);
-    let (grant,user,approved,offline_approved,Stored(request)): (Uuid,Uuid,Vec<String>,bool,Stored<Requested>)=sqlx::query_as(
-        "SELECT g.id,g.user_id,g.scopes,g.offline_approved,c.request FROM mcp_codes c
-        JOIN mcp_grants g ON (c.project_id,c.grant_id)=(g.project_id,g.id)
+    // Replay revocation deletes the grant before cascading to its codes.
+    // Take the parent lock before consuming the code or inserting children.
+    let (grant, user, approved, offline_approved): (Uuid, Uuid, Vec<String>, bool) =
+        sqlx::query_as(
+            "SELECT g.id,g.user_id,g.scopes,g.offline_approved FROM mcp_grants g
+        WHERE g.project_id=$1 AND g.client_id=$3 AND g.resource_id=$4 AND g.id=(
+            SELECT grant_id FROM mcp_codes WHERE project_id=$1 AND digest=$2)
+        FOR KEY SHARE OF g",
+        )
+        .bind(project.id)
+        .bind(&proof)
+        .bind(client)
+        .bind(resource_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    let Stored(request): Stored<Requested> = sqlx::query_scalar(
+        "SELECT c.request FROM mcp_codes c
         JOIN project_sessions s ON (c.project_id,c.user_id,c.session_digest)=(s.project_id,s.user_id,s.digest)
-        WHERE c.project_id=$1 AND c.digest=$2 AND g.client_id=$3 AND g.resource_id=$4
+        WHERE c.project_id=$1 AND c.digest=$2 AND c.grant_id=$3
         AND c.expires_at>clock_timestamp() AND s.expires_at>clock_timestamp()
         AND s.last_seen>clock_timestamp()-interval '7 days' FOR UPDATE OF c")
-        .bind(project.id).bind(&proof).bind(client).bind(resource_id)
+        .bind(project.id).bind(&proof).bind(grant)
         .fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     if request.redirect_uri != redirect
         || !redirect_uris::matches(&mut tx, project.id, client, native, redirect).await?

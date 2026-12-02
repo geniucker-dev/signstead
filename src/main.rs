@@ -61,6 +61,7 @@ struct Config {
     dummy_hash: String,
     password_slots: tokio::sync::Semaphore,
     key_slots: tokio::sync::Semaphore,
+    signers: signing_keys::Signers,
 }
 
 #[derive(Debug)]
@@ -187,15 +188,63 @@ fn authority(req: &Request) -> Option<Cow<'_, str>> {
 }
 
 async fn protect(req: Request, next: Next) -> Response {
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or(req.uri(), |original| &original.0)
+        .path();
+    let asset = path.strip_prefix("/assets/");
+    let is_asset = asset.is_some();
+    let hashed = asset.is_some_and(hashed_asset);
     let mut response = next.run(req).await;
+    let status = response.status();
     let headers = response.headers_mut();
-    headers
-        .entry(header::CACHE_CONTROL)
-        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    let no_store = axum::http::HeaderValue::from_static("no-store");
+    if is_asset
+        && matches!(
+            status,
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        headers.append(
+            header::VARY,
+            axum::http::HeaderValue::from_static("Accept-Encoding"),
+        );
+        if hashed {
+            headers.insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+    }
+    if status.is_client_error() || status.is_server_error() {
+        headers.insert(header::CACHE_CONTROL, no_store);
+    } else {
+        headers.entry(header::CACHE_CONTROL).or_insert(no_store);
+    }
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
     response
+}
+
+fn hashed_asset(path: &str) -> bool {
+    let Some((stem, extension)) = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    // Vite appends a hyphen and eight URL-safe hash characters to generated assets.
+    !extension.eq_ignore_ascii_case("html")
+        && !extension.eq_ignore_ascii_case("htm")
+        && bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn csrf(headers: &HeaderMap) -> Response {
@@ -238,11 +287,27 @@ async fn new_password(app: &App, input: String) -> Result<String> {
 }
 
 fn static_files(router: Router<App>, area: &str, paths: &[&str]) -> Router<App> {
-    use tower_http::services::{ServeDir, ServeFile};
     let root = std::env::var("SIGNSTEAD_UI_DIR").unwrap_or_else(|_| "frontend/dist".into());
-    let mut router = router.nest_service("/assets", ServeDir::new(format!("{root}/{area}/assets")));
+    static_files_in(router, std::path::Path::new(&root), area, paths)
+}
+
+fn static_files_in(
+    router: Router<App>,
+    root: &std::path::Path,
+    area: &str,
+    paths: &[&str],
+) -> Router<App> {
+    use tower_http::services::{ServeDir, ServeFile};
+    let area_root = root.join(area);
+    let mut router = router.nest_service(
+        "/assets",
+        ServeDir::new(area_root.join("assets"))
+            .append_index_html_on_directories(false)
+            .precompressed_br()
+            .precompressed_gzip(),
+    );
     for path in paths {
-        router = router.route_service(path, ServeFile::new(format!("{root}/{area}/{area}.html")));
+        router = router.route_service(path, ServeFile::new(area_root.join(format!("{area}.html"))));
     }
     router
 }
@@ -423,6 +488,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         dummy_hash,
         password_slots: tokio::sync::Semaphore::new(4),
         key_slots: tokio::sync::Semaphore::new(1),
+        signers: signing_keys::Signers::default(),
     }));
     let admin = static_files(
         console::router().merge(passkeys::router("/api/console")),
@@ -484,7 +550,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         std::env::var("SIGNSTEAD_OPS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8082".into()),
     )
     .await?;
-    tokio::spawn(prune(app.0.db.clone()));
+    tokio::spawn(prune(app));
     tokio::try_join!(
         axum::serve(admin_listener, admin).into_future(),
         axum::serve(auth_listener, auth).into_future(),
@@ -493,36 +559,96 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn prune(db: PgPool) {
+const PRUNE_BATCH: i64 = 1000;
+const PRUNE_BATCHES_PER_TABLE: usize = 10;
+
+async fn prune(app: App) {
     let mut interval = tokio::time::interval(Duration::from_secs(300));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        for statement in [
-            "WITH claims AS (
-                SELECT id FROM projects WHERE state='draft' AND domain_expires_at<=clock_timestamp()
-                FOR UPDATE SKIP LOCKED
-             ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
-               domain_verified=false,probe='',domain_revision=gen_random_uuid() FROM claims WHERE p.id=claims.id",
-            "DELETE FROM mcp_requests WHERE expires_at<=clock_timestamp()",
-            "DELETE FROM mcp_codes WHERE expires_at<=clock_timestamp()",
-            "DELETE FROM mcp_tokens WHERE expires_at<=clock_timestamp()",
-            "DELETE FROM mcp_refresh_families WHERE expires_at<=clock_timestamp()",
-            "DELETE FROM project_recoveries WHERE expires_at <= clock_timestamp()",
-            "DELETE FROM passkey_ceremonies WHERE expires_at <= clock_timestamp()",
-            "DELETE FROM authorizations WHERE expires_at <= clock_timestamp()",
-            "DELETE FROM authorization_codes WHERE expires_at <= clock_timestamp()",
-            "DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()",
-            "DELETE FROM console_sessions WHERE expires_at <= clock_timestamp() OR last_seen <= clock_timestamp()-interval '12 hours'",
-            "WITH locked_projects AS (
-                SELECT p.id FROM projects p WHERE EXISTS (
-                    SELECT 1 FROM project_sessions s WHERE s.project_id=p.id
-                    AND (s.expires_at <= clock_timestamp() OR s.last_seen <= clock_timestamp()-interval '7 days'))
-                ORDER BY p.id FOR UPDATE OF p SKIP LOCKED
-             ) DELETE FROM project_sessions s USING locked_projects p WHERE s.project_id=p.id
-             AND (s.expires_at <= clock_timestamp() OR s.last_seen <= clock_timestamp()-interval '7 days')",
-        ] {
-            if sqlx::query(statement).execute(&db).await.is_err() {
-                eprintln!("Could not prune expired state");
+        app.0.signers.evict_idle();
+        prune_expired(&app.0.db).await;
+    }
+}
+
+async fn prune_expired(db: &PgPool) {
+    // The comparison value is fixed for the whole sweep so the expiry predicates
+    // can use index ranges. Text preserves PostgreSQL's timestamp precision.
+    let cutoff: String = match sqlx::query_scalar("SELECT clock_timestamp()::text")
+        .fetch_one(db)
+        .await
+    {
+        Ok(cutoff) => cutoff,
+        Err(error) => {
+            eprintln!("Could not get expiry cutoff: {error}");
+            return;
+        }
+    };
+    prune_batches(db, &cutoff, "projects",
+        "WITH claims AS (
+            SELECT id FROM projects WHERE state='draft' AND domain_expires_at<=$1::text::timestamptz
+            LIMIT $2 FOR UPDATE SKIP LOCKED
+        ) UPDATE projects p SET host=NULL,domain_expires_at=NULL,domain_txt_digest=NULL,domain_txt_envelope=NULL,
+            domain_verified=false,probe='',domain_revision=gen_random_uuid() FROM claims WHERE p.id=claims.id",
+    ).await;
+    for table in [
+        "mcp_requests",
+        "mcp_codes",
+        "mcp_tokens",
+        "mcp_refresh_families",
+        "project_recoveries",
+        "console_recoveries",
+        "passkey_ceremonies",
+        "authorizations",
+        "authorization_codes",
+        "access_tokens",
+        "console_sessions",
+    ] {
+        let idle = if table == "console_sessions" {
+            " OR last_seen<=$1::text::timestamptz-interval '12 hours'"
+        } else {
+            ""
+        };
+        let statement = format!(
+            "WITH expired AS (
+                SELECT ctid FROM {table} WHERE expires_at<=$1::text::timestamptz{idle}
+                LIMIT $2 FOR UPDATE SKIP LOCKED
+            ) DELETE FROM {table} t USING expired e WHERE t.ctid=e.ctid",
+        );
+        prune_batches(db, &cutoff, table, &statement).await;
+    }
+    // Keep the project-first lock order for session deletion and its cascades.
+    prune_batches(db, &cutoff, "project_sessions",
+        "WITH locked_projects AS MATERIALIZED (
+            SELECT p.id FROM projects p WHERE EXISTS (
+                SELECT 1 FROM project_sessions s WHERE s.project_id=p.id
+                AND (s.expires_at<=$1::text::timestamptz
+                  OR s.last_seen<=$1::text::timestamptz-interval '7 days'))
+            ORDER BY p.id LIMIT $2 FOR UPDATE OF p SKIP LOCKED
+        ), expired AS (
+            SELECT s.ctid FROM project_sessions s JOIN locked_projects p ON s.project_id=p.id
+            WHERE s.expires_at<=$1::text::timestamptz OR s.last_seen<=$1::text::timestamptz-interval '7 days'
+            LIMIT $2 FOR UPDATE OF s SKIP LOCKED
+        ) DELETE FROM project_sessions s USING expired e WHERE s.ctid=e.ctid",
+    ).await;
+}
+
+async fn prune_batches(db: &PgPool, cutoff: &str, table: &str, statement: &str) {
+    for _ in 0..PRUNE_BATCHES_PER_TABLE {
+        let result = sqlx::query(statement)
+            .bind(cutoff)
+            .bind(PRUNE_BATCH)
+            .execute(db)
+            .await;
+        match result {
+            Ok(batch) if batch.rows_affected() == PRUNE_BATCH as u64 => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(_) => break,
+            Err(error) => {
+                eprintln!("Could not prune expired state from {table}: {error}");
+                break;
             }
         }
     }

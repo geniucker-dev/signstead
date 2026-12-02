@@ -230,11 +230,14 @@ async fn actor_session(
 ) -> Result<(Uuid, String, Uuid)> {
     admins::authority_lock(tx, false).await?;
     let proof = security::cookie(headers, COOKIE).ok_or_else(Error::unauthorized)?;
-    let (id, email, session, fresh): (Uuid, String, Uuid, bool) = sqlx::query_as(
-        &format!("UPDATE console_sessions AS s SET last_seen=clock_timestamp() FROM console_users u
-         WHERE {SESSION_VALID} RETURNING u.id,u.email,s.id,s.authenticated_at>clock_timestamp()-interval '10 minutes'"),
+    let proof = digest(&proof);
+    let touch_due = project::SESSION_TOUCH_DUE;
+    // Keep authorization ordered against logout while allowing concurrent reads.
+    let (id, email, session, fresh, needs_touch): (Uuid, String, Uuid, bool, bool) = sqlx::query_as(
+        &format!("SELECT u.id,u.email,s.id,s.authenticated_at>clock_timestamp()-interval '10 minutes',
+         {touch_due} FROM console_sessions s,console_users u WHERE {SESSION_VALID} FOR KEY SHARE OF s"),
     )
-    .bind(digest(&proof))
+    .bind(&proof)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(Error::unauthorized)?;
@@ -249,6 +252,15 @@ async fn actor_session(
     }
     if recent && !fresh {
         return Err(Error::bad("recent_login_required"));
+    }
+    if needs_touch {
+        sqlx::query(&format!(
+            "UPDATE console_sessions AS s SET last_seen=clock_timestamp()
+             FROM console_users u WHERE {SESSION_VALID} AND {touch_due}",
+        ))
+        .bind(proof)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok((id, email, session))
 }

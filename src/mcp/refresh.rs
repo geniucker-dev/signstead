@@ -26,11 +26,8 @@ struct Family {
     grant_id: Uuid,
     user_id: Uuid,
     scopes: Vec<String>,
-    used: bool,
 }
 
-// The token endpoint holds the project write lock for refresh. The family lock
-// also serializes rotation against expiry cleanup, which has no project lock.
 pub(super) async fn rotate(
     mut tx: Tx<'_>,
     project: Uuid,
@@ -51,12 +48,12 @@ pub(super) async fn rotate(
     }
     let proof = digest(supplied);
     let family: Family = sqlx::query_as(
-        "SELECT f.grant_id,g.user_id,g.scopes,t.used_at IS NOT NULL AS used
-         FROM mcp_refresh_tokens t JOIN mcp_refresh_families f
-             ON (f.project_id,f.grant_id)=(t.project_id,t.grant_id)
-         JOIN mcp_grants g ON (g.project_id,g.id)=(f.project_id,f.grant_id)
-         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3 AND g.resource_id=$4
-           AND g.offline_approved AND f.expires_at>clock_timestamp() FOR UPDATE OF f",
+        "SELECT f.grant_id,g.user_id,g.scopes
+         FROM mcp_grants g JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
+         WHERE g.project_id=$1 AND g.id=(
+             SELECT grant_id FROM mcp_refresh_tokens WHERE project_id=$1 AND digest=$2)
+           AND g.client_id=$3 AND g.resource_id=$4 AND g.offline_approved
+           AND f.expires_at>clock_timestamp() FOR UPDATE OF g,f",
     )
     .bind(project)
     .bind(&proof)
@@ -65,7 +62,21 @@ pub(super) async fn rotate(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(invalid)?;
-    if family.used {
+    // Use a fresh statement snapshot after the parent locks. A waiter must
+    // observe the token spent by the transaction that released those locks.
+    let used: bool = sqlx::query_scalar(
+        "SELECT t.used_at IS NOT NULL FROM mcp_refresh_tokens t
+         JOIN mcp_refresh_families f USING (project_id,grant_id)
+         WHERE t.project_id=$1 AND t.grant_id=$2 AND t.digest=$3
+           AND f.expires_at>clock_timestamp() FOR UPDATE OF t",
+    )
+    .bind(project)
+    .bind(family.grant_id)
+    .bind(&proof)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    if used {
         remove(
             &mut tx,
             project,
@@ -148,7 +159,7 @@ pub(super) async fn revoke(
     let binding: Option<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT g.id,g.user_id FROM mcp_refresh_tokens t JOIN mcp_grants g
          ON (g.project_id,g.id)=(t.project_id,t.grant_id)
-         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3",
+         WHERE t.project_id=$1 AND t.digest=$2 AND g.client_id=$3 FOR UPDATE OF g",
     )
     .bind(project)
     .bind(digest(supplied))

@@ -2632,6 +2632,7 @@ dependencies = [
  "percent-encoding",
  "psl",
  "rand 0.8.8",
+ "ring",
  "rsa 0.9.10",
  "rustls",
  "serde",

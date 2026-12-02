@@ -28,3 +28,5 @@ frontend/**
 !frontend/tsconfig.json
 !frontend/src
 !frontend/src/**
+!frontend/scripts
+!frontend/scripts/compress-dist.mjs

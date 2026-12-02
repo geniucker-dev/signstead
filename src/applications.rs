@@ -42,17 +42,21 @@ pub(crate) async fn configuration(
          WHERE c.project_id=$1 ORDER BY lower(c.name),c.id",
     ).bind(project).fetch_all(&mut **tx).await?;
     let website_connections = website_connections(tx, project, None).await?;
-    for client in &mut clients {
-        let connections: Vec<_> = website_connections
+    let connections = project_admin::group_by_id(
+        website_connections
             .iter()
-            .chain(mcp["connections"].as_array().into_iter().flatten())
-            .filter(|entry| entry["client_id"] == client["id"])
-            .collect();
-        let grants: Vec<_> = mcp["clients"]
-            .as_array()
+            .chain(mcp["connections"].as_array().into_iter().flatten()),
+        "client_id",
+    );
+    let resource_clients =
+        project_admin::group_by_id(mcp["clients"].as_array().into_iter().flatten(), "id");
+    for client in &mut clients {
+        let id = client["id"].as_str().unwrap_or_default();
+        let associated_connections = json!(connections.get(id).map_or(&[][..], Vec::as_slice));
+        let grants: Vec<_> = resource_clients
+            .get(id)
             .into_iter()
             .flatten()
-            .filter(|entry| entry["id"] == client["id"])
             .map(|entry| {
                 json!({
                     "resource_id":entry["resource_id"],"resource_name":entry["resource_name"],
@@ -61,7 +65,7 @@ pub(crate) async fn configuration(
                 })
             })
             .collect();
-        client["connections"] = json!(connections);
+        client["connections"] = associated_connections;
         client["resource_grants"] = json!(grants);
     }
     Ok(clients)

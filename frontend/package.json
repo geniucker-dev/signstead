@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && vite build --mode console && vite build --mode auth",
+    "build": "tsc --noEmit && vite build --mode console && vite build --mode auth && node scripts/compress-dist.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {
