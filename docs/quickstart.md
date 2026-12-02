@@ -4,7 +4,9 @@
 
 ## 1. Configure `.env` and generate secrets
 
-Compose uses the prebuilt Docker Hub image `geniucker/signstead:latest` by default. To pin a release or an exact image, set `SIGNSTEAD_IMAGE` in `.env` to a version tag such as `geniucker/signstead:0.1.0` or a digest reference such as `geniucker/signstead@sha256:<digest>`. Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
+Publishing a stable GitHub Release with a version tag such as `v0.1.0` automatically builds and updates `geniucker/signstead:latest` and version tags such as `geniucker/signstead:0.1.0` on Docker Hub, and each push to `main` updates `geniucker/signstead:edge`. Compose defaults to `latest`, which is recommended for production. To use development builds, including before the first stable release, set `SIGNSTEAD_IMAGE=geniucker/signstead:edge` in `.env`. To pin a release or an exact image, set `SIGNSTEAD_IMAGE` to a version tag or a digest reference such as `geniucker/signstead@sha256:<digest>`.
+
+Clone or extract the repository on your deployment server, create `.env` in the root directory containing `compose.yaml`, and run the commands below from that directory.
 
 Point DNS A, AAAA, or CNAME records for your console hostname (`admin.example.org`) and your project login hostname (`id.example1.com`) to your deployment edge so HTTPS certificates can be issued.
 

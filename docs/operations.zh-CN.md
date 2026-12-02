@@ -4,6 +4,8 @@
 
 ## 升级到统一应用模型
 
+发布带版本标签（如 `v0.1.0`）的正式 GitHub Release 时，会自动构建并更新 `geniucker/signstead:latest` 和版本标签（如 `geniucker/signstead:0.1.0`），每次推送到 `main` 则会更新 `geniucker/signstead:edge`。生产环境建议使用默认的 `latest` 标签，或在 `.env` 中固定正式版本，例如 `SIGNSTEAD_IMAGE=geniucker/signstead:0.1.0`。如需使用开发构建（包括首个正式版发布前），可在 `.env` 中设置 `SIGNSTEAD_IMAGE=geniucker/signstead:edge`。
+
 升级 Signstead 时，如果已固定版本或摘要，先更新 `.env` 中的 `SIGNSTEAD_IMAGE`，再执行 `docker compose pull signstead && docker compose up -d signstead`。仍使用从源码构建的旧 Compose 配置的部署，需先更新 `compose.yaml`。
 
 对于已应用迁移 0023 的部署，迁移 0024 在同一个事务内回填应用父记录、逐字复制原回调地址并核对数据。现有网站客户端保留 ID、凭据和准入分配。现有 MCP 资源和客户端保留 ID、凭据、权限及连接。

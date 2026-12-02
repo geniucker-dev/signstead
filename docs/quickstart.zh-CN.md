@@ -4,7 +4,9 @@
 
 ## 1. 配置 `.env` 并生成密钥
 
-Compose 默认使用 Docker Hub 上的预构建镜像 `geniucker/signstead:latest`。如需固定发布版本或精确镜像，可在 `.env` 中将 `SIGNSTEAD_IMAGE` 设为版本标签（如 `geniucker/signstead:0.1.0`）或摘要引用（如 `geniucker/signstead@sha256:<digest>`）。在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
+发布带版本标签（如 `v0.1.0`）的正式 GitHub Release 时，会自动构建并更新 Docker Hub 上的 `geniucker/signstead:latest` 和版本标签（如 `geniucker/signstead:0.1.0`），每次推送到 `main` 则会更新 `geniucker/signstead:edge`。Compose 默认使用 `latest`，推荐在生产环境使用。如需使用开发构建（包括首个正式版发布前），可在 `.env` 中设置 `SIGNSTEAD_IMAGE=geniucker/signstead:edge`。如需固定发布版本或精确镜像，可将 `SIGNSTEAD_IMAGE` 设为版本标签或摘要引用（如 `geniucker/signstead@sha256:<digest>`）。
+
+在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
 
 先将控制台主机名（`admin.example.org`）和项目登录主机名（`id.example1.com`）的 DNS A、AAAA 或 CNAME 记录指向部署入口，确保后续可签发可用的 HTTPS 证书。
 

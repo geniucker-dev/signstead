@@ -4,6 +4,8 @@
 
 ## Upgrade to unified Applications
 
+Publishing a stable GitHub Release with a version tag such as `v0.1.0` automatically builds and updates `geniucker/signstead:latest` and version tags such as `geniucker/signstead:0.1.0`, and each push to `main` updates `geniucker/signstead:edge`. For production, use the default `latest` tag or pin a version in `.env`, for example `SIGNSTEAD_IMAGE=geniucker/signstead:0.1.0`. To use development builds, including before the first stable release, set `SIGNSTEAD_IMAGE=geniucker/signstead:edge` in `.env`.
+
 To upgrade Signstead, update `SIGNSTEAD_IMAGE` in `.env` if you pin a version or digest, then run `docker compose pull signstead && docker compose up -d signstead`. Deployments still using a Compose file that builds from source need the updated `compose.yaml` before pulling.
 
 For deployments at migration 0023, migration 0024 creates the parent application records, copies redirect URI strings verbatim, and verifies the backfill in one transaction. Existing website clients retain their IDs, credentials, and assignments. Existing MCP resources and clients retain their IDs, credentials, permissions, and connections.
