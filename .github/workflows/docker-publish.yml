@@ -3,14 +3,16 @@ name: Docker images
 "on":
   push:
     branches: [main]
-  release:
-    types: [published]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  DOCKERHUB_IMAGE: geniucker/signstead
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,6 +37,9 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@v4
+      - name: Validate version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --validate-only
       - name: Install Rust and rustfmt
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt
       - uses: oven-sh/setup-bun@v2
@@ -54,12 +59,23 @@ jobs:
           bun run build
       - name: Test secret preparation and rotation
         run: bash tests/prepare-secrets.sh
+      - name: Test release notes
+        run: bash tests/release-notes.sh
 
   docker:
     needs: verify
     runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ env.DOCKERHUB_IMAGE }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+      - name: Determine exact version tag
+        id: version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --validate-only
+          printf 'exact_tag=%s\n' "${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Check Docker Hub credentials
         if: github.event_name != 'pull_request'
         env:
@@ -78,16 +94,15 @@ jobs:
       - uses: docker/metadata-action@v5
         id: metadata
         with:
-          images: geniucker/signstead
-          flavor: latest=${{ (github.event_name == 'release' && !github.event.release.prerelease) && 'auto' || 'false' }}
+          images: ${{ env.DOCKERHUB_IMAGE }}
+          flavor: latest=false
           tags: |
             type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,enable=${{ github.ref_type == 'branch' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=${{ steps.version.outputs.exact_tag }},priority=900,enable=${{ steps.version.outputs.exact_tag != '' }}
             type=ref,event=pr
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -96,3 +111,71 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    needs: [verify, docker]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: signstead-release-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Refresh remote version tags
+        run: |
+          git fetch --force --prune origin 'refs/tags/*:refs/tags/*'
+          tagged_commit=$(git rev-parse --verify "refs/tags/${GITHUB_REF_NAME}^{commit}")
+          if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The release tag moved after this run's commit was selected."
+            exit 1
+          fi
+      - name: Determine release status
+        id: version
+        run: python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --tag-policy >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        if: steps.version.outputs.floating_tags != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || 'geniucker' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Promote floating image tags
+        if: steps.version.outputs.floating_tags != ''
+        env:
+          IMAGE_NAME: ${{ needs.docker.outputs.image_name }}
+          IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
+          FLOATING_TAGS: ${{ steps.version.outputs.floating_tags }}
+        run: |
+          if [[ -z "$IMAGE_NAME" || ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The build did not report a valid image name and manifest digest."
+            exit 1
+          fi
+          read -r -a tags <<< "$FLOATING_TAGS"
+          args=()
+          for tag in "${tags[@]}"; do
+            args+=(--tag "$IMAGE_NAME:$tag")
+          done
+          docker buildx imagetools create "${args[@]}" "$IMAGE_NAME@$IMAGE_DIGEST"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          IS_LATEST: ${{ steps.version.outputs.latest }}
+        run: |
+          notes=$(mktemp "${RUNNER_TEMP}/release-notes.XXXXXXXX")
+          trap 'rm -f -- "$notes"' EXIT
+          python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --out "$notes"
+          latest_flag=--latest=false
+          if [[ "$IS_LATEST" == 'true' ]]; then
+            latest_flag=--latest
+          fi
+          args=("$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes" --prerelease="$IS_PRERELEASE" "$latest_flag")
+          if gh release view "$GITHUB_REF_NAME" >/dev/null; then
+            gh release edit "${args[@]}" --draft=false
+          else
+            gh release create "${args[@]}" --verify-tag
+          fi

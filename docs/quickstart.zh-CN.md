@@ -4,7 +4,9 @@
 
 ## 1. 配置 `.env` 并生成密钥
 
-发布带版本标签（如 `v0.1.0`）的正式 GitHub Release 时，会自动构建并更新 Docker Hub 上的 `geniucker/signstead:latest` 和版本标签（如 `geniucker/signstead:0.1.0`），每次推送到 `main` 则会更新 `geniucker/signstead:edge`。Compose 默认使用 `latest`，推荐在生产环境使用。如需使用开发构建（包括首个正式版发布前），可在 `.env` 中设置 `SIGNSTEAD_IMAGE=geniucker/signstead:edge`。如需固定发布版本或精确镜像，可将 `SIGNSTEAD_IMAGE` 设为版本标签或摘要引用（如 `geniucker/signstead@sha256:<digest>`）。
+推送 `v*` 版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）后，CI 会运行测试，将 `linux/amd64` 和 `linux/arm64` 双架构镜像发布到 Docker Hub，再将发布任务加入队列。发布任务会刷新远端 Git 标签、更新适用的浮动镜像标签，并根据提交历史自动生成发布说明和创建 GitHub Release。版本标签使用 `vMAJOR.MINOR.PATCH`，可附加符合 SemVer 的预发布后缀。为兼容 Docker 标签，请省略 `+build` 元数据。最高正式版本会更新 `geniucker/signstead:latest`，并标记为 GitHub Latest Release。可在 GitHub Actions 中手动运行旧标签来补发对应镜像并创建或更新 Release，`:latest` 和归属更高版本的浮动标签会保留。每次推送到 `main` 都会更新 `geniucker/signstead:edge`。
+
+Compose 默认使用 `latest`，推荐在生产环境使用。如需使用开发构建（包括首个正式版发布前），可在 `.env` 中设置 `SIGNSTEAD_IMAGE=geniucker/signstead:edge`。如需固定发布版本或精确镜像，可将 `SIGNSTEAD_IMAGE` 设为版本标签或摘要引用（如 `geniucker/signstead@sha256:<digest>`）。
 
 在部署服务器上克隆或解压项目，在包含 `compose.yaml` 的根目录创建 `.env` 并从该目录执行以下命令。
 
