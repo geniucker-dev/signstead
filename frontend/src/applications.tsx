@@ -199,9 +199,9 @@ const applicationKinds = [
 type GrantOptions = Pick<ResourceGrant, 'scopes' | 'allow_offline'>;
 const emptyGrant = { scopes: [], allow_offline: false };
 
-export function ApplicationEditor({ application, resources, resourceId, createResource, close, reauth, save, register }: {
+export function ApplicationEditor({ application, resources, resourceId, createResource, close, save, register }: {
   application?: Application; resources: Resource[]; resourceId?: string;
-  createResource: () => void; close: () => void; reauth: ReactNode;
+  createResource: () => void; close: () => void;
   save: ApplicationWrite; register: ApplicationRegister;
 }) {
   const { t } = useI18n();
@@ -249,7 +249,6 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
   return (
     <ModalDialog open wide onClose={close} title={application ? t('editApplication') : t('addApplication')}>
       <div className="form-stack">
-        {reauth}
         <Form submit={application ? t('saveChanges') : t('addApplication')}
           disabled={!validRedirects(redirects, native, application?.redirect_uris)
             || blockedGrants}
@@ -380,8 +379,8 @@ const resourceFormats = {
   jwt: { label: 'jwtTokenOption', help: 'jwtTokenOptionHelp', summary: 'jwtTokenSummary' },
 } as const;
 
-export function ResourceEditor({ resource, close, reauth, save, register }: {
-  resource?: Resource; close: () => void; reauth: ReactNode;
+export function ResourceEditor({ resource, close, save, register }: {
+  resource?: Resource; close: () => void;
   save: ApplicationWrite; register: ApplicationRegister;
 }) {
   const { t } = useI18n();
@@ -396,7 +395,6 @@ export function ResourceEditor({ resource, close, reauth, save, register }: {
   const offlineHelp = useId();
   return <ModalDialog open wide onClose={close} title={resource ? t('editApiResource') : t('addApiResource')}>
     <div className="form-stack">
-      {reauth}
       <Form submit={resource ? t('saveChanges') : t('addApiResource')}
         extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
         action={async fields => {
@@ -486,8 +484,8 @@ export function ResourceEditor({ resource, close, reauth, save, register }: {
   </ModalDialog>;
 }
 
-export function RemoveApplication({ name, resource, close, remove, reauth }: {
-  name: string; resource?: boolean; close: () => void; remove: () => Promise<void>; reauth: ReactNode
+export function RemoveApplication({ name, resource, close, remove }: {
+  name: string; resource?: boolean; close: () => void; remove: () => Promise<void>
 }) {
   const { t } = useI18n();
 
@@ -495,7 +493,6 @@ export function RemoveApplication({ name, resource, close, remove, reauth }: {
   return (
     <ModalDialog open onClose={close} title={label} description={name}>
       <div className="form-stack">
-        {reauth}
         <Form submit={label} variant="danger" action={async () => { await remove(); close(); }}
           extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}>
           <label className="check-row">

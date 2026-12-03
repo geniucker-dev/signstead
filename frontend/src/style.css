@@ -2476,3 +2476,116 @@ a.card-description {
 .portal-account > .portal-identity > .card-body {
   padding-block: 0;
 }
+
+.dialog-overlay-elevated {
+  z-index: 80;
+}
+
+.dialog-content-elevated {
+  z-index: 90;
+}
+
+.dialog-content-narrow {
+  width: min(calc(100% - 2rem), 28rem);
+}
+
+.permission-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-height: 2rem;
+}
+
+.permission-panel-header h3 {
+  margin: 0;
+  font-size: var(--text-body);
+}
+
+.permission-source-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: var(--text-sm);
+}
+
+.item-list-bordered > li:has(> .permission-source-row) + li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.permission-subject-kind {
+  color: var(--ink-muted);
+}
+
+.permission-scope-tags {
+  margin-top: 0.25rem;
+  overflow-wrap: anywhere;
+}
+
+.permission-row-actions {
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+.permission-add-panel {
+  margin-block: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.scope-checklist {
+  min-inline-size: 0;
+}
+
+.scope-checklist-header {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.scope-checklist-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.scope-checklist-list {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.scope-checklist-list.is-scrollable {
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+.scope-check-row {
+  align-items: flex-start;
+  padding: 0.375rem 0.5rem;
+}
+
+.scope-check-copy {
+  display: grid;
+  min-inline-size: 0;
+  gap: 0.125rem;
+  overflow-wrap: anywhere;
+}
+
+.scope-check-copy code {
+  justify-self: start;
+}
+
+.scope-check-desc {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 768px) {
+  .scope-check-row,
+  .scope-checklist-bulk .btn,
+  .permission-panel-header .btn,
+  .permission-row-actions .btn {
+    min-height: 44px;
+  }
+}

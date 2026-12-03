@@ -1,53 +1,40 @@
+import { useRef } from 'react';
+import { ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
 import { ConfirmPasskey, hasPasskeySupport } from './passkeys';
-import { api, Callout, Form, PasswordField } from './shared';
+import { api, Form, PasswordField } from './shared';
 
 export type ReauthBase = '/api/console' | '/api/project';
 
-export function StepUpReauthCard({ base, inlineInModal = false, sessionId, onDone, onDismiss }: {
+export function StepUpReauthDialog({ open, base, sessionId, canSubmit, onDone, onCancel }: {
+  open: boolean;
   base: ReauthBase;
-  inlineInModal?: boolean;
   sessionId?: string;
+  canSubmit?: () => boolean;
   onDone: () => void;
-  onDismiss?: () => void;
+  onCancel: () => void;
 }) {
   const { t } = useI18n();
-  function done() {
-    window.dispatchEvent(new Event('signstead-reauthenticated'));
-    onDone();
-  }
-
+  const passwordRef = useRef<HTMLInputElement>(null);
   return (
-    <section className={inlineInModal ? 'surface-inset' : 'card'}>
-      {!inlineInModal && (
-        <div className="card-header">
-          <div className="card-header-copy">
-            <h2>{t('confirmYourIdentity')}</h2>
-            <p className="card-description">{t('thisSensitiveActionRequiresARecentLoginConfirmWithYour')}</p>
-          </div>
-          {onDismiss && <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>{t('dismiss')}</button>}
-        </div>
-      )}
-      <div className={inlineInModal ? 'form-stack' : 'card-body'}>
-        {inlineInModal && (
-          <div>
-            <strong>{t('confirmYourIdentity')}</strong>
-            <p className="field-help">{t('confirmYourPasswordOrPasskeyBelowThenSubmitAgain')}</p>
-          </div>
-        )}
-        <Form submit={t('confirmPassword')} action={async fields => {
-          await api(base + '/reauthenticate', { password: fields.password, current_session_id: sessionId });
-          done();
+    <ModalDialog open={open} elevated narrow initialFocusRef={passwordRef} onClose={onCancel}
+      title={t('confirmYourIdentity')} description={t('stepUpModalDescription')}
+      footer={<button type="button" className="btn btn-secondary" onClick={onCancel}>{t('cancel')}</button>}>
+      <div className="form-stack">
+        <Form fullWidth submit={t('confirmPassword')} action={async fields => {
+          await api(base + '/reauthenticate', { password: fields.password, current_session_id: sessionId },
+            { ...(canSubmit ? { isCurrent: canSubmit } : {}), expectedStatus: 204 });
+          if (canSubmit && !canSubmit()) return;
+          onDone();
         }}>
-          <PasswordField name="password" label={t('currentPassword')} autoComplete="current-password" />
+          <PasswordField id="step-up-password" name="password" label={t('currentPassword')}
+            autoComplete="current-password" inputRef={passwordRef} />
         </Form>
-        {hasPasskeySupport() && <ConfirmPasskey base={base} sessionId={sessionId} done={done} />}
+        {hasPasskeySupport() && <>
+          <div className="or-divider"><span>{t('orConfirmWithPasskey')}</span></div>
+          <ConfirmPasskey base={base} sessionId={sessionId} canSubmit={canSubmit} fullWidth done={onDone} />
+        </>}
       </div>
-    </section>
+    </ModalDialog>
   );
-}
-
-export function ReauthenticatedNotice() {
-  const { t } = useI18n();
-  return <Callout tone="success" role="status">{t('identityConfirmedRetryTheChange')}</Callout>;
 }

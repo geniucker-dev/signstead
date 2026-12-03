@@ -42,24 +42,30 @@ async function stepUp(page,ageRecords,method,shot) {
     response.request().method()==='POST' && !response.ok());
   await button(editor,'Add application').click();
   expect(await (await refused).json()).toMatchObject({error:'recent_login_required'});
-  await expect(editor.getByText('Confirm your identity',{exact:true})).toBeVisible();
+  const reauth=dialog(page,'Confirm your identity');
+  await expect(reauth).toBeVisible();
+  if (method==='password') await page.keyboard.press('Escape');
+  else await button(reauth,'Cancel').click();
+  await expect(reauth).toHaveCount(0);
+  await expect(editor).toBeVisible();
   await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
+  await expect(editor.getByLabel('Redirect URI 1',{exact:true})).toHaveValue(rp+'/auth/'+method+'/callback');
+  await expect(editor.getByLabel('Launch URL (optional)',{exact:true})).toHaveValue(rp+'/auth/login');
+  await expect(editor.getByRole('alert')).toHaveCount(0);
+  await button(editor,'Add application').click();
+  await expect(reauth).toBeVisible();
   if (shot && method==='password') await shot(page,'project-step-up');
   const confirmed=page.waitForResponse(response=>response.url().startsWith(secondary+'/api/project/') &&
     (response.url().endsWith('/reauthenticate') || response.url().endsWith('/passkeys/assert/finish')) &&
     response.request().method()==='POST');
   if (method==='password') {
-    await editor.getByLabel('Current password',{exact:true}).fill(projectPassword);
-    await button(editor,'Confirm password').click();
+    await reauth.getByLabel('Current password',{exact:true}).fill(projectPassword);
+    await button(reauth,'Confirm password').click();
   } else {
-    await button(editor,'Confirm with a passkey').click();
+    await button(reauth,'Confirm with a passkey').click();
   }
   expect((await confirmed).ok()).toBe(true);
-  await expect(editor.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
-  await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
-  await expect(editor.getByLabel('Redirect URI 1',{exact:true})).toHaveValue(rp+'/auth/'+method+'/callback');
-  await expect(editor.getByLabel('Launch URL (optional)',{exact:true})).toHaveValue(rp+'/auth/login');
-  await button(editor,'Add application').click();
+  await expect(reauth).toHaveCount(0);
   const credentials=dialog(page,'Client credentials');
   await expect(credentials.getByLabel('Client secret',{exact:true})).toBeVisible();
   await button(credentials,'Done').click();

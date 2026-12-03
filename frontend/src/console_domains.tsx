@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import * as Label from '@radix-ui/react-label';
 import {
   ApiError,
+  ReauthCancelledError,
   Callout,
   CopyValueField,
   Field,
@@ -83,22 +84,15 @@ export function DomainPanel({
   const [domainError, setDomainError] = useState<unknown>();
   const [draftSaved, setDraftSaved] = useState(false);
 
-  // Sync draft form inputs when the project or server revision changes
+  // A proposal accepted during direct bind can refresh while confirmation is pending.
   useEffect(() => {
+    if (draft && draftBusy === 'bind') return;
     setDraftName(project.name);
     setDraftHost(project.candidate_host ?? '');
     setConfirmBind(false);
     setConfirmResume(false);
     setDraftSaved(false);
   }, [project.id, project.name, project.candidate_host, project.domain_revision, project.state]);
-
-  // Clear recent_login_required error after step-up reauth completes
-  useEffect(() => {
-    if (!(domainError instanceof ApiError) || domainError.message !== 'recent_login_required') return;
-    const clear = () => setDomainError(undefined);
-    window.addEventListener('signstead-reauthenticated', clear);
-    return () => window.removeEventListener('signstead-reauthenticated', clear);
-  }, [domainError]);
 
   // Active or in-progress external check on a draft
   const draftHasExternalCheck =
@@ -123,6 +117,7 @@ export function DomainPanel({
       await bindDraft(trimmedName, trimmedHost);
       setConfirmBind(false);
     } catch (err) {
+      if (err instanceof ReauthCancelledError) return;
       setDomainError(err);
       if (err instanceof ApiError && err.status === 409) {
         setConfirmBind(false);
@@ -141,6 +136,7 @@ export function DomainPanel({
       await change('/domain/proposal', { name: trimmedName, host: trimmedHost });
       setDraftSaved(true);
     } catch (err) {
+      if (err instanceof ReauthCancelledError) return;
       setDomainError(err);
     } finally {
       setDraftBusy(null);
@@ -152,6 +148,7 @@ export function DomainPanel({
     try {
       await action();
     } catch (err) {
+      if (err instanceof ReauthCancelledError) return;
       // A refreshed reservation can replace the form that submitted it.
       if (!(err instanceof ApiError) || err.message !== 'domain_check_changed') throw err;
       setDomainError(err);

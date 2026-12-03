@@ -5,10 +5,9 @@ import type { DomainProject, DomainRecord } from './console_domains';
 import type { ClientType } from './applications';
 import { I18nProvider, useI18n } from './i18n/context';
 import { hasPasskeySupport, PasskeyLogin } from './passkeys';
-import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
 import {
   api, ApiError, Callout, CopyValueField, EmptyState, Field, Form, Icon, init,
-  PasswordField, shouldRefreshAfterWrite, SingleLoginDomainField, StatusBadge, Topbar, useLinkToken,
+  PasswordField, ReauthCancelledError, shouldRefreshAfterWrite, SingleLoginDomainField, StatusBadge, Topbar, useLinkToken, useStepUpReauth, type WithReauth,
 } from './shared';
 
 type Project = DomainProject & { active_admin_count: number; needs_admin_bootstrap: boolean };
@@ -27,7 +26,7 @@ type Details = {
     applications: { id: string; name: string; enabled: boolean; client_type: ClientType; capabilities: ('oidc' | 'api')[] }[];
   };
 };
-type Delivery = { attempt: DeliveryAttempt; session: DeliverySession; project: string; name: string; link: AdminLink };
+type Delivery = { attempt: DeliveryAttempt; session: DeliverySession; project: string; name: string; link?: AdminLink };
 type Page = 'projects' | 'administrators' | 'events' | 'security';
 
 const base = '/api/console';
@@ -40,6 +39,7 @@ const Administrators = lazy(() => import('./console_administrators').then(module
 const ReviewedDelivery = lazy(() => import('./console_delivery').then(module => ({ default: module.ReviewedDelivery })));
 const DomainPanel = lazy(() => import('./console_domains').then(module => ({ default: module.DomainPanel })));
 const ModalDialog = lazy(() => import('./dialog').then(module => ({ default: module.ModalDialog })));
+const StepUpReauthDialog = lazy(() => import('./reauth').then(module => ({ default: module.StepUpReauthDialog })));
 const AccountSecurity = lazy(() => import('./account_security'));
 
 void init(base + '/csrf').catch(() => {});
@@ -85,8 +85,7 @@ function Console() {
   const draftInitialAdmin = useRef(new Map<string, { enabled: boolean; email: string }>());
   const [initialEmail, setInitialEmail] = useState('');
   const previousEmail = useRef<string | undefined>(undefined);
-  const [reauthenticate, setReauthenticate] = useState(false);
-  const [reauthenticated, setReauthenticated] = useState(false);
+  const reauth = useStepUpReauth(listing?.current_session_id);
   const [delivery, setDelivery] = useState<Delivery>();
   const attemptRef = useRef<number | undefined>(undefined);
   const attemptCounter = useRef(0);
@@ -95,6 +94,7 @@ function Console() {
   const inviteRequest = useRef<{ fingerprint: string; id: string } | undefined>(undefined);
   const sessionId = useRef<string | undefined>(undefined);
   const listingVersion = useRef(0);
+  const writeScope = useRef(0);
 
   const path = base + '/projects/' + selected;
   const project = details?.project;
@@ -103,6 +103,10 @@ function Console() {
   const pendingBootstrap = details?.pending_admin_invites.some(invite => invite.purpose === 'bootstrap');
 
   function selectProject(id: string) {
+    if (id !== selectedRef.current) {
+      writeScope.current++;
+      reauth.cancel();
+    }
     selectedRef.current = id;
     detailsVersion.current++;
     setSelected(id);
@@ -125,6 +129,7 @@ function Console() {
       setInitialEmail(value.email);
     }
     if (sessionId.current && sessionId.current !== value.current_session_id) {
+      reauth.cancel();
       draftInitialAdmin.current.clear();
       closeDelivery();
       selectProject('');
@@ -169,12 +174,9 @@ function Console() {
     const auth = (event: Event) => {
       const { base: scope, code } = (event as CustomEvent<{ base: string; code: string }>).detail;
       if (scope !== base) return;
-      if (code === 'recent_login_required') {
-        if (location.pathname !== '/console/security') {
-          setReauthenticate(true);
-          setReauthenticated(false);
-        }
-      } else if (code === 'authentication_required') {
+      if (code === 'authentication_required' || code === 'access_denied') {
+        reauth.cancel();
+        listingVersion.current++;
         sessionId.current = undefined;
         draftInitialAdmin.current.clear();
         closeDelivery();
@@ -220,24 +222,57 @@ function Console() {
     return inviteRequest.current.id;
   }
 
+  const withReauth: WithReauth = (run, options) => {
+    const expectedSession = options?.sessionId ?? listing?.current_session_id;
+    const scope = writeScope.current;
+    return reauth.withReauth(run, {
+      ...options,
+      sessionId: expectedSession,
+      isValid: () => sessionId.current === expectedSession && writeScope.current === scope &&
+        (options?.isValid?.() ?? true),
+    });
+  };
+
+  function runWrite<T>(endpoint: string, body: unknown, returnRepresentation = false) {
+    const payload = JSON.parse(JSON.stringify(body));
+    return withReauth(({ sessionId, isCurrent }) =>
+      api<T>(endpoint, payload, { deliverySession: sessionId, isCurrent, returnRepresentation }));
+  }
+
   async function deliver<T>(
     endpoint: string, body: unknown, name: string, projectId: string,
     linkFrom: (result: T) => AdminLink | null,
   ) {
     if (!listing) throw new ApiError(401, 'authentication_required');
-    const attempt = beginDelivery();
-    if (!attempt) throw new ApiError(409, 'security_session_changed');
+    const payload = JSON.parse(JSON.stringify(body));
     const session = { email: listing.email, current_session_id: listing.current_session_id };
+    let discarded = false;
     try {
-      const result = await api<T>(endpoint, body, { deliverySession: session.current_session_id, isCurrent: attempt.isCurrent });
-      if (attempt.isCurrent()) {
-        const link = linkFrom(result);
-        if (link) setDelivery({ attempt, session, project: projectId, name, link });
-        else attempt.close();
-      }
-      return result;
+      return await withReauth(async ({ sessionId, isCurrent }) => {
+        const attempt = beginDelivery();
+        if (!attempt) throw new ApiError(409, 'security_session_changed');
+        const pending = { attempt, session, project: projectId, name };
+        setDelivery(pending);
+        try {
+          const result = await api<T>(endpoint, payload, {
+            deliverySession: sessionId, isCurrent: () => attempt.isCurrent() && isCurrent(),
+          });
+          if (!attempt.isCurrent()) throw new ReauthCancelledError();
+          if (!isCurrent()) throw new ApiError(409, 'security_session_changed');
+          const link = linkFrom(result);
+          if (link) setDelivery({ ...pending, link });
+          else attempt.close();
+          return result;
+        } catch (err) {
+          if (!attempt.isCurrent()) {
+            discarded = true;
+            throw new ReauthCancelledError();
+          }
+          attempt.close();
+          throw err;
+        }
+      }, { sessionId: session.current_session_id, isValid: () => !discarded });
     } catch (err) {
-      attempt.close();
       if (err instanceof ApiError && err.message === 'security_session_changed') void refreshListing().catch(setError);
       throw err;
     }
@@ -245,7 +280,7 @@ function Console() {
 
   type Activation = { id: string; first_admin_invite?: AdminLink | null };
   async function activate(endpoint: string, body: object, name: string, id: string) {
-    if (!initialEnabled) return api<Activation | undefined>(endpoint, body);
+    if (!initialEnabled) return runWrite<Activation | undefined>(endpoint, body);
     const email = initialEmail.trim();
     if (!email) throw new ApiError(400, 'invalid_email');
     const first_admin = { email, request_id: inviteId(JSON.stringify([endpoint, id, email])) };
@@ -261,9 +296,8 @@ function Console() {
     try {
       const result = action === '/activate' && project?.state === 'draft'
         ? await activate(path + action, body as object, project.name, project.id)
-        : await api<T>(path + action, body);
+        : await runWrite<T>(path + action, body);
       if (action === '/draft/cancel') selectProject('');
-      setReauthenticated(false);
       refresh();
       return result as T;
     } catch (err) {
@@ -286,8 +320,8 @@ function Console() {
   async function prepareDraft(name: string, host: string, updateProposal: boolean) {
     if (!project) return;
     if (updateProposal && (name !== project.name || host !== (project.candidate_host ?? ''))) {
-      const { domain_revision } = await api<{ domain_revision: string }>(
-        path + '/domain/proposal', { name, host }, { returnRepresentation: true },
+      const { domain_revision } = await runWrite<{ domain_revision: string }>(
+        path + '/domain/proposal', { name, host }, true,
       );
       if (selectedRef.current !== project.id) return;
       return domain_revision;
@@ -312,17 +346,6 @@ function Console() {
     if (revision) await changeProject('/domain/reserve', { host, revision, operation });
   }
 
-  function finishReauth() {
-    setReauthenticate(false);
-    setReauthenticated(true);
-  }
-
-  const reauth = (inlineInModal = false) => <>
-    {reauthenticate && <StepUpReauthCard base={base} sessionId={listing?.current_session_id} inlineInModal={inlineInModal}
-      onDone={finishReauth} onDismiss={() => setReauthenticate(false)} />}
-    {reauthenticated && <ReauthenticatedNotice />}
-  </>;
-
   const stateLabel = (state: DomainProject['state']) => t(state === 'active' ? 'active2'
     : state === 'draft' ? 'draft' : state === 'suspended' ? 'paused' : 'retired');
   const stateTone = (state: DomainProject['state']) => state === 'active' ? 'success' : state === 'retired' ? 'neutral' : 'warning';
@@ -345,7 +368,7 @@ function Console() {
       const name = fields.name.trim();
       const host = (fields.host ?? '').trim();
       if (fields.operation === 'draft') {
-        const { id } = await api<{ id: string }>(base + '/projects', { name, host });
+        const { id } = await runWrite<{ id: string }>(base + '/projects', { name, host });
         draftInitialAdmin.current.set(id, { enabled: initialEnabled, email: initialEmail });
         selectProject(id);
       } else {
@@ -360,7 +383,6 @@ function Console() {
         createRequest.current = undefined;
       }
       setCreate(false);
-      setReauthenticated(false);
       void refreshListing().catch(setError);
     }}>
     <Field name="name" label={t('projectName')} />
@@ -373,10 +395,10 @@ function Console() {
 
   function navigate(next: Page) {
     if (attemptRef.current !== undefined) return;
+    writeScope.current++;
+    reauth.cancel();
     selectProject('');
     setPage(next);
-    setReauthenticate(false);
-    setReauthenticated(false);
     const href = next === 'events' ? '/console/events' : next === 'security' ? '/console/security' : '/console';
     history.replaceState(null, '', href);
     if (next === 'projects') void refreshListing().catch(setError);
@@ -388,7 +410,7 @@ function Console() {
     <Topbar auth={!listing} homeHref="/console" email={listing?.email} onToggleMobileMenu={listing ? () => setMenuOpen(!menuOpen) : undefined}
       mobileMenuOpen={menuOpen} rightSlot={listing && <Form variant="secondary" size="sm" submitIcon="logout"
         className="form-inline-action" disabled={deliveryBusy} submit={t('signOut')} action={async () => {
-          await api(base + '/logout', {});
+          await runWrite(base + '/logout', {});
           location.assign('/console');
         }} />} />
     {!ready && <main className="auth-stage" role="status">{t('loading')}</main>}
@@ -500,8 +522,7 @@ function Console() {
       </aside>
       <main className="workspace-main">
         {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
-        {page !== 'security' && !create && !handoff && reauth()}
-        {page === 'administrators' && <Suspense fallback={<Loading />}><Administrators session={listing} beginDelivery={beginDelivery} /></Suspense>}
+        {page === 'administrators' && <Suspense fallback={<Loading />}><Administrators session={listing} beginDelivery={beginDelivery} withReauth={withReauth} /></Suspense>}
         {page === 'events' && <><h1>{t('instanceEvents')}</h1><Suspense fallback={<Loading />}><AuditPanel path={base + '/audit'} /></Suspense></>}
         {page === 'security' && <Suspense fallback={<Loading />}><AccountSecurity base={base} /></Suspense>}
         {page === 'projects' && !selected && <>
@@ -689,13 +710,11 @@ function Console() {
     </div>}
     <Suspense fallback={null}>
     {create && <ModalDialog open onClose={() => setCreate(false)} title={t('createProject')}>
-      {reauth(true)}
       {createForm}
     </ModalDialog>}
     {handoff && <ModalDialog open onClose={() => setHandoff(undefined)}
       title={t(handoff === 'invite' ? 'inviteProjectAdmin' : 'emergencyPasswordRecovery')}>
       {handoff && project && <>
-        {reauth(true)}
         <Form submit={t(handoff === 'invite' ? 'generateInvitationLinks' : 'generateRecoveryLink')} disabled={deliveryBusy}
           action={async fields => {
             if (handoff === 'invite') {
@@ -709,7 +728,6 @@ function Console() {
                 project.name, project.id, result => ({ ...result, email: handoff.email }));
             }
             setHandoff(undefined);
-            setReauthenticated(false);
             refresh();
           }}>
           {handoff === 'invite' ? <Field name="email" type="email" label={t('administratorEmail')} initial={listing?.email} /> : <>
@@ -719,17 +737,26 @@ function Console() {
         </Form>
       </>}
     </ModalDialog>}
+    </Suspense>
+    <Suspense fallback={null}>
     {delivery && listing?.current_session_id === delivery.session.current_session_id && <ReviewedDelivery
       key={delivery.attempt.id} path={base + '/projects/' + delivery.project + '/delivery-status'}
-      session={delivery.session} attempt={delivery.attempt} issued requiresActive
-      title={t(delivery.link.recovery ? 'emergencyPasswordRecovery' : 'projectAdminInvitation')}
+      session={delivery.session} attempt={delivery.attempt} issued={Boolean(delivery.link)} requiresActive
+      title={t(delivery.link?.recovery ? 'emergencyPasswordRecovery' : 'projectAdminInvitation')}
       close={delivery.attempt.close} lose={err => { delivery.attempt.close(); setError(err); }}>
+      {delivery.link && <>
       <div className="surface-inset">{delivery.name}{delivery.link.email ? ' · ' + delivery.link.email : ''}</div>
       <CopyValueField label={t(delivery.link.recovery ? 'recoveryLink' : 'invitationLink')} value={delivery.link.url}
         help={delivery.link.expires_at ? t('expires') + ' ' + formatDateTime(delivery.link.expires_at) : undefined} />
       {!delivery.link.recovery && <a className="btn btn-primary" href={delivery.link.url} target="_blank" rel="noreferrer">
         {t('openActivationLink')} <Icon name="external" /></a>}
+      </>}
     </ReviewedDelivery>}
+    </Suspense>
+    <Suspense fallback={null}>
+    {reauth.open && <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+      canSubmit={() => reauth.isActive(reauth.generation)}
+      onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />}
     </Suspense>
   </>;
 }

@@ -1,5 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog';
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode, type RefObject } from 'react';
 import { useI18n } from './i18n/context';
 import { Icon } from './shared';
 
@@ -10,6 +10,9 @@ export function ModalDialog({
   description,
   locked = false,
   wide = false,
+  elevated = false,
+  narrow = false,
+  initialFocusRef,
 
   footer,
   children,
@@ -20,11 +23,20 @@ export function ModalDialog({
   description?: string;
   locked?: boolean;
   wide?: boolean;
+  elevated?: boolean;
+  narrow?: boolean;
+  initialFocusRef?: RefObject<HTMLElement | null>;
 
   footer?: ReactNode;
   children: ReactNode;
 }) {
   const { t } = useI18n();
+  const wasOpen = useRef(false);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  if (open && !wasOpen.current && typeof document !== 'undefined') {
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  wasOpen.current = open;
   return (
     <Dialog.Root
       open={open}
@@ -33,9 +45,39 @@ export function ModalDialog({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay" />
+        <Dialog.Overlay className={elevated ? 'dialog-overlay dialog-overlay-elevated' : 'dialog-overlay'} />
         <Dialog.Content
-          className={wide ? 'dialog-content dialog-content-wide' : 'dialog-content'}
+          className={['dialog-content', wide && 'dialog-content-wide', narrow && 'dialog-content-narrow',
+            elevated && 'dialog-content-elevated'].filter(Boolean).join(' ')}
+          onOpenAutoFocus={event => {
+            if (!initialFocusRef?.current) return;
+            event.preventDefault();
+            initialFocusRef.current.focus();
+          }}
+          onCloseAutoFocus={event => {
+            if (document.activeElement?.closest('.dialog-content-elevated')) {
+              event.preventDefault();
+              return;
+            }
+            const target = returnFocusRef.current;
+            if (!target?.isConnected) {
+              // A delivery dialog can be removed as the elevated dialog opens.
+              const parent = Array.from(document.querySelectorAll<HTMLElement>('.dialog-content')).at(-1);
+              if (parent) {
+                event.preventDefault();
+                parent.focus();
+              }
+              return;
+            }
+            event.preventDefault();
+            if ('disabled' in target && target.disabled) {
+              requestAnimationFrame(() => {
+                if (document.activeElement?.closest('.dialog-content-elevated')) return;
+                if (target.isConnected && !('disabled' in target && target.disabled)) target.focus();
+                else target.closest<HTMLElement>('[role="dialog"]')?.focus();
+              });
+            } else target.focus();
+          }}
           {...(description ? {} : { 'aria-describedby': undefined })}
           onEscapeKeyDown={locked ? e => e.preventDefault() : undefined}
           onPointerDownOutside={locked ? e => e.preventDefault() : undefined}

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
-  api, ApiError, Callout, CopyValueField, Field, Form, Icon, PasswordField, StatusBadge, Topbar, useLinkToken,
+  api, ApiError, Callout, CopyValueField, Field, Form, Icon, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,
 } from './shared';
 
 const base = '/api/console';
@@ -12,9 +12,10 @@ type Administrator = { id: string; email: string; disabled: boolean };
 type Invitation = { id: string; email: string; expires_at: string };
 type Directory = { users: Administrator[]; invites: Invitation[] };
 
-export function Administrators({ session, beginDelivery }: {
+export function Administrators({ session, beginDelivery, withReauth }: {
   session: DeliverySession;
   beginDelivery: () => DeliveryAttempt | undefined;
+  withReauth: WithReauth;
 }) {
   const { formatDateTime, formatError, t } = useI18n();
   const [directory, setDirectory] = useState<Directory>();
@@ -57,22 +58,30 @@ export function Administrators({ session, beginDelivery }: {
       <div className="card-header"><h2>{t('inviteInstanceAdministrator')}</h2></div>
       <div className="card-body">
         <Form key={formVersion} submit={t('generateInvitationLinks')} action={async fields => {
-          const attempt = beginDelivery();
-          if (!attempt) return;
-          active.current = attempt;
           const email = fields.email.trim();
-          setDelivery({ attempt, email });
-          try {
-            const result = await api<{ url: string }>(base + '/administrators/invite', { email },
-              { deliverySession: session.current_session_id, isCurrent: attempt.isCurrent });
-            if (!attempt.isCurrent()) return;
-            setDelivery({ attempt, email, url: result.url });
-            setFormVersion(version => version + 1);
-            void refresh();
-          } catch (err) {
-            close(attempt);
-            throw err;
-          }
+          let discarded = false;
+          await withReauth(async ({ sessionId, isCurrent }) => {
+            const attempt = beginDelivery();
+            if (!attempt) throw new ApiError(409, 'security_session_changed');
+            active.current = attempt;
+            setDelivery({ attempt, email });
+            try {
+              const result = await api<{ url: string }>(base + '/administrators/invite', { email },
+                { deliverySession: sessionId, isCurrent: () => attempt.isCurrent() && isCurrent() });
+              if (!attempt.isCurrent()) throw new ReauthCancelledError();
+              if (!isCurrent()) throw new ApiError(409, 'security_session_changed');
+              setDelivery({ attempt, email, url: result.url });
+            } catch (err) {
+              if (!attempt.isCurrent()) {
+                discarded = true;
+                throw new ReauthCancelledError();
+              }
+              close(attempt);
+              throw err;
+            }
+          }, { sessionId: session.current_session_id, isValid: () => !discarded });
+          setFormVersion(version => version + 1);
+          void refresh();
         }}>
           <Field name="email" type="email" label={t('administratorEmail')} />
         </Form>
@@ -87,7 +96,9 @@ export function Administrators({ session, beginDelivery }: {
           </div>
           <Form variant={user.disabled ? 'secondary' : 'ghost-danger'} size="sm" className="form-inline-action"
             submit={t(user.disabled ? 'enableAdministrator' : 'disableAdministrator')} action={async () => {
-              await api(`${base}/administrators/${user.id}/access`, { operation: user.disabled ? 'enable' : 'disable' });
+              await withReauth(({ sessionId, isCurrent }) =>
+                api(`${base}/administrators/${user.id}/access`, { operation: user.disabled ? 'enable' : 'disable' },
+                  { deliverySession: sessionId, isCurrent }), { sessionId: session.current_session_id });
               await refresh();
             }} />
         </li>)}</ul>
@@ -100,7 +111,9 @@ export function Administrators({ session, beginDelivery }: {
             <div className="item-row-meta">{t('expires')} <time dateTime={invite.expires_at}>{formatDateTime(invite.expires_at)}</time></div>
           </div>
           <Form variant="ghost-danger" size="sm" className="form-inline-action" submit={t('revokeInvitation')} action={async () => {
-            await api(`${base}/administrators/invites/${invite.id}/revoke`, {});
+            await withReauth(({ sessionId, isCurrent }) =>
+              api(`${base}/administrators/invites/${invite.id}/revoke`, {},
+                { deliverySession: sessionId, isCurrent }), { sessionId: session.current_session_id });
             await refresh();
           }} />
         </li>)}</ul>

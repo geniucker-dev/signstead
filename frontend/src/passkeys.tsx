@@ -63,7 +63,7 @@ export async function assertKey(
     credential: assertion,
     ...context,
     website_transaction: websiteTransaction,
-  });
+  }, reauthenticate ? { ...(canSubmit ? { isCurrent: canSubmit } : {}), expectedStatus: 204 } : undefined);
 }
 
 export function PasskeyLogin({
@@ -151,6 +151,7 @@ export function PasskeyLogin({
 export function ConfirmPasskey({
   base,
   sessionId,
+  canSubmit,
 
   done,
   fullWidth = false,
@@ -158,6 +159,7 @@ export function ConfirmPasskey({
 }: {
   base: string;
   sessionId?: string;
+  canSubmit?: () => boolean;
 
   done: () => void | Promise<void>;
   fullWidth?: boolean;
@@ -173,7 +175,8 @@ export function ConfirmPasskey({
       submitIcon="passkey"
       submit={t('confirmWithAPasskey')}
       action={async () => {
-        await assertKey(base, { reauthenticate: true, context: sessionId ? { current_session_id: sessionId } : undefined });
+        await assertKey(base, { reauthenticate: true, context: sessionId ? { current_session_id: sessionId } : undefined, canSubmit });
+        if (canSubmit && !canSubmit()) return;
         await done();
       }}
     />

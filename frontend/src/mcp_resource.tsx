@@ -1,8 +1,78 @@
 import { useI18n } from './i18n/context';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { SecretRotation, type SecretChange } from './secret_rotation';
 import { CopyValueField, Form, Icon, SelectField, StatusBadge } from './shared';
-import { ApplicationHeader, type ApplicationWrite, type Resource } from './applications';
+import { ApplicationHeader, type ApplicationScope, type ApplicationWrite, type Resource, type ResourceSource } from './applications';
+
+type PermissionMember = { id: string; email: string; disabled: boolean };
+type PermissionGroup = { id: string; name: string };
+
+export type GroupedPermissionSource = {
+  key: string;
+  kind: 'member' | 'group';
+  subject: string;
+  label: string;
+  disabled: boolean;
+  scopes: string[];
+};
+
+export function groupPermissionSources(
+  sources: readonly ResourceSource[],
+  resourceScopes: readonly ApplicationScope[],
+  memberById: ReadonlyMap<string, Pick<PermissionMember, 'email' | 'disabled'>>,
+  groupById: ReadonlyMap<string, Pick<PermissionGroup, 'name'>>,
+): GroupedPermissionSource[] {
+  const entries = new Map<string, { entry: GroupedPermissionSource; scopes: Set<string> }>();
+  const scopeOrder = new Map(resourceScopes.map(({ scope }, index) => [scope, index]));
+  for (const { kind, subject, scope } of sources) {
+    const key = kind + ':' + subject;
+    let source = entries.get(key);
+    if (!source) {
+      const member = kind === 'member' ? memberById.get(subject) : undefined;
+      const label = (kind === 'member' ? member?.email : groupById.get(subject)?.name) ?? subject;
+      source = { entry: { key, kind, subject, label, disabled: member?.disabled ?? false, scopes: [] }, scopes: new Set() };
+      entries.set(key, source);
+    }
+    source.scopes.add(scope);
+  }
+  return [...entries.values()].map(({ entry, scopes }) => {
+    entry.scopes = [...scopes].sort((a, b) =>
+      (scopeOrder.get(a) ?? resourceScopes.length) - (scopeOrder.get(b) ?? resourceScopes.length) || a.localeCompare(b));
+    return entry;
+  }).sort((a, b) => a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+}
+
+type PermissionEditor = { kind: 'add'; subject: string; scopes: string[] } | { kind: 'edit'; key: string; scopes: string[] };
+
+function sameScopeSet(a: string[], b: string[]) {
+  return a.length === b.length && a.every(scope => b.includes(scope));
+}
+
+function ScopeChecklist({ scopes, selected, onChange }: {
+  scopes: ApplicationScope[];
+  selected: string[];
+  onChange: (scopes: string[]) => void;
+}) {
+  const { t } = useI18n();
+  return <fieldset className="application-fields scope-checklist">
+    <legend className="field-label">{t('scopes')} <span className="tab-count">{selected.length}/{scopes.length}</span></legend>
+    {scopes.length > 1 && <div className="scope-checklist-header">
+      <div className="scope-checklist-bulk">
+        <button type="button" className="btn btn-ghost btn-sm" disabled={selected.length === scopes.length}
+          onClick={() => onChange(scopes.map(({ scope }) => scope))}>{t('selectAll')}</button>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={!selected.length}
+          onClick={() => onChange([])}>{t('clear')}</button>
+      </div>
+    </div>}
+    <div className={scopes.length >= 6 ? 'scope-checklist-list is-scrollable' : 'scope-checklist-list'}>
+      {scopes.map(({ scope, description }) => <label className="check-row scope-check-row" key={scope}>
+        <input type="checkbox" checked={selected.includes(scope)} onChange={event =>
+          onChange(event.target.checked ? [...selected, scope] : selected.filter(value => value !== scope))} />
+        <span className="scope-check-copy"><code>{scope}</code><span className="scope-check-desc">{description}</span></span>
+      </label>)}
+    </div>
+  </fieldset>;
+}
 
 function ResourceEndpoints({ resource, issuer }: { resource: Resource; issuer: string }) {
   const { t } = useI18n();
@@ -33,8 +103,8 @@ export function ResourceCard({
 }: {
   resource: Resource;
   issuer: string;
-  memberById: ReadonlyMap<string, { id: string; email: string; disabled: boolean }>;
-  groupById: ReadonlyMap<string, { id: string; name: string }>;
+  memberById: ReadonlyMap<string, PermissionMember>;
+  groupById: ReadonlyMap<string, PermissionGroup>;
   active: boolean;
   actions: ReactNode;
   addClient: () => void;
@@ -44,6 +114,27 @@ export function ResourceCard({
 }) {
   const { t } = useI18n();
   const { clients, sources, connections } = resource;
+  const [editor, setEditor] = useState<PermissionEditor | null>(null);
+  const groupedSources = groupPermissionSources(sources, resource.scopes, memberById, groupById);
+  const assigned = new Set(groupedSources.map(entry => entry.key));
+  const unassignedGroups = [...groupById.values()].filter(group => !assigned.has('group:' + group.id))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  const unassignedMembers = [...memberById.values()].filter(member => !assigned.has('member:' + member.id))
+    .sort((a, b) => a.email.localeCompare(b.email, undefined, { sensitivity: 'base' }));
+  const unassignedSubjects = new Set([
+    ...unassignedGroups.map(group => 'group:' + group.id),
+    ...unassignedMembers.map(member => 'member:' + member.id),
+  ]);
+  const addSubject = editor?.kind === 'add' && unassignedSubjects.has(editor.subject) ? editor.subject : '';
+  const unassignedCount = unassignedGroups.length + unassignedMembers.length;
+  const validScopes = resource.scopes.map(({ scope }) => scope).filter(scope => editor?.scopes.includes(scope));
+  const cancel = <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditor(null)}>{t('cancel')}</button>;
+
+  async function savePermissions(kind: string, subject: string, scopes: string[]) {
+    await change('/mcp/access', { resource: resource.id, kind, subject, scopes });
+    setEditor(current => current === editor ? null : current);
+  }
+
   const endpoint = `/resources/${resource.id}`;
   return (
     <section className="card" id={'resource-' + resource.id} tabIndex={-1} aria-label={resource.name}>
@@ -81,119 +172,83 @@ export function ResourceCard({
       {/* 2-Column Permission Sources + Active Member Connections */}
       <div className="form-grid-2">
         <div className="surface-inset">
-          <h3 style={{ fontSize: 'var(--text-body)' }}>{t('permissionSources')}</h3>
-          {!sources.length ? (
-            <p className="field-help">{t('noPermissionsAssigned')}</p>
-          ) : (
-            <ul className="item-list item-list-bordered">
-              {sources.map(source => {
-                const member =
-                  source.kind === 'member'
-                    ? memberById.get(source.subject)
-                    : undefined;
-                const name =
-                  source.kind === 'member'
-                    ? member?.email
-                    : groupById.get(source.subject)?.name;
-                return (
-                  <li
-                    className="item-row item-row-compact"
-                    key={source.kind + source.subject + source.scope}
-                  >
-                    <div className="item-row-main">
-                      <div className="item-row-title" style={{ fontSize: 'var(--text-sm)' }}>
-                        <span>
-                          {source.kind === 'member' ? t('member') : t('group2')}{' '}
-                          {name}
-                        </span>
-                        <code>{source.scope}</code>
-                      </div>
-                      {member?.disabled && (
-                        <span className="tag tag-danger">
-                          {t('unavailableMemberDisabled')}
-                        </span>
-                      )}
-                    </div>
-                    {active && (
-                      <Form
-                        variant="ghost"
-                        size="sm"
-                        className="form-inline-action"
-                        submit={t('removeResourcePermission')}
-                        action={() =>
-                          change('/mcp/access', {
-                            ...source,
-                            resource: resource.id,
-                            allow: false,
-                          })
-                        }
-                      />
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          {active && (memberById.size > 0 || groupById.size > 0) && (
-            <Form
-              variant="secondary"
-              size="sm"
-              submit={t('assignResourcePermission')}
-              action={fields => {
-                const [kind, subject] = fields.subject.split(':');
-                return change('/mcp/access', {
-                  resource: resource.id,
-                  scope: fields.scope,
-                  kind,
-                  subject,
-                  allow: true,
-                });
-              }}
-            >
-              <SelectField
-                name="subject"
-                label={t('memberOrGroup')}
-                required
-                compact
-                defaultValue=""
-              >
-                <option value="" disabled>
-                  {t('chooseAMemberOrGroup')}
-                </option>
-                {[...memberById.values()].map(user => (
-                  <option key={user.id} value={'member:' + user.id}>
-                    {user.email}
-                  </option>
-                ))}
-                {[...groupById.values()].map(group => (
-                  <option key={group.id} value={'group:' + group.id}>
+          <div className="permission-panel-header">
+            <h3>{t('permissionSources')}</h3>
+            {active && resource.scopes.length > 0 && unassignedCount > 0 &&
+              <button type="button" className="btn btn-secondary btn-sm" aria-expanded={editor?.kind === 'add'}
+                onClick={() => setEditor(editor?.kind === 'add' ? null : {
+                  kind: 'add', subject: '', scopes: resource.scopes.length === 1 ? [resource.scopes[0].scope] : [],
+                })}>
+                <Icon name="plus" size={15} /> {t('addPermission')}
+              </button>}
+          </div>
+          {active && editor?.kind === 'add' && unassignedCount > 0 && <div className="permission-add-panel">
+            <Form submit={t('assignPermissions')} size="sm"
+              disabled={!addSubject || validScopes.length === 0} extraActions={cancel}
+              action={async () => {
+                const [kind, subject] = addSubject.split(':');
+                await savePermissions(kind, subject, validScopes);
+              }}>
+              <SelectField name="subject" label={t('memberOrGroup')} value={addSubject} required compact
+                onChange={subject => setEditor({ ...editor, subject })}>
+                <option value="" disabled>{t('chooseAMemberOrGroup')}</option>
+                {unassignedGroups.length > 0 && <optgroup label={t('groups')}>
+                  {unassignedGroups.map(group => <option key={group.id} value={'group:' + group.id}>
                     {t('group2')} {group.name}
-                  </option>
-                ))}
+                  </option>)}
+                </optgroup>}
+                {unassignedMembers.length > 0 && <optgroup label={t('members')}>
+                  {unassignedMembers.map(member => <option key={member.id} value={'member:' + member.id}>{member.email}</option>)}
+                </optgroup>}
               </SelectField>
-              <SelectField
-                name="scope"
-                label={t('permissionScope')}
-                required
-                compact
-                defaultValue=""
-              >
-                <option value="" disabled>
-                  {t('chooseAScope')}
-                </option>
-                {resource.scopes.map(scope => (
-                  <option key={scope.scope} value={scope.scope}>
-                    {scope.scope}
-                  </option>
-                ))}
-              </SelectField>
+              <ScopeChecklist scopes={resource.scopes} selected={validScopes}
+                onChange={scopes => setEditor({ ...editor, scopes })} />
+              {addSubject && validScopes.length === 0 &&
+                <p className="field-help" role="status">{t('selectAtLeastOneScope')}</p>}
             </Form>
-          )}
+          </div>}
+          {!groupedSources.length ? <p className="field-help">{t('noPermissionsAssigned')}</p> :
+            <ul className="item-list item-list-bordered">
+              {groupedSources.map(entry => {
+                const isEditing = active && editor?.kind === 'edit' && editor.key === entry.key;
+                return <li key={entry.key}>
+                  <div className="item-row item-row-compact permission-source-row">
+                    <div className="item-row-main">
+                      <div className="item-row-title">
+                        <span><span className="permission-subject-kind">{t(entry.kind === 'member' ? 'member' : 'group2')}</span>{' '}{entry.label}</span>
+                        {entry.disabled && <span className="tag tag-danger">{t('unavailableMemberDisabled')}</span>}
+                      </div>
+                      <div className="tag-list permission-scope-tags">{entry.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
+                    </div>
+                    {active && <div className="btn-group permission-row-actions">
+                      <button type="button" className="btn btn-secondary btn-sm" aria-expanded={isEditing}
+                        onClick={() => setEditor(isEditing ? null : { kind: 'edit', key: entry.key, scopes: entry.scopes })}>
+                        {t('edit')}
+                      </button>
+                      <Form variant="ghost-danger" size="sm" className="form-inline-action" submit={t('remove')}
+                        action={async () => {
+                          await change('/mcp/access', { resource: resource.id, kind: entry.kind, subject: entry.subject, scopes: [] });
+                          setEditor(current => current?.kind === 'edit' && current.key === entry.key ? null : current);
+                        }} />
+                    </div>}
+                  </div>
+                  {isEditing && <div className="row-action-panel">
+                    <Form submit={t(validScopes.length ? 'saveChanges' : 'removeAllPermissions')}
+                      variant={validScopes.length ? 'primary' : 'danger'} size="sm"
+                      disabled={sameScopeSet(validScopes, entry.scopes)} extraActions={cancel}
+                      action={() => savePermissions(entry.kind, entry.subject, validScopes)}>
+                      <ScopeChecklist scopes={resource.scopes} selected={validScopes}
+                        onChange={scopes => setEditor({ ...editor, scopes })} />
+                      {!validScopes.length && <p className="field-help" role="status">{t('clearingAllScopesRemovesPermission')}</p>}
+                    </Form>
+                  </div>}
+                </li>;
+              })}
+            </ul>}
         </div>
 
         <div className="surface-inset">
-          <h3 style={{ fontSize: 'var(--text-body)' }}>{t('memberConnections')}</h3>
+          <div className="permission-panel-header"><h3>{t('memberConnections')}</h3></div>
           {!connections.length ? (
             <p className="field-help">{t('noMemberConnections')}</p>
           ) : (

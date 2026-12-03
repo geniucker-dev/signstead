@@ -26,7 +26,7 @@ function sql(statement) {
   return result.stdout.toString().trim();
 }
 
-test('0022–0027 preserve domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
+test('upgrading from legacy migrations preserves domain ownership, account sign-in and existing OAuth applications',async({page,browser})=>{
   test.setTimeout(220_000);
   page.setDefaultTimeout(15_000);
   await page.goto(admin+'/console/claim');
@@ -209,7 +209,8 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
   expect((await fixture('/fixture/stop-for-restore')).status).toBe(200);
   sql('ALTER SCHEMA public RENAME TO fixture_current; CREATE SCHEMA public');
   const directory=new URL('../../migrations/',import.meta.url);
-  const legacyMigrations=readdirSync(directory).filter(file=>/^\d{4}_.+\.sql$/.test(file) && Number(file.slice(0,4))<=23).sort();
+  const migrationFiles=readdirSync(directory).filter(file=>/^\d{4}_.+\.sql$/.test(file)).sort();
+  const legacyMigrations=migrationFiles.filter(file=>Number(file.slice(0,4))<=23);
   expect(legacyMigrations).toHaveLength(23);
   const migration=Bun.spawnSync([process.env.PG_BIN+'/psql',process.env.DATABASE_URL,'-Xq','-v','ON_ERROR_STOP=1',
     '--single-transaction',...legacyMigrations.flatMap(file=>['-f',fileURLToPath(new URL(file,directory))])]);
@@ -252,7 +253,8 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
   expect(sql("SELECT to_regclass('public.applications') IS NULL")).toBe('t');
 
   expect((await fixture('/fixture/restart?keep-hosts=1')).status).toBe(200);
-  expect(sql('SELECT max(version) FROM _sqlx_migrations')).toBe('27');
+  const versions=migrationFiles.map(file=>Number(file.slice(0,4)));
+  expect(sql('SELECT version FROM _sqlx_migrations WHERE success ORDER BY version').split('\n').map(Number)).toEqual(versions);
   expect((await userinfo()).status).toBe(200);
   await member.goto(rp+'/mcp-client');
   await callMcp();

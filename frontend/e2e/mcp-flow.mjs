@@ -93,10 +93,38 @@ async function call(page,suffix='') {
   },suffix);
 }
 
-async function applyPermission(region,subject,operation=scope) {
-  await region.getByRole('combobox',{name:'Member or group',exact:true}).selectOption({label:subject});
-  await region.getByRole('combobox',{name:'Permission scope',exact:true}).selectOption(operation);
-  await region.getByRole('button',{name:'Assign resource permission',exact:true}).click();
+function permissionRow(region,subject) {
+  const label=subject.startsWith('Group ')?subject:'Member '+subject;
+  return region.getByRole('listitem').filter({has:region.page().getByText(label,{exact:true})});
+}
+
+function scopeCheckbox(panel,scopeName) {
+  return panel.locator('.scope-check-row').filter({has:panel.page().getByText(scopeName,{exact:true})}).getByRole('checkbox');
+}
+
+async function applyPermission(region,subject,scopes=[scope]) {
+  const row=permissionRow(region,subject);
+  const existing=await row.count()>0;
+  let panel;
+  if(existing) {
+    await row.getByRole('button',{name:'Edit',exact:true}).click();
+    panel=row;
+  } else {
+    await region.getByRole('button',{name:'Add permission',exact:true}).click();
+    panel=region.locator('.permission-add-panel');
+    await panel.getByRole('combobox',{name:'Member or group',exact:true}).selectOption({label:subject});
+  }
+  for (const scopeName of [scopes].flat()) await scopeCheckbox(panel,scopeName).check();
+  const submit=panel.getByRole('button',{name:existing?'Save changes':'Assign permissions',exact:true});
+  if (existing && await submit.isDisabled()) await panel.getByRole('button',{name:'Cancel',exact:true}).click();
+  else await submit.click();
+  await expect(region.locator('.permission-add-panel, .permission-source-row + .row-action-panel')).toHaveCount(0);
+}
+
+async function editPermissionRemoval(row,scopeName) {
+  await row.getByRole('button',{name:'Edit',exact:true}).click();
+  await scopeCheckbox(row,scopeName).uncheck();
+  return row.getByRole('button',{name:'Save changes',exact:true});
 }
 
 async function connect(page,requested='',parameters={}) {
@@ -281,7 +309,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     await verifyIntrospectionFailure(browserClient);
     await verifyAccountSnapshot({browser,region,email,memberPassword});
 
-    await direct.getByRole('button',{name:'Remove resource permission',exact:true}).click();
+    await direct.getByRole('button',{name:'Remove',exact:true}).click();
     await expect(direct).toHaveCount(0);
     expect((await call(browserClient)).status).toBe(200);
     await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Groups/}).click();
@@ -490,9 +518,11 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
   expect(await metadata()).toEqual(['authorization_code']);
   const id=await register('Offline sample reader','offline',false);
   const client=region.locator('.surface-inset').filter({has:owner.getByRole('heading',{name:'Offline sample reader',exact:true})});
-  await applyPermission(region,email,'sample.summary');
-  const summarySource=region.getByRole('listitem').filter({hasText:'Member '+email}).filter({hasText:'sample.summary'});
-  await expect(summarySource).toBeVisible();
+  await applyPermission(region,email,[scope,'sample.summary']);
+  const memberPermissions=permissionRow(region,email);
+  await expect(memberPermissions).toHaveCount(1);
+  const summarySource=memberPermissions.filter({has:region.page().locator('.permission-scope-tags code').filter({hasText:/^sample\.summary$/})});
+  await expect(memberPermissions.locator('.permission-scope-tags code')).toHaveText([scope,'sample.summary']);
 
   const first=await (await browser.newContext()).newPage();
   const independent=await browser.newPage();
@@ -563,7 +593,7 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
     expect(ageRecords('SELECT f.expires_at'+binding)).toBe(deadline);
     expect((await call(first)).status).toBe(200);
 
-    await summarySource.getByRole('button',{name:'Remove resource permission',exact:true}).click();
+    await (await editPermissionRemoval(memberPermissions,'sample.summary')).click();
     await expect(summarySource).toHaveCount(0);
     await applyPermission(region,email,'sample.summary');
     await expect(summarySource).toBeVisible();
@@ -596,10 +626,9 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
     expect(await refresh(independent)).toMatchObject({status:200,body:{scope}});
 
     await approveOffline(first,'offline');
-    const readSource=region.getByRole('listitem').filter({hasText:'Member '+email}).filter({hasText:'sample.read'});
-    const [duringRemoval]=await Promise.all([
-      refresh(first),readSource.getByRole('button',{name:'Remove resource permission',exact:true}).click(),
-    ]);
+    const readSource=memberPermissions.filter({has:region.page().locator('.permission-scope-tags code').filter({hasText:/^sample\.read$/})});
+    const saveRemoval=await editPermissionRemoval(memberPermissions,scope);
+    const [duringRemoval]=await Promise.all([refresh(first),saveRemoval.click()]);
     expect([200,400]).toContain(duringRemoval.status);
     await expect(readSource).toHaveCount(0);
     await applyPermission(region,email);

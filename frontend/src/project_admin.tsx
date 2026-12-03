@@ -1,7 +1,7 @@
 import { ModalDialog } from './dialog';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from './i18n/context';
-import { ReauthenticatedNotice, StepUpReauthCard } from './reauth';
+import { StepUpReauthDialog } from './reauth';
 import * as Label from '@radix-ui/react-label';
 import { AuditPanel } from './audit';
 import { SecretRotation, type SecretChange } from './secret_rotation';
@@ -23,6 +23,8 @@ import {
 
   SegmentedControl,
   shouldRefreshAfterWrite,
+  ReauthCancelledError,
+  useStepUpReauth,
   SelectField,
   StatusBadge,
   Topbar,
@@ -98,8 +100,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   const [accessLost, setAccessLost] = useState(false);
   const [section, setSection] = useState<Section>('overview');
   const [menuOpen, setMenuOpen] = useState(false);
-  const [reauthenticate, setReauthenticate] = useState(false);
-  const [reauthenticated, setReauthenticated] = useState(false);
+  const reauth = useStepUpReauth(details?.current_session_id);
   const [delivery, setDelivery] = useState<PendingDelivery>();
   const deliveryInProgress = useRef<DeliveryAttempt | undefined>(undefined);
   const deliverySequence = useRef(0);
@@ -130,6 +131,11 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   }, [section, resourceTarget]);
 
   const project = details?.project;
+  const projectId = useRef(project?.id);
+  projectId.current = project?.id;
+  useEffect(() => {
+    reauth.cancel();
+  }, [project?.id, reauth.cancel]);
   const listing = details;
   const credential = delivery?.credential;
   const {
@@ -198,6 +204,8 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
 
   function loseAccess() {
     workspaceVersion.current++;
+    reauth.cancel();
+    loadedSession.current = undefined;
     deliveryInProgress.current?.close();
     setDetails(undefined);
     setAccessLost(true);
@@ -229,10 +237,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
     const auth = (event: Event) => {
       const { base: scope, code } = (event as CustomEvent<{ base: string; code: string }>).detail;
       if (scope !== base) return;
-      if (code === 'recent_login_required') {
-        setReauthenticate(true);
-        setReauthenticated(false);
-      } else if (loadedSession.current) loseAccess();
+      if (loadedSession.current && (code === 'authentication_required' || code === 'access_denied')) loseAccess();
     };
     let lastFocus = -Infinity;
     let pending: Promise<void> | undefined;
@@ -268,9 +273,14 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   }
 
   async function changeProject<T = void>(action: string, body: unknown, method?: 'PATCH' | 'DELETE'): Promise<T> {
+    const targetPath = path + action;
+    const payload = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
     try {
-      const result = await api<T>(path + action, body, { method, deliverySession: details?.current_session_id });
-      setReauthenticated(false);
+      const result = await reauth.withReauth(
+        ({ sessionId, isCurrent }) => api<T>(targetPath, payload, { method, deliverySession: sessionId, isCurrent }),
+        { sessionId: details?.current_session_id, isValid: () =>
+          loadedSession.current === details?.current_session_id && projectId.current === project?.id },
+      );
       // A self-demotion invalidates this session and navigates to the account page.
       if (!(action === '/member/role' && (body as { id: string }).id === details?.current_account_id)) {
         void load();
@@ -287,24 +297,40 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
     action: '/invite' | '/invite/resend' | '/recover' | '/secrets' | '/applications' | '/resources',
     body: unknown, groups?: string[],
   ) {
-    if (!details || deliveryInProgress.current) return;
-    const isCurrent = () => deliveryInProgress.current?.id === attempt.id;
-    const attempt: DeliveryAttempt = {
-      id: ++deliverySequence.current, isCurrent,
-      close: () => { if (isCurrent()) closeDelivery(); },
-    };
-    deliveryInProgress.current = attempt;
+    if (!details) throw new ApiError(401, 'authentication_required');
+    const targetPath = path + action;
+    const payload = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
     const session = { email: details.email, current_session_id: details.current_session_id };
-    const pending = { project: proj, target, groups, session, attempt };
-    setDelivery(pending);
+    let discarded = false;
     try {
-      let cred = await api<Credential>(path + action, body, {
-        deliverySession: session.current_session_id, isCurrent,
-      });
-      if (!isCurrent()) return;
-      if ('secret' in cred && cred.credential_id) cred = { ...cred, id: cred.credential_id };
-      setDelivery({ ...pending, credential: cred });
-      setReauthenticated(false);
+      await reauth.withReauth(async ({ sessionId, isCurrent }) => {
+        if (deliveryInProgress.current) throw new ApiError(409, 'security_session_changed');
+        const attempt: DeliveryAttempt = {
+          id: ++deliverySequence.current,
+          isCurrent: () => deliveryInProgress.current?.id === attempt.id,
+          close: () => { if (attempt.isCurrent()) closeDelivery(); },
+        };
+        deliveryInProgress.current = attempt;
+        const pending = { project: proj, target, groups, session, attempt };
+        setDelivery(pending);
+        try {
+          let cred = await api<Credential>(targetPath, payload, {
+            deliverySession: sessionId, isCurrent: () => attempt.isCurrent() && isCurrent(),
+          });
+          if (!attempt.isCurrent()) throw new ReauthCancelledError();
+          if (!isCurrent()) throw new ApiError(409, 'security_session_changed');
+          if ('secret' in cred && cred.credential_id) cred = { ...cred, id: cred.credential_id };
+          setDelivery({ ...pending, credential: cred });
+        } catch (err) {
+          if (!attempt.isCurrent()) {
+            discarded = true;
+            throw new ReauthCancelledError();
+          }
+          closeDelivery();
+          throw err;
+        }
+      }, { sessionId: session.current_session_id, isValid: () =>
+        !discarded && loadedSession.current === session.current_session_id && projectId.current === proj.id });
       if (action === '/invite') {
         inviteRequest.current = undefined;
         setInviteFormVersion(version => version + 1);
@@ -318,8 +344,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       }
       void load();
     } catch (err) {
-      if (!isCurrent()) return;
-      closeDelivery();
       if (err instanceof ApiError && ['invite_status_changed', 'secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
         void load(err);
       } else if (shouldRefreshAfterWrite(err)) {
@@ -341,19 +365,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       : prepareDelivery(proj, target, '/secrets', body);
   }
 
-  function finishReauth() {
-    setReauthenticate(false);
-    setReauthenticated(true);
-  }
-
-  function renderModalReauth() {
-    return <>
-      {reauthenticate && <StepUpReauthCard base={base} sessionId={details?.current_session_id} inlineInModal onDone={finishReauth} />}
-      {reauthenticated && <ReauthenticatedNotice />}
-    </>;
-  }
-
-  const modalOpen = Boolean(inviteModalOpen || roleTarget || appDialog || resourceDialog);
   const navigation: { key: Section; label: string; icon: IconName }[] = [
     { key: 'overview', label: t('overview'), icon: 'folder' },
     { key: 'applications', label: t('applications'), icon: 'apps' },
@@ -390,7 +401,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
               <a className="nav-item" href="/account">← {t('backToMyApps')}</a>
               {navigation.map(item => (
                 <button key={item.key} type="button" className="nav-item" aria-current={section === item.key ? 'page' : undefined}
-                  onClick={() => { setSection(item.key); setMenuOpen(false); setReauthenticated(false); }}>
+                  onClick={() => { setSection(item.key); setMenuOpen(false); }}>
                   <Icon name={item.icon} /> <span>{item.label}</span>
                 </button>
               ))}
@@ -400,8 +411,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
         </aside>
         <main className="workspace-main">
           {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
-          {!modalOpen && reauthenticate && <StepUpReauthCard base={base} sessionId={details?.current_session_id} onDone={finishReauth} onDismiss={() => setReauthenticate(false)} />}
-          {!modalOpen && reauthenticated && <ReauthenticatedNotice />}
           {section === 'overview' && <>
             <header className="page-header"><div className="page-header-copy"><h1>{project.name}</h1></div></header>
             <div className="project-stat-grid">
@@ -804,7 +813,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 description={t('signsteadGeneratesPrivateSingleUseLinksForYouToCopy')}
               >
                 <div className="form-stack">
-                  {renderModalReauth()}
                   <Form
                     key={inviteFormVersion}
                     submit={t('generateInvitationLinks')}
@@ -1454,7 +1462,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
 
           {appDialog?.kind === 'delete' ? (
             <RemoveApplication name={appDialog.application.name}
-              close={() => setAppDialog(undefined)} reauth={renderModalReauth()}
+              close={() => setAppDialog(undefined)}
               remove={() => changeProject('/applications/' + appDialog.application.id, { revision: appDialog.application.revision }, 'DELETE')} />
           ) : appDialog && (
             <ApplicationEditor key={appDialog.kind === 'add' ? 'add-' + (appDialog.resourceId ?? '') : appDialog.application.id}
@@ -1465,16 +1473,16 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 setSection('resources');
                 setResourceDialog({ kind: 'add' });
               }}
-              close={() => setAppDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
+              close={() => setAppDialog(undefined)} save={changeProject}
               register={registerApplication(project)} />
           )}
           {resourceDialog?.kind === 'delete' ? (
             <RemoveApplication resource name={resourceDialog.resource.name}
-              close={() => setResourceDialog(undefined)} reauth={renderModalReauth()}
+              close={() => setResourceDialog(undefined)}
               remove={() => changeProject('/resources/' + resourceDialog.resource.id, { revision: resourceDialog.resource.revision }, 'DELETE')} />
           ) : resourceDialog && (
             <ResourceEditor resource={resourceDialog.kind === 'edit' ? resourceDialog.resource : undefined}
-              close={() => setResourceDialog(undefined)} reauth={renderModalReauth()} save={changeProject}
+              close={() => setResourceDialog(undefined)} save={changeProject}
               register={registerApplication(project)} />
           )}
 
@@ -1498,7 +1506,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       <ModalDialog open={Boolean(roleTarget)} onClose={() => setRoleTarget(undefined)}
         title={t(roleTarget?.role === 'admin' ? 'changeToMember' : 'makeAdmin')}>
         {roleTarget && <>
-          {renderModalReauth()}
           <p>{roleTarget.email}</p>
           {roleTarget.id === details.current_account_id && <Callout tone="warning">{t('selfDemotionWarning')}</Callout>}
           <Form
@@ -1691,6 +1698,9 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
             )}
           </ReviewedDelivery>
         )}
+      <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+        canSubmit={() => reauth.isActive(reauth.generation)}
+        onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />
     </>
   );
 }

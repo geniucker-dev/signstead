@@ -198,9 +198,10 @@ async function exerciseDynamicJwt(page, member, navigation) {
   await expect(edit).toHaveCount(0);
   await expect(resourceMeta.getByText('Email claim', { exact: true })).toBeVisible();
   await expect(resourceMeta.getByText('Dynamic offline', { exact: true })).toHaveCount(0);
+  await button(resourceCard, 'Add permission').click();
   await resourceCard.getByRole('combobox', { name: 'Member or group' }).selectOption({ label: email });
-  await resourceCard.getByRole('combobox', { name: 'Permission scope' }).selectOption('notes:read');
-  await button(resourceCard, 'Assign resource permission').click();
+  await expect(resourceCard.getByRole('checkbox', { name: /notes:read/ })).toBeChecked();
+  await button(resourceCard, 'Assign permissions').click();
   await expect(resourceCard.getByText('Member ' + email, { exact: true })).toBeVisible();
 
   const metadata = await (await fixtureFetch(primary + '/.well-known/oauth-authorization-server')).json();
@@ -625,14 +626,21 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     expect(age.exitCode,age.stderr.toString()).toBe(0);
     await button(updated,'Delete application').click();
     await deletion.getByRole('checkbox').check();
-    const reauth=page.waitForResponse(r=>r.request().method()==='DELETE' && r.url().includes('/applications/'));
+    const refused=page.waitForResponse(r=>r.request().method()==='DELETE' && r.url().includes('/applications/'));
     await button(deletion,'Delete application').click();
-    expect(await (await reauth).json()).toEqual({error:'recent_login_required'});
-    await deletion.getByLabel('Current password',{exact:true}).fill(password);
-    await button(deletion,'Confirm password').click();
-    await expect(deletion.getByText('Identity confirmed. Retry the change.')).toBeVisible();
-    await expect(deletion.getByRole('checkbox')).toBeChecked();
-    await button(deletion,'Delete application').click();
+    expect(await (await refused).json()).toEqual({error:'recent_login_required'});
+    const reauth=dialog(page,'Confirm your identity');
+    await reauth.getByLabel('Current password',{exact:true}).fill(password);
+    let deleteReplays=0;
+    page.on('request',request=>{
+      if(request.method()==='DELETE' && request.url().includes('/applications/')) deleteReplays++;
+    });
+    await page.route('**/api/project/reauthenticate', route => route.fulfill({json:{}}), {times:1});
+    await button(reauth,'Confirm password').click();
+    await expect(reauth.getByRole('alert')).toBeVisible();
+    expect(deleteReplays).toBe(0);
+    await button(reauth,'Confirm password').click();
+    await expect(reauth).toHaveCount(0);
     await expect(deletion).toHaveCount(0);
     await expect(updated).toHaveCount(0);
   } finally {

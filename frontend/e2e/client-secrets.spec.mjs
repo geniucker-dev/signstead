@@ -127,12 +127,10 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
     await websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
     sql("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE user_id=(SELECT id FROM project_users WHERE email='rotation-a-admin@example.test')");
     await rotate.click();
-    await page.getByLabel('Current password',{exact:true}).fill(password);
-    await page.getByRole('button',{name:'Confirm password',exact:true}).click();
-    await expect(page.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
-    await expect(websiteRow.getByRole('checkbox',{name:/keep accepting the previous one/})).toBeChecked();
-    await rotate.click();
-    const dialog=page.getByRole('dialog');
+    const reauth=page.getByRole('dialog',{name:'Confirm your identity',exact:true});
+    await reauth.getByLabel('Current password',{exact:true}).fill(password);
+    await reauth.getByRole('button',{name:'Confirm password',exact:true}).click();
+    const dialog=page.getByRole('dialog',{name:'Client credentials',exact:true});
     const secretField=dialog.getByLabel('Client secret',{exact:true});
     await expect(secretField).toBeVisible();
     const freshMain={id:main.id,secret:await secretField.inputValue()};
@@ -160,20 +158,22 @@ test('rotates website and MCP secrets with scoped, one-time delivery',async({pag
 
     await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
     const clientRow=page.getByRole('region',{name:names.client,exact:true}).locator(':scope > .card-body');
-    const rotateFromConsole=async (panel,secretLabel,id)=>{
+    const rotateFromConsole=async (panel,dialogTitle,secretLabel,id)=>{
       await panel.locator(':scope > details > summary').filter({hasText:'Rotate secret'}).click();
       await panel.getByRole('checkbox',{name:/keep accepting the previous one/}).check();
       await panel.getByRole('button',{name:'Rotate secret',exact:true}).click();
-      const input=dialog.getByLabel(secretLabel,{exact:true});
+      const delivery=page.getByRole('dialog',{name:dialogTitle,exact:true});
+      const input=delivery.getByLabel(secretLabel,{exact:true});
       await expect(input).toBeVisible();
       const secret=await input.inputValue();
-      await dialog.getByRole('button',{name:'Done',exact:true}).click();
+      await delivery.getByRole('button',{name:'Done',exact:true}).click();
       return {id,secret};
     };
-    const freshClient=await rotateFromConsole(clientRow,'MCP client secret',client.id);
+    const freshClient=await rotateFromConsole(clientRow,'MCP client credentials','MCP client secret',client.id);
     await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
     const resourcePanel=page.getByRole('region',{name:names.resource,exact:true});
-    const freshResource=await rotateFromConsole(resourcePanel.locator(':scope > .card-body'),'Resource secret',resource.id);
+    const freshResource=await rotateFromConsole(resourcePanel.locator(':scope > .card-body'),
+      'Resource introspection credentials','Resource secret',resource.id);
     const introspect=(cred)=>oauth(primary,'introspect',cred,{token:'invalid'});
     const revoke=(cred)=>oauth(primary,'revoke',cred,{token:'invalid'});
     expect(await introspect(resource)).toEqual([200,{active:false}]);

@@ -277,14 +277,21 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
   ageRecords("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'");
-  await createDraft(page,'Personal');
-  await expect(page.getByRole('heading',{name:'Confirm your identity'})).toBeVisible();
-  await page.getByLabel('Current password',{exact:true}).fill(consolePassword);
-  await page.getByRole('button',{name:'Confirm password'}).click();
-  await expect(page.getByRole('status')).toHaveText('Identity confirmed. Retry the change.');
-  await expect(page.getByLabel('Project name')).toHaveValue('Personal');
-  await createDraft(page,'Temporary draft',new URL(primary).host);
-  await expect(page.locator('.page-header')).toContainText('Temporary draft');
+  await createDraft(page,'Personal',new URL(primary).host);
+  const reauth=page.getByRole('dialog',{name:'Confirm your identity',exact:true});
+  const editor=page.getByRole('main').locator('section').filter({
+    has:page.getByRole('heading',{name:'Create project',exact:true}),
+  });
+  await expect(reauth).toBeVisible();
+  await reauth.getByRole('button',{name:'Cancel',exact:true}).click();
+  await expect(editor.getByLabel('Project name')).toHaveValue('Personal');
+  await expect(editor.getByRole('alert')).toHaveCount(0);
+  await editor.getByRole('button',{name:'Save as draft for DNS verification',exact:true}).click();
+  await reauth.getByLabel('Current password',{exact:true}).fill(consolePassword);
+  await reauth.getByRole('button',{name:'Confirm password',exact:true}).click();
+  await expect(reauth).toHaveCount(0);
+  await expect(editor).toHaveCount(0);
+  await expect(page.locator('.page-header')).toContainText('Personal');
   await page.getByLabel('Confirm this change').check();
   await page.getByRole('button',{name:'Release draft'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();

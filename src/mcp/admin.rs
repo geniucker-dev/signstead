@@ -493,13 +493,82 @@ enum Kind {
     Group,
 }
 
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
-struct Access {
+struct AccessWire {
     resource: Uuid,
-    scope: String,
     kind: Kind,
     subject: Uuid,
-    allow: bool,
+    #[serde(default, deserialize_with = "present")]
+    scope: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    allow: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    scopes: Option<Vec<String>>,
+}
+
+struct Access {
+    resource: Uuid,
+    kind: Kind,
+    subject: Uuid,
+    change: AccessChange,
+}
+
+impl<'de> Deserialize<'de> for Access {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct ObjectOnly;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+            type Value = Access;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let wire =
+                    AccessWire::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Access::try_from(wire).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectOnly)
+    }
+}
+
+enum AccessChange {
+    Single { scope: String, allow: bool },
+    Replace(BTreeSet<String>),
+}
+
+impl TryFrom<AccessWire> for Access {
+    type Error = &'static str;
+
+    fn try_from(input: AccessWire) -> std::result::Result<Self, Self::Error> {
+        let change = match (input.scope, input.allow, input.scopes) {
+            (Some(scope), Some(allow), None) => AccessChange::Single { scope, allow },
+            (None, None, Some(scopes)) => AccessChange::Replace(scopes.into_iter().collect()),
+            _ => return Err("expected scope and allow, or scopes"),
+        };
+        Ok(Self {
+            resource: input.resource,
+            kind: input.kind,
+            subject: input.subject,
+            change,
+        })
+    }
 }
 
 async fn access(
@@ -510,62 +579,115 @@ async fn access(
 ) -> Result<StatusCode> {
     let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
     let project = row.id;
-    let (table, column, directory, subject_kind) = match input.kind {
-        Kind::Member => (
-            "mcp_user_scopes",
-            "user_id",
-            "project_users",
-            audit_log::ScopeSubject::Member,
-        ),
-        Kind::Group => (
-            "mcp_group_scopes",
-            "group_id",
-            "project_groups",
-            audit_log::ScopeSubject::Group,
-        ),
+    let (table, column, directory) = match input.kind {
+        Kind::Member => ("mcp_user_scopes", "user_id", "project_users"),
+        Kind::Group => ("mcp_group_scopes", "group_id", "project_groups"),
     };
-    let exists: bool = sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM mcp_scopes s JOIN {directory} d USING(project_id)
-        WHERE s.project_id=$1 AND s.resource_id=$2 AND s.scope=$3 AND d.id=$4)"
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM api_resources WHERE project_id=$1 AND id=$2 FOR KEY SHARE",
+    )
+    .bind(project)
+    .bind(input.resource)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    sqlx::query_scalar::<_, Uuid>(&format!(
+        "SELECT id FROM {directory} WHERE project_id=$1 AND id=$2 FOR KEY SHARE"
+    ))
+    .bind(project)
+    .bind(input.subject)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+
+    let requested: Vec<_> = match &input.change {
+        AccessChange::Single { scope, .. } => vec![scope.as_str()],
+        AccessChange::Replace(scopes) => scopes.iter().map(String::as_str).collect(),
+    };
+    if !requested.is_empty() {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mcp_scopes WHERE project_id=$1 AND resource_id=$2 AND scope=ANY($3)",
+        )
+        .bind(project)
+        .bind(input.resource)
+        .bind(&requested)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count as usize != requested.len() {
+            return Err(Error::missing());
+        }
+    }
+
+    let old: BTreeSet<String> = sqlx::query_scalar(&format!(
+        "SELECT scope FROM {table} WHERE project_id=$1 AND resource_id=$2 AND {column}=$3"
     ))
     .bind(project)
     .bind(input.resource)
-    .bind(&input.scope)
     .bind(input.subject)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
-        return Err(Error::missing());
-    }
-    let statement = if input.allow {
-        format!(
-            "INSERT INTO {table} (project_id,resource_id,scope,{column}) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING"
-        )
-    } else {
-        format!("DELETE FROM {table} WHERE (project_id,resource_id,scope,{column})=($1,$2,$3,$4)")
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let desired = match input.change {
+        AccessChange::Replace(scopes) => scopes,
+        AccessChange::Single { scope, allow } => {
+            let mut desired = old.clone();
+            if allow {
+                desired.insert(scope);
+            } else {
+                desired.remove(&scope);
+            }
+            desired
+        }
     };
-    let changed = sqlx::query(&statement)
+    let removed: Vec<_> = old.difference(&desired).cloned().collect();
+    let added: Vec<_> = desired.difference(&old).cloned().collect();
+
+    if !removed.is_empty() {
+        sqlx::query(&format!(
+            "DELETE FROM {table}
+             WHERE project_id=$1 AND resource_id=$2 AND {column}=$3 AND scope=ANY($4)"
+        ))
         .bind(project)
         .bind(input.resource)
-        .bind(&input.scope)
         .bind(input.subject)
+        .bind(&removed)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if changed > 0 {
-        if !input.allow {
-            narrow(&mut tx, project).await?;
-        }
+        .await?;
+    }
+    if !added.is_empty() {
+        sqlx::query(&format!(
+            "INSERT INTO {table} (project_id,resource_id,{column},scope)
+             SELECT $1,$2,$3,unnest($4::text[])"
+        ))
+        .bind(project)
+        .bind(input.resource)
+        .bind(input.subject)
+        .bind(&added)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !removed.is_empty() {
+        narrow(&mut tx, project).await?;
+    }
+    for (assigned, scope) in removed
+        .iter()
+        .map(|scope| (false, scope))
+        .chain(added.iter().map(|scope| (true, scope)))
+    {
         audit_log::record_scope_change(
             &mut tx,
             project,
             actor.user,
-            input.allow,
+            assigned,
             audit_log::ScopeChange {
                 resource: input.resource,
-                kind: subject_kind,
+                kind: match input.kind {
+                    Kind::Member => audit_log::ScopeSubject::Member,
+                    Kind::Group => audit_log::ScopeSubject::Group,
+                },
                 subject: input.subject,
-                scope: &input.scope,
+                scope,
             },
         )
         .await?;
