@@ -16,6 +16,8 @@ import { usePendingAuthorization, type PendingAuthorizationPreload } from './pen
 import type { ApplicationScope } from './applications';
 
 const projectApi = '/api/project';
+export type OidcScope = 'openid' | 'profile' | 'email';
+
 export type Consent = {
   status: 'login' | 'consent' | 'unavailable';
   client: string;
@@ -25,10 +27,51 @@ export type Consent = {
   project: string;
   offline: boolean;
   share_email: boolean;
+  oidc_scopes?: OidcScope[];
   email?: string;
   review?: string;
   scopes?: ApplicationScope[];
 };
+
+export function clientIdTokenText(
+  t: ReturnType<typeof useI18n>['t'],
+  client: string,
+  email: string,
+  oidcScopes: OidcScope[],
+  combined: boolean,
+): string {
+  const hasProfile = oidcScopes.includes('profile');
+  const hasEmail = oidcScopes.includes('email');
+  if (combined) {
+    if (hasProfile && hasEmail) return t('sharedClientIdTokenProfileEmail', { client, email });
+    if (hasEmail) return t('sharedClientIdTokenEmail', { client, email });
+    if (hasProfile) return t('sharedClientIdTokenProfile', { client });
+    return t('sharedClientIdToken', { client });
+  }
+  if (hasProfile && hasEmail) return t('clientIdTokenProfileEmailDisclosure', { client, email });
+  if (hasEmail) return t('clientIdTokenEmailDisclosure', { client, email });
+  if (hasProfile) return t('clientIdTokenProfileDisclosure', { client });
+  return t('clientIdTokenDisclosure', { client });
+}
+
+function AccountDisclosure({ request, t }: { request: Consent; t: ReturnType<typeof useI18n>['t'] }) {
+  const { client, resource, email, oidc_scopes: oidcScopes = [], share_email: shareEmail } = request;
+  if (request.status !== 'consent' || !email) return null;
+  const hasOidc = oidcScopes.length > 0;
+  if (shareEmail && hasOidc) {
+    return (
+      <Callout tone="info" title={t('sharedAccountDetailsTitle')}>
+        <ul className="consent-disclosure-list">
+          <li>{t('sharedResourceAccessTokenEmail', { client, resource, email })}</li>
+          <li>{clientIdTokenText(t, client, email, oidcScopes, true)}</li>
+        </ul>
+      </Callout>
+    );
+  }
+  if (hasOidc) return <Callout tone="info">{clientIdTokenText(t, client, email, oidcScopes, false)}</Callout>;
+  if (shareEmail) return <Callout tone="info">{t('resourceEmailDisclosure', { client, resource, email })}</Callout>;
+  return null;
+}
 
 export default function McpConsent({ projectName, transaction, requestPath, preload }: {
   projectName: Promise<string>;
@@ -181,11 +224,7 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                 </Callout>
               )}
 
-              {request.status === 'consent' && request.share_email && request.email && (
-                <Callout tone="info">{t('resourceEmailDisclosure', {
-                  client: request.client, resource: request.resource, email: request.email,
-                })}</Callout>
-              )}
+              <AccountDisclosure request={request} t={t} />
 
               {request.status === 'consent' && (
                 <Form

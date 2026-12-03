@@ -961,7 +961,12 @@ async fn upgrade_and_application_protocol() {
         .unwrap();
         assert_eq!(indexes, 1, "{table} ({columns})");
     }
-    for (table, before) in preserved {
+    for (table, mut before) in preserved {
+        if table == "mcp_refresh_families" {
+            for row in before.as_array_mut().unwrap() {
+                row["oidc_scopes"] = json!([]);
+            }
+        }
         assert_eq!(snapshot(table, "").await, before, "{table}");
     }
     assert_eq!(
@@ -2849,7 +2854,11 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
         let transaction = pending(
             &browser
                 .get(
-                    &authorize("data.read offline_access", Some("S256"), Some(resource)),
+                    &authorize(
+                        "openid email data.read offline_access",
+                        Some("S256"),
+                        Some(resource),
+                    ),
                     "",
                 )
                 .await,
@@ -2860,6 +2869,7 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
         )
         .await;
         assert_eq!(context["status"], "consent");
+        assert_eq!(context["oidc_scopes"], json!(["openid", "email"]));
         let decision = json(browser.json(Method::POST, "/api/project/mcp/consent", json!({
             "transaction":transaction.0,"review":context["review"],"allow":true,"offline":true
         }), &transaction.1).await, StatusCode::OK).await;
@@ -2897,6 +2907,8 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
     let oidc_tokens = json(exchange(&oidc_code, None, false).await, StatusCode::OK).await;
     let a_tokens = json(exchange(&code_a, None, true).await, StatusCode::OK).await;
     let b_tokens = json(exchange(&code_b, Some(B), true).await, StatusCode::OK).await;
+    assert!(a_tokens["id_token"].is_string());
+    assert!(b_tokens["id_token"].is_string());
     let inspect = async |resource: &Value, tokens: &Value| {
         json(
             browser
@@ -4550,8 +4562,8 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
     };
     let explicit_empty = browser.get(&authorize(Some("")), "").await;
     assert_eq!(param(&location(&explicit_empty), "error"), "invalid_scope");
-    let approve = async |scope: Option<&str>, offline, share_email| {
-        let request = pending(&browser.get(&authorize(scope), "").await);
+    let approve = async |response: &Response, offline, share_email, scopes: &[&str]| {
+        let request = pending(response);
         let context = json(
             mcp_consent_context(&browser, &request).await,
             StatusCode::OK,
@@ -4561,8 +4573,13 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
         assert_eq!(context["share_email"], share_email);
         assert_eq!(context["email"], MEMBER);
         assert_eq!(context["offline"], offline);
-        assert_eq!(context["scopes"][0]["scope"], "notes:read");
-        assert_eq!(context["scopes"][1]["scope"], "notes:write");
+        let actual_scopes: Vec<_> = context["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["scope"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_scopes, scopes);
         let decision = json(browser.json(Method::POST, "/api/project/mcp/consent", json!({
                 "transaction":request.0, "review":context["review"], "allow":true, "offline":offline
             }), &request.1).await, StatusCode::OK).await;
@@ -4571,7 +4588,9 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
             "code",
         )
     };
-    let code = approve(Some("offline_access"), true, true).await;
+    let all_scopes = ["notes:read", "notes:write"];
+    let response = browser.get(&authorize(Some("offline_access")), "").await;
+    let code = approve(&response, true, true, &all_scopes).await;
     let application = json(browser.get(&app_path, "").await, StatusCode::OK).await;
     assert_eq!(application["dynamic"], true);
     assert_eq!(get_resource().await["clients"][0]["dynamic"], true);
@@ -4599,12 +4618,7 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
     let tokens = json(response, StatusCode::OK).await;
     assert_eq!(tokens["expires_in"], 300);
     assert_eq!(tokens["token_type"], "Bearer");
-    let inspect = async |tokens: &Value, expected_kid: Uuid, email| {
-        let token = tokens["access_token"].as_str().unwrap();
-        let header = decode_header(token).unwrap();
-        assert_eq!(header.alg, Algorithm::RS256);
-        assert_eq!(header.typ.as_deref(), Some("at+jwt"));
-        assert_eq!(header.kid, Some(expected_kid.to_string()));
+    let decoding_key = async |expected_kid: Uuid| {
         let jwks = json(browser.get("/oauth/jwks", "").await, StatusCode::OK).await;
         let jwk = jwks["keys"]
             .as_array()
@@ -4612,11 +4626,16 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
             .iter()
             .find(|key| key["kid"] == expected_kid.to_string())
             .unwrap();
-        let key = DecodingKey::from_rsa_components(
-            jwk["n"].as_str().unwrap(),
-            jwk["e"].as_str().unwrap(),
-        )
-        .unwrap();
+        DecodingKey::from_rsa_components(jwk["n"].as_str().unwrap(), jwk["e"].as_str().unwrap())
+            .unwrap()
+    };
+    let inspect = async |tokens: &Value, expected_kid: Uuid, email| {
+        let token = tokens["access_token"].as_str().unwrap();
+        let header = decode_header(token).unwrap();
+        assert_eq!(header.alg, Algorithm::RS256);
+        assert_eq!(header.typ.as_deref(), Some("at+jwt"));
+        assert_eq!(header.kid, Some(expected_kid.to_string()));
+        let key = decoding_key(expected_kid).await;
         let mut rules = Validation::new(Algorithm::RS256);
         rules.set_audience(&[MCP_URI]);
         rules.set_issuer(&[&issuer]);
@@ -4747,7 +4766,8 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
         )
         .await;
     status(&updated, StatusCode::OK);
-    let unshared = approve(None, false, false).await;
+    let response = browser.get(&authorize(None), "").await;
+    let unshared = approve(&response, false, false, &all_scopes).await;
     let no_email = json(
         token_exchange(&browser, client, &unshared, LOOPBACK, &verifier, None).await,
         StatusCode::OK,
@@ -4755,6 +4775,612 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
     .await;
     inspect(&no_email, next, false).await;
     assert!(no_email.get("refresh_token").is_none());
+
+    let nonce_request = authorize(Some("openid notes:read"));
+    for malformed in ["nonce=%FF", "nonce=abc%C3%28def", "%6eonce=%FF"] {
+        let response = browser
+            .get(&format!("{nonce_request}&{malformed}"), "")
+            .await;
+        status(&response, StatusCode::SEE_OTHER);
+        assert_eq!(param(&location(&response), "error"), "invalid_request");
+    }
+    let response = browser
+        .get(&format!("{nonce_request}&nonce=before%00after"), "")
+        .await;
+    status(&response, StatusCode::SEE_OTHER);
+    assert_eq!(location(&response).path(), "/consent");
+    let code = approve(&response, false, false, &["notes:read"]).await;
+    let tokens = json(
+        token_exchange(&browser, client, &code, LOOPBACK, &verifier, None).await,
+        StatusCode::OK,
+    )
+    .await;
+    let key = decoding_key(next).await;
+    let mut rules = Validation::new(Algorithm::RS256);
+    rules.set_audience(&[client]);
+    rules.set_issuer(&[&issuer]);
+    let id_token = tokens["id_token"].as_str().unwrap();
+    let identity = decode::<Value>(id_token, &key, &rules).unwrap().claims;
+    assert_eq!(
+        identity["nonce"].as_str().unwrap().as_bytes(),
+        b"before\0after"
+    );
+
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn connector_registration_authorization_and_identity_tokens() {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, member) = oauth_test_project(&db).await;
+    let issuer = format!("https://{LOGIN}");
+    let kid = Uuid::new_v4();
+    let (encrypted, jwk) = security::signing_key(&TEST_KEK, 1, project, kid)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
+        .bind(project).bind(kid).bind(encrypted).bind(jwk).execute(&db).await.unwrap();
+
+    const SECOND: &str = "https://second.example.org/mcp";
+    const OPAQUE: &str = "https://opaque.example.org/mcp";
+    const OP: &str = "files:read";
+    let create = async |uri, format, email, offline| {
+        let resource = post_json(
+            &browser,
+            "/api/project/admin/resources",
+            json!({
+                "name":uri,"uri":uri,"access_token_format":format,"jwt_include_email":email,
+                "allow_dynamic_registration":true,"allow_dynamic_offline":offline,
+                "scopes":[{"scope":OP,"description":"Read files"}],
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        status(&browser.json(Method::POST, "/api/project/admin/mcp/access", json!({
+            "resource":resource["id"],"scope":OP,"kind":"member","subject":member,"allow":true
+        }), "").await, StatusCode::NO_CONTENT);
+        resource
+    };
+    let primary = create(MCP_URI, "jwt", false, true).await;
+    let secondary = create(SECOND, "jwt", true, false).await;
+    let opaque = create(OPAQUE, "opaque", false, false).await;
+    let client_count = async || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM oauth_clients), (SELECT count(*) FROM client_resource_access),
+                    (SELECT count(*) FROM client_resource_scopes)",
+        )
+        .fetch_one(&db).await.unwrap()
+    };
+    let register = async |scope: &str, expected| {
+        post_json(
+            &browser,
+            "/oauth/register",
+            json!({
+                "redirect_uris":[WEBSITE_URI],"token_endpoint_auth_method":"none",
+                "grant_types":["authorization_code"],"scope":scope,
+            }),
+            expected,
+        )
+        .await
+    };
+    let before = client_count().await;
+    let too_many_operations = (0..25)
+        .map(|i| format!("op:{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let too_many_tokens = [OP; 29].join(" ");
+    for scope in [
+        "openid email",
+        "openid email offline_access",
+        "email files:read",
+        &too_many_operations,
+        &too_many_tokens,
+        "files:read unknown",
+    ] {
+        assert_eq!(
+            register(scope, StatusCode::BAD_REQUEST).await["error"],
+            "invalid_client_metadata"
+        );
+        assert_eq!(client_count().await, before);
+    }
+
+    let verifier = security::token();
+    let challenge = security::encode(&security::digest(&verifier));
+    let authorize = async |client: &str,
+                           uri: Option<&str>,
+                           scope: &str,
+                           prompt: Option<&str>,
+                           nonce: Option<&str>| {
+        let mut params = vec![
+            ("client_id", client),
+            ("redirect_uri", WEBSITE_URI),
+            ("response_type", "code"),
+            ("state", "keep"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", scope),
+            ("ui_locales", "en-US"),
+        ];
+        params.extend(uri.map(|v| ("resource", v)));
+        params.extend(prompt.map(|v| ("prompt", v)));
+        params.extend(nonce.map(|v| ("nonce", v)));
+        browser
+            .get(&format!("/oauth/authorize?{}", query(&params)), "")
+            .await
+    };
+    let context = async |request: &(String, String)| {
+        json(mcp_consent_context(&browser, request).await, StatusCode::OK).await
+    };
+    let decide = async |request: &(String, String), review: &Value, allow, offline| {
+        browser
+            .json(
+                Method::POST,
+                "/api/project/mcp/consent",
+                json!({
+                    "transaction":request.0,"review":review,"allow":allow,"offline":offline,
+                }),
+                &request.1,
+            )
+            .await
+    };
+    let approve = async |request: &(String, String), review: &Value, offline| {
+        let decision = json(decide(request, review, true, offline).await, StatusCode::OK).await;
+        param(
+            &Url::parse(decision["location"].as_str().unwrap()).unwrap(),
+            "code",
+        )
+    };
+    let jwks = json(browser.get("/oauth/jwks", "").await, StatusCode::OK).await;
+    let jwk = &jwks["keys"][0];
+    assert_eq!(jwk["kid"], kid.to_string());
+    let key =
+        DecodingKey::from_rsa_components(jwk["n"].as_str().unwrap(), jwk["e"].as_str().unwrap())
+            .unwrap();
+    let verify = |token: &Value, typ, audience: &str| {
+        let token = token.as_str().unwrap();
+        let header = decode_header(token).unwrap();
+        assert_eq!(header.typ.as_deref(), Some(typ));
+        assert_eq!(header.kid.as_deref(), jwk["kid"].as_str());
+        let mut rules = Validation::new(Algorithm::RS256);
+        rules.set_issuer(&[&issuer]);
+        rules.set_audience(&[audience]);
+        let claims = decode::<Value>(token, &key, &rules).unwrap().claims;
+        assert_eq!(claims["aud"], audience);
+        assert_eq!(claims["sub"], member.to_string());
+        claims
+    };
+    let refresh = async |client: &str, token: &str, scope: &str| {
+        browser
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", client),
+                    ("refresh_token", token),
+                    ("scope", scope),
+                ],
+            )
+            .await
+    };
+    let introspect = async |token: &Value| {
+        json(
+            browser
+                .basic_form(
+                    "/oauth/introspect",
+                    opaque["id"].as_str().unwrap().parse().unwrap(),
+                    opaque["secret"].as_str().unwrap(),
+                    &[("token", token.as_str().unwrap())],
+                )
+                .await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    for registered_scope in ["email files:read openid offline_access", "files:read"] {
+        let registration = register(registered_scope, StatusCode::CREATED).await;
+        let client = registration["client_id"].as_str().unwrap();
+        assert_eq!(
+            registration["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+        assert_eq!(
+            registration["scope"],
+            if registered_scope.contains("openid") {
+                "files:read openid email offline_access"
+            } else {
+                "files:read offline_access"
+            }
+        );
+        let allowed: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT resource_id,allow_offline FROM client_resource_access WHERE project_id=$1 AND client_id=$2",
+        ).bind(project).bind(client.parse::<Uuid>().unwrap()).fetch_all(&db).await.unwrap();
+        for (resource, offline) in [(&primary, true), (&secondary, false), (&opaque, false)] {
+            assert!(
+                allowed.contains(&(resource["id"].as_str().unwrap().parse().unwrap(), offline))
+            );
+        }
+        assert_eq!(allowed.len(), 3);
+
+        let response = authorize(
+            client,
+            Some(MCP_URI),
+            "openid email files:read offline_access",
+            None,
+            Some("connector-nonce"),
+        )
+        .await;
+        assert_eq!(param(&location(&response), "ui_locales"), "en-US");
+        let request = pending(&response);
+        let review = context(&request).await;
+        assert_eq!(review["status"], "consent");
+        assert_eq!(review["oidc_scopes"], json!(["openid", "email"]));
+        assert_eq!(review["share_email"], false);
+        assert_eq!(review["offline"], true);
+        let code = approve(&request, &review["review"], true).await;
+        let tokens = json(
+            token_exchange(
+                &browser,
+                client,
+                &code,
+                WEBSITE_URI,
+                &verifier,
+                Some(MCP_URI),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(tokens["scope"], OP);
+        let access = verify(&tokens["access_token"], "at+jwt", MCP_URI);
+        let identity = verify(&tokens["id_token"], "JWT", client);
+        assert_eq!(access["scope"], OP);
+        assert!(access.get("email").is_none() && access.get("nonce").is_none());
+        assert_eq!(identity["nonce"], "connector-nonce");
+        assert_eq!(identity["email"], MEMBER);
+        assert_eq!(identity["email_verified"], false);
+        assert_eq!(
+            identity["exp"].as_i64().unwrap() - identity["iat"].as_i64().unwrap(),
+            300
+        );
+        for token in [&tokens["access_token"], &tokens["id_token"]] {
+            let response = browser.userinfo(&json!({"access_token":token})).await;
+            status(&response, StatusCode::UNAUTHORIZED);
+            assert!(
+                response.headers()[header::WWW_AUTHENTICATE]
+                    .to_str()
+                    .unwrap()
+                    .contains("invalid_token")
+            );
+            assert_eq!(introspect(token).await, json!({"active":false}));
+        }
+        let renewal = tokens["refresh_token"].as_str().unwrap();
+        for scope in [
+            "openid profile files:read",
+            "openid email",
+            "email files:read",
+        ] {
+            assert_eq!(
+                json(
+                    refresh(client, renewal, scope).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await["error"],
+                "invalid_scope"
+            );
+        }
+        let rotated = json(
+            refresh(client, renewal, "openid email files:read").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(rotated["scope"], OP);
+        assert!(rotated.get("id_token").is_none());
+        assert_eq!(
+            json(refresh(client, renewal, OP).await, StatusCode::BAD_REQUEST).await["error"],
+            "invalid_grant"
+        );
+        assert_eq!(
+            json(
+                refresh(client, rotated["refresh_token"].as_str().unwrap(), OP).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await["error"],
+            "invalid_grant"
+        );
+    }
+
+    let registration = register(OP, StatusCode::CREATED).await;
+    let client = registration["client_id"].as_str().unwrap();
+    let max_nonce = "é".repeat(256);
+    let large_nonce = format!("{max_nonce}a");
+    for (scope, prompt, nonce, error) in [
+        ("profile files:read", None, None, "invalid_scope"),
+        ("email files:read", Some("none"), None, "invalid_scope"),
+        ("openid email", None, None, "invalid_scope"),
+        ("openid email offline_access", None, None, "invalid_scope"),
+        (OP, None, Some("x"), "invalid_request"),
+        ("openid files:read", None, Some(""), "invalid_request"),
+        (
+            "openid files:read",
+            Some("none"),
+            Some(large_nonce.as_str()),
+            "invalid_request",
+        ),
+        (
+            "openid files:read",
+            Some("none"),
+            Some(max_nonce.as_str()),
+            "consent_required",
+        ),
+        (
+            "openid files:read",
+            Some("none login"),
+            None,
+            "invalid_request",
+        ),
+        (
+            "openid files:read",
+            Some("consent consent"),
+            None,
+            "invalid_request",
+        ),
+    ] {
+        let response = authorize(client, Some(MCP_URI), scope, prompt, nonce).await;
+        assert_eq!(param(&location(&response), "error"), error);
+    }
+
+    for (uri, share_email, scope, use_nonce) in [
+        (MCP_URI, false, "openid profile files:read", false),
+        (SECOND, true, "openid profile files:read", false),
+        (SECOND, true, "openid profile email files:read", true),
+        (OPAQUE, false, "openid email files:read", false),
+    ] {
+        if use_nonce {
+            sqlx::query("UPDATE project_users SET username='connector-user',display_name='Connector User' WHERE id=$1")
+                .bind(member).execute(&db).await.unwrap();
+        }
+        let response = authorize(
+            client,
+            Some(uri),
+            scope,
+            None,
+            use_nonce.then_some(max_nonce.as_str()),
+        )
+        .await;
+        let request = pending(&response);
+        let review = context(&request).await;
+        assert_eq!(review["share_email"], share_email);
+        let code = approve(&request, &review["review"], false).await;
+        let tokens = json(
+            token_exchange(&browser, client, &code, WEBSITE_URI, &verifier, Some(uri)).await,
+            StatusCode::OK,
+        )
+        .await;
+        let identity = verify(&tokens["id_token"], "JWT", client);
+        if scope.contains("email") {
+            assert_eq!(identity["email"], MEMBER);
+            assert_eq!(identity["email_verified"], false);
+        } else {
+            assert!(identity.get("email").is_none() && identity.get("email_verified").is_none());
+        }
+        if use_nonce {
+            assert_eq!(identity["nonce"], max_nonce);
+            assert_eq!(identity["name"], "Connector User");
+            assert_eq!(identity["preferred_username"], "connector-user");
+        } else {
+            assert!(identity.get("nonce").is_none());
+            assert!(identity.get("name").is_none() && identity.get("preferred_username").is_none());
+        }
+        assert_eq!(tokens["scope"], OP);
+        if uri == OPAQUE {
+            status(&browser.userinfo(&tokens).await, StatusCode::UNAUTHORIZED);
+            assert_eq!(introspect(&tokens["access_token"]).await["active"], true);
+        } else {
+            let access = verify(&tokens["access_token"], "at+jwt", uri);
+            assert_eq!(access.get("email").is_some(), share_email);
+            assert_eq!(access["scope"], OP);
+            assert!(access.get("nonce").is_none());
+        }
+    }
+    let response = authorize(client, Some(OPAQUE), "openid files:read", None, Some("n")).await;
+    let request = pending(&response);
+    let review = context(&request).await;
+    let code = approve(&request, &review["review"], false).await;
+    sqlx::query("UPDATE project_users SET disabled_at=clock_timestamp() WHERE id=$1")
+        .bind(member)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        json(
+            token_exchange(
+                &browser,
+                client,
+                &code,
+                WEBSITE_URI,
+                &verifier,
+                Some(OPAQUE)
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"],
+        "invalid_grant"
+    );
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn connector_login_prompt_and_legacy_requests() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, member) = oauth_test_project(&db).await;
+    let resource = post_json(&browser, "/api/project/admin/resources", json!({
+        "name":"Files","uri":MCP_URI,"allow_dynamic_registration":true,"allow_dynamic_offline":true,
+        "scopes":[{"scope":"files:read","description":"Read files"}],
+    }), StatusCode::OK).await;
+    status(&browser.json(Method::POST, "/api/project/admin/mcp/access", json!({
+        "resource":resource["id"],"scope":"files:read","kind":"member","subject":member,"allow":true,
+    }), "").await, StatusCode::NO_CONTENT);
+    let registration = post_json(
+        &browser,
+        "/oauth/register",
+        json!({
+            "redirect_uris":[WEBSITE_URI],"token_endpoint_auth_method":"none",
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let client = registration["client_id"].as_str().unwrap();
+    let verifier = security::token();
+    let decide =
+        async |browser: &Browser, pending: &(String, String), review: Value, allow, offline| {
+            browser
+                .json(
+                    Method::POST,
+                    "/api/project/mcp/consent",
+                    json!({
+                        "transaction":pending.0,"review":review,"allow":allow,"offline":offline,
+                    }),
+                    &pending.1,
+                )
+                .await
+        };
+    let context = async |browser: &Browser, pending: &(String, String)| {
+        json(mcp_consent_context(browser, pending).await, StatusCode::OK).await
+    };
+    let mut stale = browser.clone();
+    for prompt in ["login", "login consent", "consent login"] {
+        let path = authorization_path(
+            client,
+            WEBSITE_URI,
+            &verifier,
+            prompt,
+            "files:read",
+            Some(MCP_URI),
+        );
+        let request = pending(&stale.get(&path, "").await);
+        let review = context(&stale, &request).await;
+        assert_eq!(review["status"], "login");
+        assert!(review.get("review").is_none());
+        status(
+            &decide(&stale, &request, Value::Null, true, false).await,
+            StatusCode::UNAUTHORIZED,
+        );
+        if prompt == "login" {
+            let denied = json(
+                decide(&stale, &request, Value::Null, false, false).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(
+                param(
+                    &Url::parse(denied["location"].as_str().unwrap()).unwrap(),
+                    "error"
+                ),
+                "access_denied"
+            );
+            continue;
+        }
+        let proof = security::token();
+        let session = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO project_sessions (project_id,user_id,digest) VALUES ($1,$2,$3) RETURNING id",
+        ).bind(project).bind(member).bind(security::digest(&proof)).fetch_one(&db).await.unwrap();
+        let fresh = Browser {
+            session: format!("{}={proof}", project::COOKIE),
+            delivery_session: Some(session),
+            ..stale.clone()
+        };
+        let review = context(&fresh, &request).await;
+        assert_eq!(review["status"], "consent");
+        assert!(review["review"].is_string());
+        status(
+            &decide(&stale, &request, review["review"].clone(), true, false).await,
+            StatusCode::UNAUTHORIZED,
+        );
+        let approval = json(
+            decide(&fresh, &request, review["review"].clone(), true, false).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert!(
+            !param(
+                &Url::parse(approval["location"].as_str().unwrap()).unwrap(),
+                "code"
+            )
+            .is_empty()
+        );
+        stale = fresh;
+    }
+
+    // A resource-only client routes to MCP when resource is omitted.
+    let path = authorization_path(
+        client,
+        WEBSITE_URI,
+        &verifier,
+        "",
+        "files:read offline_access",
+        None,
+    );
+    let request = pending(&stale.get(&path, "").await);
+    sqlx::query("UPDATE mcp_requests SET request=request-'oidc_scopes'-'nonce'-'prompt_login' WHERE digest=$1")
+        .bind(security::digest(&request.0)).execute(&db).await.unwrap();
+    let review = context(&stale, &request).await;
+    assert_eq!(review["status"], "consent");
+    assert_eq!(review["oidc_scopes"], json!([]));
+    let approval = json(
+        decide(&stale, &request, review["review"].clone(), true, true).await,
+        StatusCode::OK,
+    )
+    .await;
+    let code = param(
+        &Url::parse(approval["location"].as_str().unwrap()).unwrap(),
+        "code",
+    );
+    sqlx::query(
+        "UPDATE mcp_codes SET request=request-'oidc_scopes'-'nonce'-'prompt_login' WHERE digest=$1",
+    )
+    .bind(security::digest(&code))
+    .execute(&db)
+    .await
+    .unwrap();
+    let tokens = json(
+        token_exchange(&stale, client, &code, WEBSITE_URI, &verifier, None).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(tokens.get("id_token").is_none());
+    sqlx::query("UPDATE mcp_refresh_families SET oidc_scopes=DEFAULT")
+        .execute(&db)
+        .await
+        .unwrap();
+    let renew = async |scope| {
+        stale
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", client),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                    ("scope", scope),
+                ],
+            )
+            .await
+    };
+    assert_eq!(
+        json(renew("openid files:read").await, StatusCode::BAD_REQUEST).await["error"],
+        "invalid_scope"
+    );
+    let refreshed = json(renew("offline_access").await, StatusCode::OK).await;
+    assert_eq!(refreshed["scope"], "files:read");
+    assert!(refreshed.get("id_token").is_none());
     drop_test_schema(control, db, schema).await;
 }
 
@@ -4806,11 +5432,17 @@ async fn dynamic_registration_scopes_and_disabled_resources() {
     )
     .await;
     let default = register(None, StatusCode::CREATED).await;
-    assert_eq!(default["scope"], "notes:read notes:write");
-    assert_eq!(default["grant_types"], json!(["authorization_code"]));
+    assert_eq!(default["scope"], "notes:read notes:write offline_access");
+    assert_eq!(
+        default["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
     let restricted = register(Some("notes:read"), StatusCode::CREATED).await;
-    assert_eq!(restricted["scope"], "notes:read");
-    assert_eq!(restricted["grant_types"], json!(["authorization_code"]));
+    assert_eq!(restricted["scope"], "notes:read offline_access");
+    assert_eq!(
+        restricted["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
     assert_eq!(
         register(Some("offline_access notes:read"), StatusCode::CREATED).await["scope"],
         "notes:read offline_access"
@@ -4883,7 +5515,7 @@ async fn dynamic_registration_scopes_and_disabled_resources() {
         vec![(
             primary["id"].as_str().unwrap().parse().unwrap(),
             "notes:read".into(),
-            false
+            true
         )]
     );
     drop_test_schema(control, db, schema).await;
@@ -5017,7 +5649,6 @@ async fn dynamic_registration_policy_and_cleanup() {
         json!({"redirect_uris":[WEBSITE_URI],"token_endpoint_auth_method":"private_key_jwt"}),
         json!({"redirect_uris":[WEBSITE_URI],"grant_types":["refresh_token"]}),
         json!({"redirect_uris":[WEBSITE_URI],"grant_types":["authorization_code","client_credentials"]}),
-        json!({"redirect_uris":[WEBSITE_URI],"grant_types":["authorization_code"],"scope":"offline_access"}),
         json!({"redirect_uris":[WEBSITE_URI],"response_types":["token"]}),
         json!({"redirect_uris":[WEBSITE_URI],"client_name":"bad\nname"}),
     ] {
@@ -5095,8 +5726,11 @@ async fn dynamic_registration_policy_and_cleanup() {
         json!(["authorization_code", "refresh_token"])
     );
     let unused = register(json!({"redirect_uris":[WEBSITE_URI]}), StatusCode::CREATED).await;
-    assert_eq!(unused["grant_types"], json!(["authorization_code"]));
-    assert_eq!(unused["scope"], "docs:read docs:write");
+    assert_eq!(
+        unused["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(unused["scope"], "docs:read docs:write offline_access");
     let unused_id = unused["client_id"].as_str().unwrap();
     let mut refresh_enabled = defaults.clone();
     refresh_enabled["grant_types"] = json!(["authorization_code", "refresh_token"]);
@@ -5110,8 +5744,11 @@ async fn dynamic_registration_policy_and_cleanup() {
     code_only["grant_types"] = json!(["authorization_code"]);
     let code_only = register(code_only, StatusCode::CREATED).await;
     let code_only_id = code_only["client_id"].as_str().unwrap();
-    assert_eq!(code_only["scope"], "docs:read docs:write");
-    assert_eq!(code_only["grant_types"], json!(["authorization_code"]));
+    assert_eq!(code_only["scope"], "docs:read docs:write offline_access");
+    assert_eq!(
+        code_only["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
     let offline_policy = async |id: &str| {
         sqlx::query_as::<_, (bool, bool)>(
             "SELECT c.dynamic_allow_offline,a.allow_offline FROM oauth_clients c
@@ -5125,7 +5762,7 @@ async fn dynamic_registration_policy_and_cleanup() {
         .await
         .unwrap()
     };
-    assert_eq!(offline_policy(code_only_id).await, (false, false));
+    assert_eq!(offline_policy(code_only_id).await, (true, true));
     assert_eq!(offline_policy(pending_id).await, (true, true));
 
     let (unused_revision, unused_secret_revision): (Uuid, Uuid) = sqlx::query_as(
@@ -5356,7 +5993,7 @@ async fn dynamic_registration_policy_and_cleanup() {
         false
     );
     assert_eq!(offline_policy(pending_id).await, (true, true));
-    assert_eq!(offline_policy(code_only_id).await, (false, false));
+    assert_eq!(offline_policy(code_only_id).await, (true, true));
     let offline_request = authorization_path(
         code_only_id,
         WEBSITE_URI,
@@ -5366,8 +6003,8 @@ async fn dynamic_registration_policy_and_cleanup() {
         Some(MCP_URI),
     );
     assert_eq!(
-        param(&location(&browser.get(&offline_request, "").await), "error"),
-        "invalid_scope"
+        location(&browser.get(&offline_request, "").await).path(),
+        "/consent"
     );
     patch(
         &path,

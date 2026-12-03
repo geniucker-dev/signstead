@@ -14,8 +14,10 @@ struct Metadata {
     uris: Vec<String>,
     method: String,
     name: String,
-    scopes: Option<Vec<String>>,
-    dynamic_allow_offline: bool,
+    requested: Option<Vec<String>>,
+    operations: Vec<String>,
+    oidc_scopes: Vec<String>,
+    offline_requested: bool,
 }
 
 fn metadata(mut body: Value) -> Result<Metadata> {
@@ -69,35 +71,38 @@ fn metadata(mut body: Value) -> Result<Metadata> {
         .filter(|name| !name.is_empty())
         .unwrap_or("MCP Client");
     let name = console::label(name).map_err(|_| invalid())?;
-    let scopes: Option<Vec<String>> = input
-        .scope
-        .map(|raw| {
-            let tokens = scope_tokens(&raw).ok_or_else(invalid)?;
-            if tokens.len() > 25 {
-                return Err(invalid());
-            }
-            let tokens: BTreeSet<_> = tokens.into_iter().collect();
-            Ok(tokens.into_iter().map(str::to_owned).collect())
-        })
-        .transpose()?;
-    let scope_requests_offline = scopes
-        .as_ref()
-        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "offline_access"));
-    let wants_offline = input
-        .grant_types
-        .as_ref()
-        .map_or(scope_requests_offline, |grants| {
-            grants.iter().any(|grant| grant == "refresh_token")
-        });
-    if scope_requests_offline && !wants_offline {
+    let tokens = match input.scope.as_deref() {
+        Some(raw) => scope_tokens(raw)
+            .filter(|tokens| tokens.len() <= 28)
+            .ok_or_else(invalid)?,
+        None => Vec::new(),
+    };
+    let requested = input.scope.as_ref().map(|_| {
+        tokens
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    });
+    let (offline_requested, oidc_scopes, operations) = partition_scopes(tokens);
+    if !oidc_scopes.is_empty() && (oidc_scopes[0] != "openid" || operations.is_empty()) {
         return Err(invalid());
     }
+    let operations = if operations.is_empty() {
+        Vec::new()
+    } else {
+        operation_scopes(operations).ok_or_else(invalid)?
+    };
     Ok(Metadata {
         uris,
         method,
         name: name.to_owned(),
-        dynamic_allow_offline: wants_offline && (scopes.is_none() || scope_requests_offline),
-        scopes,
+        requested,
+        operations,
+        oidc_scopes,
+        offline_requested,
     })
 }
 
@@ -115,8 +120,10 @@ pub(super) async fn register(
         uris,
         method,
         name,
-        scopes: requested,
-        dynamic_allow_offline,
+        requested,
+        operations,
+        oidc_scopes,
+        offline_requested,
     } = metadata(body)?;
     let native = method == "none";
     let client_type = if native {
@@ -167,7 +174,7 @@ pub(super) async fn register(
         "INSERT INTO oauth_clients
             (project_id,id,name,client_type,token_auth_method,secret_digest,revision,oidc_enabled,dynamic,
              dynamic_requested_scopes,dynamic_allow_offline)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,false,true,$8,$9)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,false,true,$8,true)
          RETURNING floor(extract(epoch FROM created_at))::bigint",
     )
     .bind(project.id)
@@ -178,7 +185,6 @@ pub(super) async fn register(
     .bind(secret.as_deref().map(digest))
     .bind(Uuid::new_v4())
     .bind(requested.as_deref())
-    .bind(dynamic_allow_offline)
     .fetch_one(&mut *tx)
     .await?;
     redirect_uris::save(&mut tx, project.id, id, native, &uris).await?;
@@ -192,16 +198,13 @@ pub(super) async fn register(
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
-    if let Some(requested) = requested {
-        if requested.iter().any(|scope| {
-            if scope == "offline_access" {
-                !offline
-            } else {
-                effective.binary_search(scope).is_err()
-            }
-        }) {
-            return Err(Error::bad("invalid_client_metadata"));
-        }
+    if effective.is_empty()
+        || (offline_requested && !offline)
+        || operations
+            .iter()
+            .any(|scope| effective.binary_search(scope).is_err())
+    {
+        return Err(Error::bad("invalid_client_metadata"));
     }
     audit(
         &mut tx,
@@ -214,7 +217,8 @@ pub(super) async fn register(
     tx.commit().await?;
 
     let mut grants = vec!["authorization_code"];
-    if offline && dynamic_allow_offline {
+    effective.extend(oidc_scopes);
+    if offline {
         grants.push("refresh_token");
         effective.push("offline_access".into());
     }
@@ -306,15 +310,13 @@ mod tests {
         assert_eq!(defaults.uris, [uri]);
         assert_eq!(defaults.method, "client_secret_basic");
         assert_eq!(defaults.name, "MCP Client");
-        assert_eq!(defaults.scopes, None);
-        assert!(!defaults.dynamic_allow_offline);
+        assert_eq!(defaults.requested, None);
         let explicit = metadata(json!({
             "redirect_uris":[uri],"token_endpoint_auth_method":"none","scope":"notes:read"
         }))
         .unwrap();
         assert_eq!(explicit.method, "none");
-        assert!(!explicit.dynamic_allow_offline);
-        assert_eq!(explicit.scopes.unwrap(), ["notes:read"]);
+        assert_eq!(explicit.requested.unwrap(), ["notes:read"]);
 
         assert!(matches!(
             metadata(json!({"redirect_uris":null})),
@@ -351,49 +353,27 @@ mod tests {
     }
 
     #[test]
-    fn registration_offline_access_requires_compatible_grants_and_scope() {
-        for (grants, scope, expected) in [
-            (None, None, Some(false)),
-            (None, Some("notes:read"), Some(false)),
-            (None, Some("offline_access"), Some(true)),
-            (
-                Some(vec!["authorization_code", "refresh_token"]),
-                None,
-                Some(true),
-            ),
-            (Some(vec!["authorization_code"]), None, Some(false)),
-            (
-                Some(vec!["authorization_code"]),
-                Some("notes:read offline_access"),
-                None,
-            ),
-            (
-                Some(vec!["authorization_code", "refresh_token"]),
-                Some("offline_access"),
-                Some(true),
-            ),
-            (
-                Some(vec!["authorization_code", "refresh_token"]),
-                Some("notes:read"),
-                Some(false),
-            ),
+    fn registration_partitions_reserved_scopes() {
+        for grants in [
+            None,
+            Some(vec!["authorization_code"]),
+            Some(vec!["authorization_code", "refresh_token"]),
         ] {
-            let mut body = json!({"redirect_uris":["https://client.example.org/callback"]});
+            let mut body = json!({
+                "redirect_uris":["https://client.example.org/callback"],
+                "scope":"email notes:read offline_access openid email"
+            });
             if let Some(grants) = grants {
                 body["grant_types"] = json!(grants);
             }
-            if let Some(scope) = scope {
-                body["scope"] = json!(scope);
-            }
-            match expected {
-                Some(allow_offline) => {
-                    assert_eq!(metadata(body).unwrap().dynamic_allow_offline, allow_offline)
-                }
-                None => assert!(matches!(
-                    metadata(body),
-                    Err(Error(_, "invalid_client_metadata"))
-                )),
-            }
+            let parsed = metadata(body).unwrap();
+            assert!(parsed.offline_requested);
+            assert_eq!(parsed.oidc_scopes, ["openid", "email"]);
+            assert_eq!(parsed.operations, ["notes:read"]);
+            assert_eq!(
+                parsed.requested.unwrap(),
+                ["email", "notes:read", "offline_access", "openid"]
+            );
         }
     }
 
@@ -404,9 +384,17 @@ mod tests {
                 "redirect_uris":["https://client.example.org/callback"],"scope":scope
             }))
         };
-        assert!(parse("a".repeat(2048)).is_ok());
-        assert!(parse(["read"; 25].join(" ")).is_ok());
-        for scope in ["a".repeat(2049), ["read"; 26].join(" ")] {
+        assert!(parse("a".repeat(64)).is_ok());
+        assert!(parse(["read"; 28].join(" ")).is_ok());
+        for scope in [
+            "a".repeat(65),
+            "a".repeat(2049),
+            ["read"; 29].join(" "),
+            (0..25)
+                .map(|i| format!("op:{i}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ] {
             assert!(matches!(
                 parse(scope),
                 Err(Error(_, "invalid_client_metadata"))

@@ -27,6 +27,58 @@ struct Requested {
     scopes: Vec<String>,
     #[serde(default)]
     offline_requested: bool,
+    #[serde(default)]
+    oidc_scopes: Vec<String>,
+    #[serde(default, with = "jsonb_nonce")]
+    nonce: Option<String>,
+    #[serde(default)]
+    prompt_login: bool,
+}
+
+mod jsonb_nonce {
+    use crate::security;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    struct Encoded {
+        b64: String,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        nonce: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // PostgreSQL jsonb rejects U+0000 in strings.
+        nonce
+            .as_ref()
+            .map(|nonce| Encoded {
+                b64: security::encode(nonce.as_bytes()),
+            })
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StoredNonce {
+            Plain(String),
+            Encoded(Encoded),
+        }
+
+        match Option::<StoredNonce>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(StoredNonce::Plain(nonce)) => Ok(Some(nonce)),
+            Some(StoredNonce::Encoded(encoded)) => {
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(encoded.b64)
+                    .map_err(D::Error::custom)?;
+                String::from_utf8(bytes).map(Some).map_err(D::Error::custom)
+            }
+        }
+    }
 }
 
 impl Requested {
@@ -50,6 +102,19 @@ fn scope_tokens(raw: &str) -> Option<Vec<&str>> {
                     .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
         })
         .then_some(tokens)
+}
+
+const OIDC_SCOPES: [&str; 3] = ["openid", "profile", "email"];
+
+fn partition_scopes(mut tokens: Vec<&str>) -> (bool, Vec<String>, Vec<&str>) {
+    let offline = tokens.contains(&"offline_access");
+    let identity = OIDC_SCOPES
+        .into_iter()
+        .filter(|scope| tokens.contains(scope))
+        .map(str::to_owned)
+        .collect();
+    tokens.retain(|scope| *scope != "offline_access" && !OIDC_SCOPES.contains(scope));
+    (offline, identity, tokens)
 }
 
 pub(super) fn scopes(raw: &str) -> Option<Vec<String>> {
@@ -209,6 +274,24 @@ pub(crate) async fn owns_code(
         .is_some())
 }
 
+fn strict_form_param_utf8(raw_query: Option<&str>, target_key: &str) -> bool {
+    raw_query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .all(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            let key = key.replace('+', " ");
+            if !percent_encoding::percent_decode(key.as_bytes()).eq(target_key.bytes()) {
+                return true;
+            }
+            let value = value.replace('+', " ");
+            percent_encoding::percent_decode(value.as_bytes())
+                .decode_utf8()
+                .is_ok()
+        })
+}
+
 pub(crate) async fn authorize(
     app: &App,
     project: &Project,
@@ -217,6 +300,7 @@ pub(crate) async fn authorize(
     enabled: bool,
     redirect: &str,
     fields: serde_json::Map<String, Value>,
+    raw_query: Option<&str>,
 ) -> Result<Response> {
     let field = |key| fields.get(key).and_then(Value::as_str);
     let state = field("state");
@@ -253,11 +337,9 @@ pub(crate) async fn authorize(
     };
     if field("code_challenge_method") != Some("S256")
         || field("response_mode").is_some_and(|mode| mode != "query")
-        || !matches!(field("prompt"), None | Some("consent" | "none"))
         || [
             "request",
             "request_uri",
-            "nonce",
             "id_token_hint",
             "max_age",
             "claims",
@@ -267,18 +349,19 @@ pub(crate) async fn authorize(
     {
         return reply("invalid_request");
     }
-    let mut operations = match field("scope") {
+    let tokens = match field("scope") {
         Some(raw) => match scope_tokens(raw) {
             Some(tokens) => tokens,
             None => return reply("invalid_scope"),
         },
         None => Vec::new(),
     };
-    let offline_requested = operations.contains(&"offline_access");
-    if offline_requested && !allow_offline {
+    let (offline_requested, oidc_scopes, operations) = partition_scopes(tokens);
+    if (offline_requested && !allow_offline)
+        || oidc_scopes.first().is_some_and(|scope| scope != "openid")
+    {
         return reply("invalid_scope");
     }
-    operations.retain(|scope| *scope != "offline_access");
     let permitted: Vec<String> = sqlx::query_scalar(
         "SELECT scope FROM client_resource_scopes WHERE project_id=$1
          AND client_id=$2 AND resource_id=$3 ORDER BY scope COLLATE \"C\"",
@@ -288,7 +371,9 @@ pub(crate) async fn authorize(
     .bind(resource_id)
     .fetch_all(&mut *tx)
     .await?;
-    let scopes = if !fields.contains_key("scope") || (offline_requested && operations.is_empty()) {
+    let scopes = if !fields.contains_key("scope")
+        || (offline_requested && oidc_scopes.is_empty() && operations.is_empty())
+    {
         permitted
     } else {
         match operation_scopes(operations) {
@@ -299,9 +384,22 @@ pub(crate) async fn authorize(
     if scopes.is_empty() {
         return reply("invalid_scope");
     }
-    if field("prompt") == Some("none") {
-        return reply("consent_required");
+    if fields.contains_key("nonce") && !strict_form_param_utf8(raw_query, "nonce") {
+        return reply("invalid_request");
     }
+    let nonce = match field("nonce") {
+        None if !fields.contains_key("nonce") => None,
+        Some(nonce) if !oidc_scopes.is_empty() && !nonce.is_empty() && nonce.len() <= 512 => {
+            Some(nonce.to_owned())
+        }
+        _ => return reply("invalid_request"),
+    };
+    let prompt_login = match field("prompt") {
+        None | Some("consent") => false,
+        Some("none") => return reply("consent_required"),
+        Some("login" | "login consent" | "consent login") => true,
+        _ => return reply("invalid_request"),
+    };
     if app
         .limit(Some(project.id), "mcp.authorize", &client.to_string())
         .is_err()
@@ -317,6 +415,9 @@ pub(crate) async fn authorize(
         challenge: challenge.into(),
         scopes,
         offline_requested,
+        oidc_scopes,
+        nonce,
+        prompt_login,
     };
     sqlx::query("INSERT INTO mcp_requests (project_id,digest,browser_digest,client_id,resource_id,request) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(project.id).bind(digest(&id)).bind(digest(&browser)).bind(client).bind(resource_id).bind(Stored(request))
@@ -387,6 +488,31 @@ async fn pending(
     Ok(row)
 }
 
+async fn consent_session(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    transaction: &str,
+    prompt_login: bool,
+    session: Option<(Uuid, Vec<u8>)>,
+) -> Result<Option<(Uuid, Vec<u8>)>> {
+    if prompt_login && let Some((_, session_digest)) = &session {
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT s.authenticated_at >= q.expires_at - interval '5 minutes'
+             FROM project_sessions s JOIN mcp_requests q USING (project_id)
+             WHERE s.project_id=$1 AND s.digest=$2 AND q.digest=$3",
+        )
+        .bind(project)
+        .bind(session_digest)
+        .bind(digest(transaction))
+        .fetch_one(&mut **tx)
+        .await?;
+        if !fresh {
+            return Ok(None);
+        }
+    }
+    Ok(session)
+}
+
 async fn context(
     State(app): State<App>,
     Extension(project): Extension<Project>,
@@ -397,8 +523,16 @@ async fn context(
     // Lock the session before the request in both browser handlers.
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
+    let session = consent_session(
+        &mut tx,
+        project.id,
+        &input.transaction,
+        row.request.0.prompt_login,
+        session,
+    )
+    .await?;
     let mut response = json!({"status":"login","client":row.client_name,"resource":row.resource_name,
-        "uri":row.uri,"callback":row.request.0.redirect_uri,"project":project.name,"share_email":row.jwt_include_email,"offline":row.allow_offline && row.request.0.offline_requested});
+        "uri":row.uri,"callback":row.request.0.redirect_uri,"project":project.name,"share_email":row.jwt_include_email,"oidc_scopes":row.request.0.oidc_scopes,"offline":row.allow_offline && row.request.0.offline_requested});
     if let Some((user, session)) = session {
         let email: String =
             sqlx::query_scalar("SELECT email FROM project_users WHERE project_id=$1 AND id=$2")
@@ -449,6 +583,17 @@ async fn decide(
     let mut tx = project::changing_session(&app, &project).await?;
     let session = project::session(&mut tx, &headers, project.id).await?;
     let row = pending(&mut tx, project.id, &headers, &input.transaction).await?;
+    let session = consent_session(
+        &mut tx,
+        project.id,
+        &input.transaction,
+        row.request.0.prompt_login,
+        session,
+    )
+    .await?;
+    if row.request.0.prompt_login && input.allow && session.is_none() {
+        return Err(Error::unauthorized());
+    }
     check_review(
         session.as_ref(),
         &input.transaction,
@@ -693,7 +838,12 @@ pub(crate) async fn exchange(
         .execute(&mut *tx)
         .await?;
     let renewal = if request.offline_requested && offline_approved && resource.allow_offline {
-        Some(refresh::start(&mut tx, project.id, grant).await?)
+        Some(refresh::start(&mut tx, project.id, grant, &request.oidc_scopes).await?)
+    } else {
+        None
+    };
+    let id_token = if request.oidc_scopes.iter().any(|scope| scope == "openid") {
+        Some(issue_id_token(&mut tx, app, project, client, user, &request).await?)
     } else {
         None
     };
@@ -704,7 +854,7 @@ pub(crate) async fn exchange(
         resource: &resource,
         scopes: &request.scopes,
     }
-    .issue(&mut tx, app, project, renewal)
+    .issue(&mut tx, app, project, renewal, id_token)
     .await?;
     audit(
         &mut tx,
@@ -716,6 +866,49 @@ pub(crate) async fn exchange(
     .await?;
     tx.commit().await?;
     Ok(response)
+}
+
+async fn issue_id_token(
+    tx: &mut Tx<'_>,
+    app: &App,
+    project: &Project,
+    client: Uuid,
+    user: Uuid,
+    request: &Requested,
+) -> Result<String> {
+    let (now, email, display_name, username): (i64, String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint, email, display_name, username
+             FROM project_users WHERE project_id=$1 AND id=$2 AND disabled_at IS NULL",
+        )
+        .bind(project.id)
+        .bind(user)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Error::bad("invalid_grant"))?;
+    let expiry = now + signing_keys::TOKEN_LIFETIME;
+    let mut claims = json!({
+        "iss":project.origin()?,"sub":user,"aud":client,"iat":now,"exp":expiry,
+    });
+    if let Some(nonce) = &request.nonce {
+        claims["nonce"] = json!(nonce);
+    }
+    if request.oidc_scopes.iter().any(|scope| scope == "email") {
+        claims["email"] = json!(email);
+        claims["email_verified"] = json!(false);
+    }
+    if request.oidc_scopes.iter().any(|scope| scope == "profile") {
+        if let Some(username) = username {
+            claims["preferred_username"] = json!(username);
+        }
+        if let Some(display_name) = display_name {
+            claims["name"] = json!(display_name);
+        }
+    }
+    signing_keys::ActiveSigner::load(tx, project.id)
+        .await?
+        .issue(tx, app, project.id, "JWT", claims, expiry)
+        .await
 }
 
 struct AccessGrant<'a> {
@@ -733,6 +926,7 @@ impl AccessGrant<'_> {
         app: &App,
         project: &Project,
         renewal: Option<String>,
+        id_token: Option<String>,
     ) -> Result<Response> {
         let scope = self.scopes.join(" ");
         let (access, expires_in) = if self.resource.access_token_format == "jwt" {
@@ -743,6 +937,9 @@ impl AccessGrant<'_> {
         let mut response = json!({"token_type":"Bearer","expires_in":expires_in,"access_token":access,"scope":scope});
         if let Some(renewal) = renewal {
             response["refresh_token"] = json!(renewal);
+        }
+        if let Some(id_token) = id_token {
+            response["id_token"] = json!(id_token);
         }
         Ok((oidc::CREDENTIAL_RESPONSE_HEADERS, Json(response)).into_response())
     }

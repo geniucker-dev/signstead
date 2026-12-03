@@ -2260,6 +2260,20 @@ a.card-description {
   margin-bottom: var(--space-2);
 }
 
+.consent-disclosure-list {
+  list-style: none;
+  padding: 0;
+  margin-top: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.consent-disclosure-list li + li {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--brand-soft-border);
+}
+
 .portal-account > .card {
   border: 0;
   border-top: 1px solid var(--border-subtle);

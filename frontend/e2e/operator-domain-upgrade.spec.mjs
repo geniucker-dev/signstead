@@ -220,8 +220,14 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
     'website_grants','access_tokens','mcp_scopes','mcp_client_scopes','mcp_user_scopes',
     'mcp_grants','mcp_tokens','mcp_refresh_families','mcp_refresh_tokens',
   ];
-  const copy=table=>'INSERT INTO '+table+' SELECT * FROM fixture_current.'+
-    (table==='mcp_client_scopes'?'client_resource_scopes':table)+';';
+  const copy=table=>{
+    if (table==='mcp_refresh_families') {
+      const columns='project_id, grant_id, expires_at';
+      return `INSERT INTO ${table} (${columns}) SELECT ${columns} FROM fixture_current.${table};`;
+    }
+    return 'INSERT INTO '+table+' SELECT * FROM fixture_current.'+
+      (table==='mcp_client_scopes'?'client_resource_scopes':table)+';';
+  };
   sql(`BEGIN;
     CREATE TABLE _sqlx_migrations (LIKE fixture_current._sqlx_migrations INCLUDING ALL);
     INSERT INTO _sqlx_migrations SELECT * FROM fixture_current._sqlx_migrations WHERE version<=23;

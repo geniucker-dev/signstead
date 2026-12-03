@@ -405,6 +405,7 @@ async fn authorize(
             website.enabled,
             redirect_uri,
             fields,
+            query.as_deref(),
         )
         .await;
     }

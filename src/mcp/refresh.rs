@@ -12,12 +12,20 @@ async fn persist(
     Ok(next)
 }
 
-pub(super) async fn start(tx: &mut Tx<'_>, project: Uuid, grant: Uuid) -> Result<String> {
-    sqlx::query("INSERT INTO mcp_refresh_families (project_id,grant_id) VALUES ($1,$2)")
-        .bind(project)
-        .bind(grant)
-        .execute(&mut **tx)
-        .await?;
+pub(super) async fn start(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    grant: Uuid,
+    oidc_scopes: &[String],
+) -> Result<String> {
+    sqlx::query(
+        "INSERT INTO mcp_refresh_families (project_id,grant_id,oidc_scopes) VALUES ($1,$2,$3)",
+    )
+    .bind(project)
+    .bind(grant)
+    .bind(oidc_scopes)
+    .execute(&mut **tx)
+    .await?;
     persist(tx, project, grant, None).await
 }
 
@@ -26,6 +34,7 @@ struct Family {
     grant_id: Uuid,
     user_id: Uuid,
     scopes: Vec<String>,
+    oidc_scopes: Vec<String>,
 }
 
 pub(super) async fn rotate(
@@ -50,7 +59,7 @@ pub(super) async fn rotate(
     let proof = digest(supplied);
     let project_id = project.id;
     let family: Family = sqlx::query_as(
-        "SELECT f.grant_id,g.user_id,g.scopes
+        "SELECT f.grant_id,g.user_id,g.scopes,f.oidc_scopes
          FROM mcp_grants g JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
          WHERE g.project_id=$1 AND g.id=(
              SELECT grant_id FROM mcp_refresh_tokens WHERE project_id=$1 AND digest=$2)
@@ -104,8 +113,17 @@ pub(super) async fn rotate(
     }
     if let Some(raw) = &input.scope {
         let invalid_scope = || Error::bad("invalid_scope");
-        let mut operations = scope_tokens(raw).ok_or_else(invalid_scope)?;
-        operations.retain(|scope| *scope != "offline_access");
+        let tokens = scope_tokens(raw).ok_or_else(invalid_scope)?;
+        let (_, identity, operations) = partition_scopes(tokens);
+        if !identity.is_empty()
+            && (identity[0] != "openid"
+                || operations.is_empty()
+                || !identity
+                    .iter()
+                    .all(|scope| family.oidc_scopes.contains(scope)))
+        {
+            return Err(invalid_scope());
+        }
         if !operations.is_empty() {
             let requested = operation_scopes(operations).ok_or_else(invalid_scope)?;
             if !requested.iter().all(|scope| current.contains(scope)) {
@@ -129,7 +147,7 @@ pub(super) async fn rotate(
         resource,
         scopes: &current,
     }
-    .issue(&mut tx, app, project, Some(next))
+    .issue(&mut tx, app, project, Some(next), None)
     .await?;
     audit(
         &mut tx,
