@@ -76,8 +76,24 @@ jobs:
         run: |
           python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --validate-only
           printf 'exact_tag=%s\n' "${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Check edge branch
+        id: branch
+        if: github.ref == 'refs/heads/main'
+        run: |
+          if [[ "$GITHUB_REF" == 'refs/heads/main' ]]; then
+            printf 'edge=true\n' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/metadata-action@v5
+        id: metadata
+        with:
+          images: ${{ env.DOCKERHUB_IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=edge,enable=${{ steps.branch.outputs.edge == 'true' }}
+            type=raw,value=${{ steps.version.outputs.exact_tag }},priority=900,enable=${{ steps.version.outputs.exact_tag != '' }}
+            type=ref,event=pr
       - name: Check Docker Hub credentials
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.metadata.outputs.tags != ''
         env:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
@@ -86,27 +102,17 @@ jobs:
             exit 1
           fi
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.metadata.outputs.tags != ''
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'geniucker' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/metadata-action@v5
-        id: metadata
-        with:
-          images: ${{ env.DOCKERHUB_IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,enable=${{ github.ref_type == 'branch' }}
-            type=raw,value=${{ steps.version.outputs.exact_tag }},priority=900,enable=${{ steps.version.outputs.exact_tag != '' }}
-            type=ref,event=pr
       - uses: docker/build-push-action@v6
         id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && steps.metadata.outputs.tags != '' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha

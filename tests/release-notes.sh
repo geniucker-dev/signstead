@@ -155,6 +155,7 @@ STUB
 chmod +x gh docker
 
 python3 - "$root/.github/workflows/docker-publish.yml" <<'PY'
+import ast
 import json
 import os
 from pathlib import Path
@@ -185,13 +186,24 @@ assert release["concurrency"] == {
 }
 validate = verify["steps"][1]
 assert "--validate-only" in validate["run"]
-docker_policy = next(step for step in docker["steps"] if step.get("id") == "version")
+docker_steps = docker["steps"]
+docker_policy = next(step for step in docker_steps if step.get("id") == "version")
+branch_step = next(step for step in docker_steps if step.get("id") == "branch")
 release_policy = next(step for step in release["steps"] if step.get("id") == "version")
-build = next(step for step in docker["steps"] if step.get("uses", "").startswith("docker/build-push-action@"))
-metadata = next(step["with"] for step in docker["steps"] if step.get("id") == "metadata")
+build = next(step for step in docker_steps if step.get("uses", "").startswith("docker/build-push-action@"))
+metadata_step = next(step for step in docker_steps if step.get("id") == "metadata")
+cred_check = next(step for step in docker_steps if step.get("name") == "Check Docker Hub credentials")
+docker_login = next(step for step in docker_steps if step.get("uses") == "docker/login-action@v3")
+assert docker_steps[0]["uses"] == "actions/checkout@v4"
+assert docker_steps.index(docker_policy) < docker_steps.index(metadata_step)
+assert docker_steps.index(branch_step) < docker_steps.index(metadata_step)
+for step in (cred_check, docker_login, build):
+    assert docker_steps.index(metadata_step) < docker_steps.index(step)
+metadata = metadata_step["with"]
 checkout, refresh, _, login, promote, publish = release["steps"]
 assert metadata["flavor"] == "latest=false"
-assert "fetch-depth" not in docker["steps"][0].get("with", {})
+assert "type=sha" not in metadata["tags"], "Docker metadata must not generate per-commit SHA tags"
+assert "fetch-depth" not in docker_steps[0].get("with", {})
 assert checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0}
 assert docker["outputs"] == {
     "image_name": metadata["images"],
@@ -204,14 +216,40 @@ assert "${{" not in promote["run"]
 fixture = Path.cwd()
 
 
+class CaseInsensitiveComparisons(ast.NodeTransformer):
+    def visit_Compare(self, node):
+        self.generic_visit(node)
+        if all(isinstance(operator, (ast.Eq, ast.NotEq)) for operator in node.ops):
+            node.left = self.fold(node.left)
+            node.comparators = [self.fold(operand) for operand in node.comparators]
+        return node
+
+    @staticmethod
+    def fold(operand):
+        return ast.Call(func=ast.Name(id="fold_case", ctx=ast.Load()), args=[operand], keywords=[])
+
+
+def fold_case(value):
+    return value.casefold() if isinstance(value, str) else value
+
+
 def evaluate(expression, context):
     expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
     expression = re.sub(
-        r"(github\.[a-z_]+|steps\.version\.outputs\.[a-z_]+|needs\.docker\.outputs\.[a-z_]+)",
+        r"(github\.[a-z_]+|steps\.(?:version|branch|metadata)\.outputs\.[a-z_]+|needs\.docker\.outputs\.[a-z_]+)",
         lambda match: repr(context.get(match[0], "")),
         expression.replace("&&", " and ").replace("||", " or "),
     )
-    return eval(expression, {"__builtins__": {}}, {"startsWith": str.startswith})
+    tree = CaseInsensitiveComparisons().visit(ast.parse(expression, mode="eval"))
+    return eval(compile(ast.fix_missing_locations(tree), "<workflow expression>", "eval"), {"__builtins__": {}}, {
+        "fold_case": fold_case,
+        "startsWith": lambda value, prefix: value.casefold().startswith(prefix.casefold()),
+    })
+
+
+assert evaluate("'Main' == 'main'", {}) is True
+assert evaluate("'Main' != 'main'", {}) is False
+assert evaluate("startsWith('refs/tags/V1.2.3', 'refs/tags/v')", {}) is True
 
 
 def step_env(tag, cwd=fixture):
@@ -243,8 +281,6 @@ def image_tags(context):
         if fields["type"] == "raw":
             value = fields["value"]
             tags.append(evaluate(value, context) if value.startswith("${{") else value)
-        elif fields["type"] == "sha":
-            tags.append("sha")
         elif fields["type"] == "ref" and fields["event"] == "pr":
             if context["github.event_name"] == "pull_request":
                 tags.append("pr")
@@ -255,25 +291,38 @@ for event, ref, ref_type, expect_tag, expect_push, expect_release in (
     ("push", "refs/heads/main", "branch", False, True, False),
     ("push", "refs/tags/v0.1.0", "tag", True, True, True),
     ("workflow_dispatch", "refs/heads/main", "branch", False, True, False),
+    ("workflow_dispatch", "refs/heads/Main", "branch", False, False, False),
     ("workflow_dispatch", "refs/tags/v0.1.0", "tag", True, True, True),
-    ("workflow_dispatch", "refs/tags/other", "tag", False, True, False),
+    ("workflow_dispatch", "refs/tags/other", "tag", False, False, False),
+    ("workflow_dispatch", "refs/heads/feature", "branch", False, False, False),
     ("pull_request", "refs/pull/42/merge", "branch", False, False, False),
 ):
     context = {"github.event_name": event, "github.ref": ref, "github.ref_type": ref_type}
     assert bool(evaluate(validate["if"], context)) == expect_tag
     assert bool(evaluate(docker_policy["if"], context)) == expect_tag
-    assert bool(evaluate(build["with"]["push"], context)) == expect_push
     assert bool(evaluate(release["if"], context)) == expect_release
     if expect_tag:
         outputs = policy(docker_policy, step_env(ref.rsplit("/", 1)[1]))
         context.update({f"steps.version.outputs.{key}": value for key, value in outputs.items()})
-        assert image_tags(context) == ["0.1.0"]
+    if evaluate(branch_step["if"], context):
+        outputs = policy(branch_step, dict(step_env(ref.rsplit("/", 1)[1]), GITHUB_REF=ref))
+        context.update({f"steps.branch.outputs.{key}": value for key, value in outputs.items()})
+
+    tags = image_tags(context)
+    context["steps.metadata.outputs.tags"] = "\n".join(tags)
+    for expression in (cred_check["if"], docker_login["if"], build["with"]["push"]):
+        assert bool(evaluate(expression, context)) == expect_push, (event, ref, expression)
+    if expect_push:
+        assert tags, (event, ref)
+
+    if expect_tag:
+        assert tags == ["0.1.0"]
     elif ref == "refs/heads/main":
-        assert image_tags(context) == ["edge", "sha"]
+        assert tags == ["edge"]
     elif event == "pull_request":
-        assert "pr" in image_tags(context) and "latest" not in image_tags(context)
+        assert "pr" in tags and "latest" not in tags
     else:
-        assert not image_tags(context)
+        assert not tags
 
 rejected = subprocess.run(
     ["bash", "-e", "-c", validate["run"]],
