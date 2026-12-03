@@ -34,7 +34,7 @@ pub(crate) async fn configuration(
             'oidc_enabled',c.oidc_enabled,'dynamic',c.dynamic,'launch_url',c.launch_url,'login_uri',c.launch_url,
             'client_type',c.client_type,'token_auth_method',c.token_auth_method,'consent_mode',c.consent_mode,
             'allow_no_pkce',c.allow_no_pkce,
-            'secret_revision',CASE WHEN c.secret_digest IS NOT NULL THEN COALESCE(c.secret_revision,c.id) END,
+            'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
             'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
             'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris)
          FROM oauth_clients c CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
@@ -238,11 +238,15 @@ async fn create(
     Extension(row): Extension<Project>,
     Json(input): Json<Create>,
 ) -> Result<Json<Value>> {
-    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
     let native = matches!(input.client_type, ClientType::NativePublic);
-    if !native {
+    let (mut tx, actor, version) = if native {
+        let (tx, actor) = project_admin::write(&app, &headers, &row).await?;
+        (tx, actor, None)
+    } else {
+        let (tx, actor, version) = project_admin::write_with_kek(&app, &headers, &row).await?;
         actor.require_delivery(&headers)?;
-    }
+        (tx, actor, Some(version))
+    };
     let id = Uuid::new_v4();
     let revision = Uuid::new_v4();
     let method = input.token_auth_method.as_deref().unwrap_or(if native {
@@ -257,11 +261,22 @@ async fn create(
     if !oidc && input.resource_grants.is_empty() {
         return Err(Error::bad("invalid_application"));
     }
-    let secret = (!native).then(security::token);
+    let secret = version
+        .map(|version| {
+            security::SealedSecret::generate(
+                app.0.keys.key(version)?,
+                version,
+                security::SecretPurpose::OAuthClient,
+                row.id,
+                id,
+            )
+        })
+        .transpose()?;
+    let secret_revision = secret.as_ref().map(|secret| secret.revision);
     sqlx::query(
         "INSERT INTO oauth_clients (project_id,id,name,enabled,revision,oidc_enabled,launch_url,
-        client_type,token_auth_method,consent_mode,allow_no_pkce,secret_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        client_type,token_auth_method,consent_mode,allow_no_pkce,secret_digest,secret_revision,secret_kek_version,secret_envelope)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
     )
     .bind(row.id)
     .bind(id)
@@ -278,7 +293,10 @@ async fn create(
     .bind(method)
     .bind(consent)
     .bind(input.allow_no_pkce)
-    .bind(secret.as_deref().map(security::digest))
+    .bind(secret.as_ref().map(|secret| secret.digest.as_slice()))
+    .bind(secret_revision)
+    .bind(version)
+    .bind(secret.as_ref().map(|secret| secret.envelope.as_slice()))
     .execute(&mut *tx)
     .await?;
     redirect_uris::replace(&mut tx, &app, &row, id, native, &input.redirect_uris).await?;
@@ -304,10 +322,9 @@ async fn create(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(
-        json!({"id":id,"revision":revision,"credential_id":id,"secret":secret,
-        "kind":kind,"token_endpoint_auth_method":method}),
-    ))
+    Ok(Json(json!({"id":id,"revision":revision,"credential_id":id,
+        "secret_revision":secret_revision,"secret_retrievable":secret_revision.is_some(),
+        "kind":kind,"token_endpoint_auth_method":method})))
 }
 
 #[derive(sqlx::FromRow)]

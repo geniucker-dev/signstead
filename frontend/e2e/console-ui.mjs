@@ -123,19 +123,56 @@ export async function checkedRequest(page,path,body) {
   return result.body;
 }
 
+export async function ensureCardExpanded(card, name) {
+  const trigger=name ? card.getByRole('heading',{name,exact:true}).getByRole('button',{name,exact:true}) : card.locator('.card-collapse-trigger');
+  await expect(trigger).toBeVisible();
+  if (await trigger.getAttribute('aria-expanded')==='false') await trigger.click();
+  await expect(trigger).toHaveAttribute('aria-expanded','true');
+}
+
+export async function revealCardSecret(card,label) {
+  await card.page().bringToFront();
+  const field=card.getByRole('textbox',{name:label,exact:true});
+  const show=card.getByRole('button',{name:'Show',exact:true});
+  await expect(field).toBeVisible();
+  if (await show.isVisible()) await show.click();
+  await expect(field).toHaveValue(/^[A-Za-z0-9_-]{43}$/);
+  const secret=await field.inputValue();
+  await card.getByRole('button',{name:'Hide',exact:true}).click();
+  return secret;
+}
+
+export async function revealSecret(page,kind,row) {
+  const response=await apiRequest(page,projectAdminApi+'/secrets/reveal',{
+    id:row.id,kind,revision:row.secret_revision,
+  });
+  expect(response.status,response.body?.error).toBe(200);
+  expect(response.cache).toBe('no-store');
+  return response.body.secret;
+}
+
+async function createRegistration(page,path,body) {
+  const created=await checkedRequest(page,projectAdminApi+path,body);
+  expect(created).not.toHaveProperty('secret');
+  if (!created.secret_retrievable) return created;
+  expect(created.secret_revision).toMatch(/^[0-9a-f-]{36}$/);
+  expect(created.secret_revision).not.toBe(created.id);
+  return {...created,secret:await revealSecret(page,created.kind,created)};
+}
+
 export async function createWebsite(page,{redirect_uri,login_uri,trusted,...fields}) {
-  return checkedRequest(page,projectAdminApi+'/applications',{
+  return createRegistration(page,'/applications',{
     oidc_enabled:true,redirect_uris:[redirect_uri],launch_url:login_uri,
     consent_mode:trusted?'implicit':'explicit',...fields,
   });
 }
 
 export async function createResource(page,fields) {
-  return checkedRequest(page,projectAdminApi+'/resources',fields);
+  return createRegistration(page,'/resources',fields);
 }
 
 export async function createMcpClient(page,resource,{redirect_uri,scopes,allow_offline,...fields}) {
-  return checkedRequest(page,projectAdminApi+'/applications',{
+  return createRegistration(page,'/applications',{
     oidc_enabled:false,redirect_uris:[redirect_uri],
     resource_grants:[{resource_id:resource.id,scopes,allow_offline}],...fields,
   });

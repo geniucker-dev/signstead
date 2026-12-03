@@ -118,9 +118,9 @@ test('runtime recovery clears pending domain proofs and keeps domain ownership r
   await page.getByRole('button',{name:'Claim instance & create administrator'}).click();
   await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
 
-  sql(`INSERT INTO api_resources (project_id,id,name,uri,revision,secret_digest)
+  sql(`INSERT INTO api_resources (project_id,id,name,uri,revision,secret_revision,secret_digest)
        SELECT id,gen_random_uuid(),'Protected API for ' || name,'https://api.example.test/' || name,
-              gen_random_uuid(),decode(repeat('00',32),'hex') FROM projects WHERE name IN ('paused','retired')`);
+              gen_random_uuid(),gen_random_uuid(),decode(repeat('00',32),'hex') FROM projects WHERE name IN ('paused','retired')`);
   for(const name of ['paused','retired']){
     await openInstanceProject(page,name);
     const notificationList=page.locator('.surface-inset')

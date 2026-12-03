@@ -1,8 +1,8 @@
 import { useI18n } from './i18n/context';
 import { useState, type ReactNode } from 'react';
-import { SecretRotation, type SecretChange } from './secret_rotation';
+import { SecretField, SecretRotation, type RevealSecret, type SecretChange } from './secret_rotation';
 import { CopyValueField, Form, Icon, SelectField, StatusBadge } from './shared';
-import { ApplicationHeader, type ApplicationScope, type ApplicationWrite, type Resource, type ResourceSource } from './applications';
+import { ApplicationHeader, CardSection, type ApplicationScope, type ApplicationWrite, type Resource, type ResourceSource } from './applications';
 
 type PermissionMember = { id: string; email: string; disabled: boolean };
 type PermissionGroup = { id: string; name: string };
@@ -74,7 +74,7 @@ function ScopeChecklist({ scopes, selected, onChange }: {
   </fieldset>;
 }
 
-function ResourceEndpoints({ resource, issuer }: { resource: Resource; issuer: string }) {
+function ResourceEndpoints({ resource, issuer, secretSlot }: { resource: Resource; issuer: string; secretSlot?: ReactNode }) {
   const { t } = useI18n();
   const jwt = resource.access_token_format === 'jwt';
 
@@ -84,12 +84,13 @@ function ResourceEndpoints({ resource, issuer }: { resource: Resource; issuer: s
       {jwt
         ? <CopyValueField label={t('jwksURL')} value={issuer + '/oauth/jwks'} />
         : <CopyValueField label={t('resourceID')} value={resource.id} />}
-      <CopyValueField label={t('issuerURL')} value={issuer} />
+      {secretSlot}
       {resource.allow_dynamic_registration &&
         <CopyValueField label={t('registrationEndpoint')} value={issuer + '/oauth/register'} />}
       <details className="disclosure">
-        <summary><span>{t(jwt ? 'protocolEndpoints' : 'protocolDiscovery')}</span><Icon name="chevron-down" size={16} /></summary>
+        <summary><span>{t('protocolEndpoints')}</span><Icon name="chevron-down" size={16} /></summary>
         <div className="disclosure-body">
+          <CopyValueField label={t('issuerURL')} value={issuer} />
           <CopyValueField label={t('oauthMetadataURL')} value={issuer + '/.well-known/oauth-authorization-server'} />
           {jwt && <CopyValueField label={t('resourceID')} value={resource.id} />}
         </div>
@@ -99,7 +100,7 @@ function ResourceEndpoints({ resource, issuer }: { resource: Resource; issuer: s
 }
 
 export function ResourceCard({
-  resource, issuer, memberById, groupById, active, actions, addClient, editClient, change, changeSecret,
+  resource, issuer, memberById, groupById, active, actions, lifecycle, expanded, onToggle, addClient, editClient, toggleClient, deleteClient, change, changeSecret, reveal, sessionKey,
 }: {
   resource: Resource;
   issuer: string;
@@ -107,12 +108,19 @@ export function ResourceCard({
   groupById: ReadonlyMap<string, PermissionGroup>;
   active: boolean;
   actions: ReactNode;
+  lifecycle: ReactNode;
+  expanded: boolean;
+  onToggle: () => void;
+  toggleClient: (id: string) => Promise<void>;
+  deleteClient: (id: string) => void;
+  reveal: RevealSecret;
+  sessionKey: string;
   addClient: () => void;
   editClient: (id: string) => void;
   change: ApplicationWrite;
   changeSecret: (name: string, body: SecretChange) => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { t, formatPlural } = useI18n();
   const { clients, sources, connections } = resource;
   const [editor, setEditor] = useState<PermissionEditor | null>(null);
   const groupedSources = groupPermissionSources(sources, resource.scopes, memberById, groupById);
@@ -136,17 +144,31 @@ export function ResourceCard({
   }
 
   const endpoint = `/resources/${resource.id}`;
+  const cardId = 'resource-' + resource.id;
   return (
-    <section className="card" id={'resource-' + resource.id} tabIndex={-1} aria-label={resource.name}>
-      <ApplicationHeader name={resource.name} enabled={resource.enabled} badge={t('apiResource')} launchUrl={resource.launch_url || undefined} actions={actions}
+    <section className={`card card-collapsible${expanded ? ' is-expanded' : ''}`} id={cardId} tabIndex={-1} aria-label={resource.name}>
+      <ApplicationHeader name={resource.name} enabled={resource.enabled} cardId={cardId} expanded={expanded}
+        onToggle={() => { setEditor(null); onToggle(); }} copyLabel={t('copyURI')} copyValue={resource.uri} actions={actions}
         meta={<>
           <span>{t(resource.access_token_format === 'jwt' ? 'jwtTokenBadge' : 'opaqueTokenBadge')}</span>
           {resource.allow_dynamic_registration && <span>{t('dynamicRegistrationBadge')}</span>}
           {resource.allow_dynamic_offline && <span>{t('dynamicOfflineBadge')}</span>}
           {resource.jwt_include_email && <span>{t('jwtEmailClaimBadge')}</span>}
+          <span>{formatPlural(resource.scopes.length, { one: 'summaryScopesOne', other: 'summaryScopesOther' })}</span>
+          <span>{formatPlural(clients.length, { one: 'summaryClientsOne', other: 'summaryClientsOther' })}</span>
+          <span>{formatPlural(new Set(connections.map(connection => connection.user_id)).size,
+            { one: 'summaryConnectedMembersOne', other: 'summaryConnectedMembersOther' })}</span>
+          {resource.previous_secret_expires_at && <span className="meta-warning">{t('rotationActiveSummary')}</span>}
         </>} />
-      <div className="card-body">
-        <ResourceEndpoints resource={resource} issuer={issuer} />
+      <div className="card-body" id={cardId + '-body'} hidden={!expanded}>
+        {expanded && <>
+        <CardSection title={t('credentialsAndEndpoints')} caption={t('resourceEndpointsCaption')}>
+          <ResourceEndpoints resource={resource} issuer={issuer} secretSlot={resource.access_token_format === 'opaque' &&
+            <SecretField object={resource} label={t('resourceSecret')} kind="mcp-resource" active={active}
+              reveal={reveal} sessionKey={sessionKey} />} />
+          {resource.launch_url && <a className="mono card-description" href={resource.launch_url} target="_blank" rel="noreferrer">
+            {resource.launch_url}
+          </a>}
       {/* Defined Scopes */}
       <div>
         <h3 style={{ fontSize: 'var(--text-body)', color: 'var(--ink-muted)', marginBottom: '0.5rem' }}>
@@ -169,7 +191,8 @@ export function ResourceCard({
         change={changeSecret}
       />}
 
-      {/* 2-Column Permission Sources + Active Member Connections */}
+        </CardSection>
+        <CardSection title={t('memberAndGroupPermissions')} caption={t('memberAndGroupPermissionsCaption')}>
       <div className="form-grid-2">
         <div className="surface-inset">
           <div className="permission-panel-header">
@@ -286,16 +309,16 @@ export function ResourceCard({
         </div>
       </div>
 
-        <div className="form-stack">
-          <div className="item-row">
-            <h3>{t('authorizedApplications')}</h3>
+        </CardSection>
+        <CardSection title={t('authorizedClientsAndConnectors')} caption={t('authorizedClientsAndConnectorsCaption')}>
+          <div>
             {active && <button type="button" className="btn btn-secondary btn-sm" onClick={addClient}>
               <Icon name="plus" size={15} /> {t('addClientForResource')}
             </button>}
           </div>
           {clients.length === 0 && <p className="field-help">{t('noClientsRegistered')}</p>}
           {clients.map(client => (
-            <div className="surface-inset" key={client.id}>
+            <div className="surface-inset resource-client-row" key={client.id}>
               <div className="item-row-title">
                 <h4>{client.name}</h4>
                 <StatusBadge tone={client.enabled ? 'success' : 'neutral'}>
@@ -308,15 +331,26 @@ export function ResourceCard({
                 {client.allow_offline && <span>{t('offlineAllowed')}</span>}
               </div>
               <div className="tag-list">{client.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
-              {active && (
+              {active && <div className="btn-group">
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => editClient(client.id)}>
-                  {t('editApplication')}
+                  {t('edit')}
                 </button>
-              )}
+                {client.dynamic && <>
+                  <Form size="sm" variant={client.enabled ? 'ghost-danger' : 'secondary'} className="form-inline-action"
+                    submit={t(client.enabled ? 'disable' : 'enable')}
+                    submitLabel={t(client.enabled ? 'disableConnectorForProject' : 'enableConnectorForProject', { name: client.name })}
+                    action={() => toggleClient(client.id)} />
+                  <button type="button" className="btn btn-ghost-danger btn-sm" onClick={() => deleteClient(client.id)}>
+                    {t('delete')}
+                  </button>
+                </>}
+              </div>}
             </div>
           ))}
-        </div>
+        </CardSection>
+        </>}
       </div>
+      {expanded && lifecycle}
     </section>
   );
 }

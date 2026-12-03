@@ -25,19 +25,21 @@ async function publish(name,value) {
   })).status).toBe(200);
 }
 
-async function clientFields(page, name) {
-  await page.locator('.page-header, .empty-state').getByRole('button',{name:'Add application',exact:true}).click();
-  await page.getByLabel('Application name').fill(name);
-  await page.getByLabel('Redirect URI 1',{exact:true}).fill(rp+'/auth/callback');
-  await page.getByLabel('Launch URL (optional)').fill(rp+'/auth/login?project=external');
+async function inviteFields(page, email) {
+  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Members & invites',exact:true}).click();
+  await page.getByRole('button',{name:'Invite members',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Invite members',exact:true});
+  await dialog.getByLabel('Member email addresses',{exact:true}).fill(email);
+  return dialog.getByRole('button',{name:'Generate invitation links',exact:true});
 }
 
-async function openClientDelivery(page, name, holdConsoleResponse) {
-  await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+async function openInvitationDelivery(page, email, holdConsoleResponse) {
+  await page.bringToFront();
+  const send=await inviteFields(page,email);
   const response=await holdConsoleResponse(page,'','GET',true);
-  await clientFields(page,name);
-  await page.getByRole('dialog',{name:'Add application',exact:true}).getByRole('button',{name:'Add application',exact:true}).click();
-  await expect(page.getByRole('dialog').getByLabel('Client secret')).toBeVisible();
+  await send.click();
+  await expect(page.getByRole('dialog',{name:'Member invitation',exact:true})
+    .getByLabel('Invitation link',{exact:true})).toBeVisible();
   await response.seen;
   return response.release;
 }
@@ -346,11 +348,10 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
 
   expect((await fixtureFetch(rp+'/fixture/restart',{method:'POST',headers})).status).toBe(200);
   await projectAdmin.bringToFront();
-  await projectAdmin.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
-  const latePost=await holdConsoleCall(projectAdmin,projectAdminApi+'/applications','POST');
-  const neverDelivered=await observeCredential(projectAdmin,'Client secret');
-  await clientFields(projectAdmin,'Late pause delivery');
-  await projectAdmin.getByRole('dialog',{name:'Add application',exact:true}).getByRole('button',{name:'Add application',exact:true}).click();
+  const sendLate=await inviteFields(projectAdmin,'late-pause@example.test');
+  const latePost=await holdConsoleCall(projectAdmin,projectAdminApi+'/invite','POST');
+  const neverDelivered=await observeCredential(projectAdmin,'Invitation link');
+  await sendLate.click();
   expect((await latePost.captured).status).toBe(200);
   await expect(projectAdmin.getByRole('button',{name:'Discard delivery'})).toBeVisible();
   try {
@@ -360,7 +361,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   } finally {
     await latePost.release();
   }
-  await expect(projectAdmin.getByLabel('Client secret')).toHaveCount(0);
+  await expect(projectAdmin.getByLabel('Invitation link')).toHaveCount(0);
   await neverDelivered();
   await expect(page.getByText('Applications and API resources to notify',{exact:true})).toBeVisible();
   expect((await fixtureFetch(external+discovery)).status).toBe(404);
@@ -399,7 +400,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   await member.context().close();
 
   await loginProjectAdmin(projectAdmin,external,adminEmail,password);
-  const releaseRetire=await openClientDelivery(projectAdmin,'Concurrent retire delivery',holdConsoleResponse);
+  const releaseRetire=await openInvitationDelivery(projectAdmin,'concurrent-retire@example.test',holdConsoleResponse);
   try {
     await page.getByLabel('Confirm this change').check();
     await page.getByRole('button',{name:'Permanently retire project'}).click();
@@ -408,7 +409,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
     await releaseRetire();
   }
   await simulatedFocus(projectAdmin);
-  await expect(projectAdmin.getByLabel('Client secret')).toHaveCount(0);
+  await expect(projectAdmin.getByLabel('Invitation link')).toHaveCount(0);
   await projectAdmin.context().close();
   expect((await reserve(page,rival,host)).status).toBe(409);
   expect((await fixtureFetch(external+discovery)).status).toBe(404);

@@ -1034,14 +1034,16 @@ async fn upgrade_and_application_protocol() {
         .is_err()
     );
     assert_eq!(eligible_scopes().await.unwrap(), eligible_before);
+    let keys = kek::Keyring::test_only(key);
+    let passkey_decoy_key = kek::initialize(&db, &keys).await.unwrap();
     let app = App(Arc::new(Config {
         db: db.clone(),
         rates: Mutex::default(),
         admin: ADMIN.into(),
         reserved: HashSet::from([LOGIN.into(), "reserved.example.org".into()]),
         domain_dns: None,
-        keys: kek::Keyring::test_only(key),
-        passkey_decoy_key: zeroize::Zeroizing::new([0; 32]),
+        keys,
+        passkey_decoy_key,
         dummy_hash: String::new(),
         password_slots: tokio::sync::Semaphore::new(1),
         key_slots: tokio::sync::Semaphore::new(1),
@@ -1351,7 +1353,7 @@ async fn upgrade_and_application_protocol() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(created["secret"], Value::Null);
+    assert!(created.get("secret").is_none());
     let site = format!("{apps}/{}", created["id"].as_str().unwrap());
     let client = created["credential_id"].as_str().unwrap();
     let result = manager
@@ -1828,7 +1830,7 @@ async fn upgrade_and_application_protocol() {
         "oidc_enabled":false,"name":"CLI","client_type":"native_public","redirect_uris":["http://[::1]/callback"],
         "resource_grants":[{"resource_id":resource,"allow_offline":true,"scopes":["docs:read","docs:write"]}]
     }), "").await, StatusCode::OK).await;
-    assert_eq!(tool["secret"], Value::Null);
+    assert!(tool.get("secret").is_none());
     let client = tool["id"].as_str().unwrap();
     let client_path = format!("{apps}/{client}");
     let callback = "http://[::1]:31372/callback";
@@ -2074,15 +2076,20 @@ async fn upgrade_and_application_protocol() {
 
 const TEST_KEK: [u8; 32] = [19; 32];
 
-fn oauth_test_app(db: &PgPool) -> App {
+async fn oauth_test_app(db: &PgPool) -> App {
+    oauth_test_app_with_keys(db, kek::Keyring::test_only(TEST_KEK)).await
+}
+
+async fn oauth_test_app_with_keys(db: &PgPool, keys: kek::Keyring) -> App {
+    let passkey_decoy_key = kek::initialize(db, &keys).await.unwrap();
     App(Arc::new(Config {
         db: db.clone(),
         rates: Mutex::default(),
         admin: ADMIN.into(),
         reserved: HashSet::from([LOGIN.into()]),
         domain_dns: None,
-        keys: kek::Keyring::test_only(TEST_KEK),
-        passkey_decoy_key: zeroize::Zeroizing::new([0; 32]),
+        keys,
+        passkey_decoy_key,
         dummy_hash: String::new(),
         password_slots: tokio::sync::Semaphore::new(1),
         key_slots: tokio::sync::Semaphore::new(1),
@@ -2098,6 +2105,12 @@ async fn oauth_test_project_with_ui(
     db: &PgPool,
     ui: Option<&std::path::Path>,
 ) -> (Browser, Uuid, Uuid) {
+    let (project, member, proof, session) = seed_oauth_test_project(db).await;
+    let app = oauth_test_app(db).await;
+    (oauth_test_browser(app, proof, session, ui), project, member)
+}
+
+async fn seed_oauth_test_project(db: &PgPool) -> (Uuid, Uuid, String, Uuid) {
     let project = Uuid::new_v4();
     let member = Uuid::new_v4();
     let proof = security::token();
@@ -2131,7 +2144,15 @@ async fn oauth_test_project_with_ui(
     .fetch_one(db)
     .await
     .unwrap();
-    let app = oauth_test_app(db);
+    (project, member, proof, session)
+}
+
+fn oauth_test_browser(
+    app: App,
+    proof: String,
+    session: Uuid,
+    ui: Option<&std::path::Path>,
+) -> Browser {
     let mut router = project::router()
         .merge(project_admin::router())
         .merge(passkeys::router("/api/project"))
@@ -2140,7 +2161,7 @@ async fn oauth_test_project_with_ui(
     if let Some(ui) = ui {
         router = static_files_in(router, ui, "auth", &["/login"]);
     }
-    let browser = Browser {
+    Browser {
         router: router
             .route_layer(middleware::from_fn_with_state(
                 app.clone(),
@@ -2152,8 +2173,7 @@ async fn oauth_test_project_with_ui(
         session: format!("{}={proof}", project::COOKIE),
         csrf: security::token(),
         delivery_session: Some(session),
-    };
-    (browser, project, member)
+    }
 }
 
 fn unattested_registration(options: &Value, id: Uuid, aaguid: Uuid, transports: &[&str]) -> Value {
@@ -2373,7 +2393,7 @@ async fn shared_client_keeps_resource_permissions_and_credentials_isolated() {
         "redirect_uris":[WEBSITE_URI],"resource_grants":[grant(&a,true),grant(&b,true)]
     }), "").await, StatusCode::OK).await;
     let client_id = client["id"].as_str().unwrap();
-    let client_secret = client["secret"].as_str().unwrap();
+    let client_secret = &reveal_written_secret(&browser, &client, "mcp-client").await;
     assert_eq!(client["id"], client["credential_id"]);
     assert_eq!(client["token_endpoint_auth_method"], "client_secret_post");
     let application = format!("{applications}/{client_id}");
@@ -2441,7 +2461,7 @@ async fn shared_client_keeps_resource_permissions_and_credentials_isolated() {
                 .basic_form(
                     "/oauth/introspect",
                     resource["id"].as_str().unwrap().parse().unwrap(),
-                    resource["secret"].as_str().unwrap(),
+                    &reveal_written_secret(&browser, resource, "mcp-resource").await,
                     &[("token", tokens["access_token"].as_str().unwrap())],
                 )
                 .await,
@@ -2552,7 +2572,7 @@ async fn shared_client_keeps_resource_permissions_and_credentials_isolated() {
             let serialized = event.to_string();
             for private_value in [
                 client_secret,
-                b["secret"].as_str().unwrap(),
+                &reveal_written_secret(&browser, &b, "mcp-resource").await,
                 renewal_b,
                 B,
                 "data.read",
@@ -2799,7 +2819,7 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
         "redirect_uris":[WEBSITE_URI],"resource_grants":[grant(&a),grant(&b)]
     }), StatusCode::OK).await;
     let id = client["id"].as_str().unwrap();
-    let secret = client["secret"].as_str().unwrap();
+    let secret = &reveal_written_secret(&browser, &client, "website").await;
     status(
         &browser
             .json(
@@ -2915,7 +2935,7 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
                 .basic_form(
                     "/oauth/introspect",
                     resource["id"].as_str().unwrap().parse().unwrap(),
-                    resource["secret"].as_str().unwrap(),
+                    &reveal_written_secret(&browser, resource, "mcp-resource").await,
                     &[("token", tokens["access_token"].as_str().unwrap())],
                 )
                 .await,
@@ -3012,6 +3032,30 @@ async fn project_session(browser: &Browser, response: Response) -> Browser {
     authenticated.delivery_session =
         Some(Uuid::parse_str(account["current_session_id"].as_str().unwrap()).unwrap());
     authenticated
+}
+
+const REVEAL_SECRET: &str = "/api/project/admin/secrets/reveal";
+const CHANGE_SECRET: &str = "/api/project/admin/secrets";
+
+async fn reveal_written_secret(browser: &Browser, write: &Value, kind: &str) -> String {
+    assert!(write.get("secret").is_none());
+    assert_eq!(write["secret_retrievable"], true);
+    let response = browser
+        .json(
+            Method::POST,
+            REVEAL_SECRET,
+            json!({
+                "id":write["id"],"revision":write["secret_revision"],"kind":kind
+            }),
+            "",
+        )
+        .await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+    json(response, StatusCode::OK).await["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 async fn post_json(browser: &Browser, path: &str, body: Value, expected: StatusCode) -> Value {
@@ -3944,6 +3988,7 @@ async fn oidc_codes_exchange_concurrently_under_a_signing_expiry_lease() {
         let path = authorization_path(client_id, WEBSITE_URI, &verifier, "none", "openid", None);
         param(&location(&browser.get(&path, "").await), "code")
     };
+    let client_secret = reveal_written_secret(&browser, &client, "website").await;
     let exchange = async |code: &str| {
         browser
             .form(
@@ -3951,7 +3996,7 @@ async fn oidc_codes_exchange_concurrently_under_a_signing_expiry_lease() {
                 &[
                     ("grant_type", "authorization_code"),
                     ("client_id", client_id),
-                    ("client_secret", client["secret"].as_str().unwrap()),
+                    ("client_secret", &client_secret),
                     ("redirect_uri", WEBSITE_URI),
                     ("code_verifier", &verifier),
                     ("code", code),
@@ -4090,13 +4135,14 @@ async fn mcp_refresh_serializes_replay_per_family_and_leaves_other_requests_free
             )
             .await
     };
+    let resource_secret = reveal_written_secret(&browser, &resource, "mcp-resource").await;
     let inspect = async |tokens: &Value| {
         json(
             browser
                 .basic_form(
                     "/oauth/introspect",
                     resource_id,
-                    resource["secret"].as_str().unwrap(),
+                    &resource_secret,
                     &[("token", tokens["access_token"].as_str().unwrap())],
                 )
                 .await,
@@ -4203,7 +4249,7 @@ async fn session_activity_is_throttled_and_prune_preserves_live_sessions() {
     .fetch_one(&db)
     .await
     .unwrap();
-    let app = oauth_test_app(&db);
+    let app = oauth_test_app(&db).await;
     let instance = Browser {
         router: console::router()
             .route_layer(middleware::from_fn_with_state(
@@ -4973,7 +5019,7 @@ async fn connector_registration_authorization_and_identity_tokens() {
                 .basic_form(
                     "/oauth/introspect",
                     opaque["id"].as_str().unwrap().parse().unwrap(),
-                    opaque["secret"].as_str().unwrap(),
+                    &reveal_written_secret(&browser, &opaque, "mcp-resource").await,
                     &[("token", token.as_str().unwrap())],
                 )
                 .await,
@@ -5612,7 +5658,11 @@ async fn dynamic_registration_policy_and_cleanup() {
         "scopes":[{"scope":"docs:read","description":"Read docs"},{"scope":"docs:write","description":"Edit docs"}],
         "allow_dynamic_registration":true,"allow_dynamic_offline":true
     }), StatusCode::OK).await;
-    assert!(a["secret"].is_string());
+    assert!(
+        !reveal_written_secret(&browser, &a, "mcp-resource")
+            .await
+            .is_empty()
+    );
     let resource_id = a["id"].as_str().unwrap();
     let path = format!("{resources}/{resource_id}");
     let malformed_scopes = [
@@ -6593,4 +6643,619 @@ mod mcp_access_batch {
         }
         drop_test_schema(control, db, schema).await;
     }
+}
+
+#[tokio::test]
+async fn migration_0030_repairs_secret_revisions_and_legacy_secrets_can_be_rotated() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    migrate_through(&db, 29).await;
+    let (project, _, proof, session) = seed_oauth_test_project(&db).await;
+    let saved = Uuid::new_v4();
+    let legacy = Uuid::new_v4();
+    let native = Uuid::new_v4();
+    let resource = Uuid::new_v4();
+    let revision = Uuid::new_v4();
+    let digest = security::digest("legacy-secret");
+
+    sqlx::query(
+        "INSERT INTO oauth_clients (project_id,id,name,client_type,token_auth_method,
+         secret_digest,secret_revision,revision,oidc_enabled)
+         VALUES ($1,$2,'Preserved','confidential_web','client_secret_basic',$6,$5,gen_random_uuid(),true),
+                ($1,$3,'Fallback','confidential_web','client_secret_basic',$6,NULL,gen_random_uuid(),true),
+                ($1,$4,'Native','native_public','none',NULL,$5,gen_random_uuid(),true)",
+    )
+    .bind(project)
+    .bind(saved)
+    .bind(legacy)
+    .bind(native)
+    .bind(revision)
+    .bind(&digest)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO api_resources (project_id,id,name,uri,revision,secret_digest)
+         VALUES ($1,$2,'Legacy resource',$3,gen_random_uuid(),$4)",
+    )
+    .bind(project)
+    .bind(resource)
+    .bind(MCP_URI)
+    .bind(&digest)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    MIGRATOR.run(&db).await.unwrap();
+    let browser = oauth_test_browser(oauth_test_app(&db).await, proof, session, None);
+
+    for (table, id, expected) in [
+        ("oauth_clients", saved, Some(revision)),
+        ("oauth_clients", legacy, Some(legacy)),
+        ("oauth_clients", native, None),
+        ("api_resources", resource, Some(resource)),
+    ] {
+        let (actual, sealed): (Option<Uuid>, bool) = sqlx::query_as(&format!(
+            "SELECT secret_revision,secret_envelope IS NOT NULL FROM {table}
+             WHERE project_id=$1 AND id=$2"
+        ))
+        .bind(project)
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((actual, sealed), (expected, false));
+    }
+
+    for (id, revision, kind) in [
+        (legacy, legacy, "website"),
+        (resource, resource, "mcp-resource"),
+    ] {
+        for (requested, error) in [
+            (Uuid::new_v4(), "secret_rotation_changed"),
+            (revision, "secret_not_retrievable"),
+        ] {
+            let response = post_json(
+                &browser,
+                REVEAL_SECRET,
+                json!({
+                    "id":id,"kind":kind,"revision":requested
+                }),
+                StatusCode::CONFLICT,
+            )
+            .await;
+            assert_eq!(response["error"], error);
+        }
+        let rotated = post_json(
+            &browser,
+            CHANGE_SECRET,
+            json!({
+                "id":id,"kind":kind,"revision":revision,"operation":"rotate"
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        assert_ne!(rotated["secret_revision"], json!(revision));
+        assert!(rotated["previous_secret_expires_at"].is_string());
+        let secret = reveal_written_secret(&browser, &rotated, kind).await;
+        let replaced = post_json(
+            &browser,
+            CHANGE_SECRET,
+            json!({
+                "id":id,"kind":kind,"revision":rotated["secret_revision"],"operation":"replace_new"
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            replaced["previous_secret_expires_at"],
+            rotated["previous_secret_expires_at"]
+        );
+        assert_ne!(
+            reveal_written_secret(&browser, &replaced, kind).await,
+            secret
+        );
+        for _ in 0..2 {
+            status(&browser.json(Method::POST, CHANGE_SECRET, json!({
+                "id":id,"kind":kind,"revision":replaced["secret_revision"],"operation":"revoke_previous"
+            }), "").await, StatusCode::NO_CONTENT);
+        }
+    }
+    drop_test_schema(control, db, schema).await;
+}
+
+async fn create_revealable_pair(browser: &Browser) -> (Value, Value) {
+    let client = post_json(
+        browser,
+        "/api/project/admin/applications",
+        json!({
+            "name":"Website","oidc_enabled":true,"redirect_uris":[WEBSITE_URI]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let resource = post_json(browser, "/api/project/admin/resources", json!({
+        "name":"Opaque resource","uri":MCP_URI,"scopes":[{"scope":"data.read","description":"Read data"}]
+    }), StatusCode::OK).await;
+    (client, resource)
+}
+
+#[tokio::test]
+async fn reveal_requires_recent_bound_admin_session_and_audits_each_success() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, member) = oauth_test_project(&db).await;
+    let (client, resource) = create_revealable_pair(&browser).await;
+    let request = json!({"id":client["id"],"revision":client["secret_revision"],"kind":"website"});
+    let mut modified = browser.clone();
+    for delivery in [None, Some(Uuid::new_v4())] {
+        modified.delivery_session = delivery;
+        assert_eq!(
+            post_json(
+                &modified,
+                REVEAL_SECRET,
+                request.clone(),
+                StatusCode::CONFLICT
+            )
+            .await["error"],
+            "security_session_changed"
+        );
+    }
+    modified.session.clear();
+    modified.delivery_session = None;
+    assert_eq!(
+        post_json(
+            &modified,
+            REVEAL_SECRET,
+            request.clone(),
+            StatusCode::UNAUTHORIZED
+        )
+        .await["error"],
+        "authentication_required"
+    );
+
+    for (role, status, error) in [
+        ("member", StatusCode::FORBIDDEN, "access_denied"),
+        ("admin", StatusCode::BAD_REQUEST, "recent_login_required"),
+    ] {
+        sqlx::query("UPDATE project_users SET role=$3 WHERE project_id=$1 AND id=$2")
+            .bind(project)
+            .bind(member)
+            .bind(role)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id=$1")
+            .bind(browser.delivery_session.unwrap()).execute(&db).await.unwrap();
+        assert_eq!(
+            post_json(&browser, REVEAL_SECRET, request.clone(), status).await["error"],
+            error
+        );
+    }
+    sqlx::query("UPDATE project_sessions SET authenticated_at=clock_timestamp() WHERE id=$1")
+        .bind(browser.delivery_session.unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    for (write, action) in [
+        (&client, "application.secret_revealed"),
+        (&resource, "resource.secret_revealed"),
+    ] {
+        let kind = write["kind"].as_str().unwrap();
+        let secret = reveal_written_secret(&browser, write, kind).await;
+        assert!(!secret.is_empty());
+        let targets: Vec<String> =
+            sqlx::query_scalar("SELECT target FROM audit_events WHERE project_id=$1 AND action=$2")
+                .bind(project)
+                .bind(action)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(targets, [write["id"].as_str().unwrap()]);
+    }
+    drop_test_schema(control, db, schema).await;
+}
+
+#[test]
+fn secret_envelope_authenticates_every_aad_component() {
+    use security::{SecretContext, SecretPurpose, open_secret, seal_secret};
+    let ctx = SecretContext {
+        purpose: SecretPurpose::OAuthClient,
+        project: Uuid::new_v4(),
+        id: Uuid::new_v4(),
+        revision: Uuid::new_v4(),
+    };
+    let envelope = seal_secret(&TEST_KEK, 1, ctx, b"credential").unwrap();
+    let aad = format!(
+        "signstead:oauth-client-secret:v1:{}:{}:{}",
+        ctx.project, ctx.id, ctx.revision
+    );
+    assert_eq!(
+        security::open(&TEST_KEK, aad.as_bytes(), &envelope).unwrap(),
+        b"credential"
+    );
+    for (version, context, bytes) in [
+        (2, ctx, envelope.as_slice()),
+        (
+            1,
+            SecretContext {
+                purpose: SecretPurpose::ApiResource,
+                ..ctx
+            },
+            envelope.as_slice(),
+        ),
+        (
+            1,
+            SecretContext {
+                project: Uuid::new_v4(),
+                ..ctx
+            },
+            envelope.as_slice(),
+        ),
+        (
+            1,
+            SecretContext {
+                id: Uuid::new_v4(),
+                ..ctx
+            },
+            envelope.as_slice(),
+        ),
+        (
+            1,
+            SecretContext {
+                revision: Uuid::new_v4(),
+                ..ctx
+            },
+            envelope.as_slice(),
+        ),
+        (1, ctx, &envelope[..11]),
+    ] {
+        let Err(Error(status, code)) = open_secret(&TEST_KEK, version, context, bytes) else {
+            panic!("tampered envelope authenticated");
+        };
+        assert_eq!(
+            (status, code),
+            (StatusCode::CONFLICT, "kek_envelope_authentication_failed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn dynamic_confidential_clients_cannot_use_admin_secret_operations() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    post_json(
+        &browser,
+        "/api/project/admin/resources",
+        json!({
+            "name":"Dynamic resource","uri":MCP_URI,"allow_dynamic_registration":true,
+            "scopes":[{"scope":"data.read","description":"Read data"}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let registration = json(
+        browser
+            .request(
+                Method::POST,
+                "/oauth/register",
+                Some((
+                    "application/json",
+                    json!({"redirect_uris":[WEBSITE_URI]}).to_string(),
+                )),
+                "",
+                Some("https://inspector.example.org"),
+                false,
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id: Uuid = registration["client_id"].as_str().unwrap().parse().unwrap();
+    let (revision, digest, unsealed, approved): (Uuid, Vec<u8>, bool, bool) = sqlx::query_as(
+        "SELECT secret_revision,secret_digest,secret_envelope IS NULL AND secret_kek_version IS NULL,
+         dynamic_approved FROM oauth_clients WHERE project_id=$1 AND id=$2"
+    ).bind(project).bind(id).fetch_one(&db).await.unwrap();
+    assert!(unsealed);
+    assert!(!approved);
+    assert_eq!(
+        digest,
+        security::digest(registration["client_secret"].as_str().unwrap())
+    );
+    for approved in [false, true] {
+        sqlx::query("UPDATE oauth_clients SET dynamic_approved=$3 WHERE project_id=$1 AND id=$2")
+            .bind(project)
+            .bind(id)
+            .bind(approved)
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut request = json!({"id":id,"revision":revision,"kind":"mcp-client"});
+        assert_eq!(
+            post_json(
+                &browser,
+                REVEAL_SECRET,
+                request.clone(),
+                StatusCode::NOT_FOUND
+            )
+            .await["error"],
+            "not_found"
+        );
+        for operation in ["rotate", "replace_new", "revoke_previous"] {
+            request["operation"] = json!(operation);
+            assert_eq!(
+                post_json(
+                    &browser,
+                    CHANGE_SECRET,
+                    request.clone(),
+                    StatusCode::NOT_FOUND
+                )
+                .await["error"],
+                "not_found"
+            );
+        }
+    }
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn kek_initialize_waits_for_scope_removal_on_an_active_project() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    let resources = "/api/project/admin/resources";
+    let resource = post_json(&browser, resources, json!({
+        "name":"Opaque resource","uri":MCP_URI,
+        "scopes":[{"scope":"data.read","description":"Read data"},{"scope":"data.write","description":"Write data"}]
+    }), StatusCode::OK).await;
+    let client = post_json(&browser, "/api/project/admin/applications", json!({
+        "name":"Confidential client","oidc_enabled":false,"redirect_uris":[WEBSITE_URI],
+        "resource_grants":[{"resource_id":resource["id"],"scopes":["data.read","data.write"],"allow_offline":false}]
+    }), StatusCode::OK).await;
+    let (no_domain, sealed_client, sealed_resource): (bool, bool, bool) = sqlx::query_as(
+        "SELECT p.domain_txt_envelope IS NULL,c.secret_envelope IS NOT NULL,r.secret_envelope IS NOT NULL
+         FROM projects p JOIN oauth_clients c ON c.project_id=p.id
+         JOIN api_resources r ON r.project_id=p.id WHERE p.id=$1 AND p.state='active'",
+    )
+    .bind(project)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(no_domain && sealed_client && sealed_resource);
+
+    // Pause the scope edit at the resource update, before it updates the affected client.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_resource_update() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(701030); RETURN NEW; END $$;
+         CREATE TRIGGER pause_resource_update BEFORE UPDATE ON api_resources
+           FOR EACH ROW EXECUTE FUNCTION pause_resource_update();",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut gate = control.acquire().await.unwrap().detach();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_lock(701030)")
+        .fetch_one(&mut gate)
+        .await
+        .unwrap();
+    let update = tokio::spawn(async move {
+        browser.json(Method::PATCH, &format!("{resources}/{}", resource["id"].as_str().unwrap()), json!({
+            "revision":resource["revision"],"scopes":[{"scope":"data.read","description":"Read data"}]
+        }), "").await
+    });
+    let (writer_pid, _, writer_query) = blocked_backend(&db, gate_pid).await;
+    assert!(
+        writer_query.contains("UPDATE api_resources"),
+        "{writer_query}"
+    );
+    let initialize = tokio::spawn({
+        let db = db.clone();
+        async move { kek::initialize(&db, &kek::Keyring::test_only(TEST_KEK)).await }
+    });
+    let (_, _, waiting_query) = blocked_backend(&db, writer_pid).await;
+    sqlx::query("SELECT pg_advisory_unlock(701030)")
+        .execute(&mut gate)
+        .await
+        .unwrap();
+    let (updated, initialized) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(update, initialize)
+    })
+    .await
+    .expect("both transactions should finish after the resource update resumes");
+    assert!(waiting_query.contains("FROM projects"), "{waiting_query}");
+    status(&updated.unwrap(), StatusCode::OK);
+    initialized.unwrap().unwrap();
+    let client_id: Uuid = client["id"].as_str().unwrap().parse().unwrap();
+    let retained = sqlx::query_scalar::<_, String>(
+        "SELECT scope FROM client_resource_scopes WHERE project_id=$1 AND client_id=$2",
+    )
+    .bind(project)
+    .bind(client_id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(retained, ["data.read"]);
+    drop_test_schema(control, db, schema).await;
+}
+
+async fn seed_signing_and_domain_envelopes(db: &PgPool, project: Uuid) {
+    let kid = Uuid::new_v4();
+    let (signing, jwk) = security::signing_key(&TEST_KEK, 1, project, kid)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO signing_keys (project_id,kid,kek_version,encrypted_key,jwk) VALUES ($1,$2,1,$3,$4)")
+        .bind(project).bind(kid).bind(signing).bind(jwk).execute(db).await.unwrap();
+    let domain = security::seal_domain_txt(&TEST_KEK, 1, project, LOGIN, "txt").unwrap();
+    sqlx::query("UPDATE projects SET domain_txt_envelope=$2 WHERE id=$1")
+        .bind(project)
+        .bind(domain)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn kek_initialize_and_rewrap_allow_a_hostless_draft() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    create_revealable_pair(&browser).await;
+    seed_signing_and_domain_envelopes(&db, project).await;
+    sqlx::query("INSERT INTO projects (id,name,probe) VALUES ($1,'Hostless draft','')")
+        .bind(Uuid::new_v4())
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let destination_key = [83; 32];
+    let keys = kek::Keyring::test_versions([(1, TEST_KEK), (2, destination_key)]);
+    let decoy = kek::initialize(&db, &keys).await.unwrap();
+    let report = kek::rewrap(&db, &keys, 1, 2, 0).await.unwrap();
+    assert_eq!(report["changed"], true);
+    for field in [
+        "domain_txt_envelopes",
+        "signing_envelopes",
+        "oauth_client_secret_envelopes",
+        "api_resource_secret_envelopes",
+    ] {
+        assert_eq!(report[field], 1, "{field}");
+    }
+    let destination = kek::Keyring::test_versions([(2, destination_key)]);
+    assert_eq!(*kek::initialize(&db, &destination).await.unwrap(), *decoy);
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn kek_rewrap_authenticates_all_envelopes_and_rolls_back_on_final_failure() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    let (client, resource) = create_revealable_pair(&browser).await;
+    let client_clear = reveal_written_secret(&browser, &client, "website").await;
+    let resource_clear = reveal_written_secret(&browser, &resource, "mcp-resource").await;
+    let resource_id: Uuid = resource["id"].as_str().unwrap().parse().unwrap();
+    seed_signing_and_domain_envelopes(&db, project).await;
+
+    let counts = |report: &Value| {
+        for field in [
+            "signing_envelopes",
+            "domain_txt_envelopes",
+            "oauth_client_secret_envelopes",
+            "api_resource_secret_envelopes",
+        ] {
+            assert_eq!(report[field], 1, "{field}");
+        }
+    };
+    counts(&kek::status(&db).await.unwrap());
+    let snapshot = async || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_array(
+                (SELECT to_jsonb(p) FROM kek_policy p),
+                (SELECT jsonb_agg(to_jsonb(v) ORDER BY version) FROM kek_versions v),
+                (SELECT jsonb_build_array(kek_version,encrypted_key) FROM signing_keys),
+                (SELECT jsonb_build_array(domain_txt_kek_version,domain_txt_envelope) FROM projects),
+                (SELECT jsonb_build_array(secret_kek_version,secret_envelope) FROM oauth_clients),
+                (SELECT jsonb_build_array(secret_kek_version,secret_envelope) FROM api_resources)
+            )"
+        ).fetch_one(&db).await.unwrap()
+    };
+    let read_resource =
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT secret_envelope FROM api_resources")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let set_resource = async |envelope: &[u8]| {
+        sqlx::query("UPDATE api_resources SET secret_envelope=$2 WHERE id=$1")
+            .bind(resource_id)
+            .bind(envelope)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    let wrong_purpose = security::seal_secret(
+        &TEST_KEK,
+        1,
+        security::SecretContext {
+            purpose: security::SecretPurpose::OAuthClient,
+            project,
+            id: resource_id,
+            revision: resource["secret_revision"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        },
+        client_clear.as_bytes(),
+    )
+    .unwrap();
+    set_resource(&wrong_purpose).await;
+    assert_eq!(
+        post_json(
+            &browser,
+            REVEAL_SECRET,
+            json!({
+                "id":resource["id"],"kind":"mcp-resource","revision":resource["secret_revision"]
+            }),
+            StatusCode::CONFLICT
+        )
+        .await["error"],
+        "kek_envelope_authentication_failed"
+    );
+
+    let destination_key = [83; 32];
+    let keys = kek::Keyring::test_versions([(1, TEST_KEK), (2, destination_key)]);
+    let before = snapshot().await;
+    let Err(Error(status, code)) = kek::rewrap(&db, &keys, 1, 2, 0).await else {
+        panic!("rewrap accepted a damaged resource envelope");
+    };
+    assert_eq!(
+        (status, code),
+        (StatusCode::CONFLICT, "kek_envelope_authentication_failed")
+    );
+    assert_eq!(snapshot().await, before);
+
+    set_resource(&read_resource).await;
+    let report = kek::rewrap(&db, &keys, 1, 2, 0).await.unwrap();
+    assert_eq!(report["changed"], true);
+    counts(&report);
+    let after = snapshot().await;
+    let destination = kek::Keyring::test_versions([(2, destination_key)]);
+    let report = kek::rewrap(&db, &destination, 1, 2, 0).await.unwrap();
+    assert_eq!(report["changed"], false);
+    counts(&report);
+    assert_eq!(snapshot().await, after);
+    let status = kek::status(&db).await.unwrap();
+    counts(&status);
+    assert_eq!(status["version"], 2);
+    assert_eq!(status["revision"], 1);
+
+    let proof = browser.session.split_once('=').unwrap().1.to_owned();
+    let destination_app = oauth_test_app_with_keys(&db, destination).await;
+    let browser = oauth_test_browser(
+        destination_app,
+        proof,
+        browser.delivery_session.unwrap(),
+        None,
+    );
+    assert_eq!(
+        reveal_written_secret(&browser, &client, "website").await,
+        client_clear
+    );
+    assert_eq!(
+        reveal_written_secret(&browser, &resource, "mcp-resource").await,
+        resource_clear
+    );
+    drop_test_schema(control, db, schema).await;
 }

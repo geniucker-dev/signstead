@@ -1,7 +1,7 @@
-import {checkedRequest as checked,createActiveProject,createWebsite,instanceProjects,projectAdminApi} from './console-ui.mjs';
+import {checkedRequest as checked,createActiveProject,createResource,createWebsite,revealSecret,instanceProjects,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,createPublicKey,randomBytes,randomUUID,verify} from 'node:crypto';
-import {writeFileSync} from 'node:fs';
+import {rmSync,writeFileSync} from 'node:fs';
 import {primary,secondary,external,rp,fixtureFetch} from './network.mjs';
 
 const email='key-owner@example.test';
@@ -75,6 +75,8 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
   const path=projectAdminApi+'/workspace';
   const invite=(await checked(projectAdmin,projectAdminApi+'/invite',{email})).url;
   const website=await createWebsite(projectAdmin,{name:'Rotation test RP',redirect_uri:callback,login_uri:rp+'/auth/login',trusted:true});
+  const resource=await createResource(projectAdmin,{name:'Rotation test API',uri:rp+'/key-rotation-api',
+    access_token_format:'opaque',scopes:[{scope:'sample.read',description:'Read sample data'}]});
   const member=await browser.newPage();
   try {
     await member.goto(invite);
@@ -136,7 +138,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
     const audit=auditState.events.filter(event=>event.action.startsWith('signing_key.'));
     expect(audit.map(event=>event.action).sort()).toEqual(['signing_key.activated','signing_key.published','signing_key.retired']);
     expect(audit.every(event=>[oldKey.kid,next].includes(event.target))).toBe(true);
-    await exerciseKek({page,projectAdmin,browserMember:member,project,path,account,website,issue,otherKeys:unaffected,fixtureHeaders});
+    await exerciseKek({page,projectAdmin,browserMember:member,project,path,account,website,resource,issue,otherKeys:unaffected,fixtureHeaders});
 
   } finally {
     await member.context().close();
@@ -144,7 +146,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
 });
 
 
-async function exerciseKek({page,projectAdmin,browserMember,project,path,account,website,issue,otherKeys,fixtureHeaders}) {
+async function exerciseKek({page,projectAdmin,browserMember,project,path,account,website,resource,issue,otherKeys,fixtureHeaders}) {
   expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1]});
   await browserMember.goto(primary+'/account/security');
   const cdp=await browserMember.context().newCDPSession(browserMember);
@@ -183,12 +185,29 @@ async function exerciseKek({page,projectAdmin,browserMember,project,path,account
   sql("UPDATE projects SET domain_txt_envelope=decode('01','hex') WHERE id='"+draft.id+"'");
   cli(['rewrap','1','2'],'Usage',env);
   cli(['rewrap','1','2','0'],'kek_envelope_authentication_failed',env);
-  expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1],signing_envelopes:3,domain_txt_envelopes:1});
+  expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1],signing_envelopes:3,domain_txt_envelopes:1,oauth_client_secret_envelopes:1,api_resource_secret_envelopes:1});
   expect(sql("SELECT count(*) FROM signing_keys k JOIN rewrap_before b USING (project_id,kid) WHERE k.kek_version=1 AND k.encrypted_key=b.encrypted_key")).toBe('3');
   sql("UPDATE projects p SET domain_txt_envelope=b.domain_txt_envelope FROM rewrap_txt_before b WHERE p.id=b.id");
   expect(sql("SELECT (p.passkey_decoy_envelope=b.passkey_decoy_envelope)::int FROM kek_policy p JOIN rewrap_policy_before b USING(singleton)")).toBe('1');
+  const ciphertexts=()=>sql(`SELECT version,revision,encode(passkey_decoy_envelope,'hex') FROM kek_policy;
+    SELECT kek_version,encode(encrypted_key,'hex') FROM signing_keys WHERE encrypted_key IS NOT NULL ORDER BY project_id,kid;
+    SELECT domain_txt_kek_version,encode(domain_txt_envelope,'hex') FROM projects WHERE domain_txt_envelope IS NOT NULL ORDER BY id;
+    SELECT secret_kek_version,encode(secret_envelope,'hex') FROM oauth_clients WHERE secret_envelope IS NOT NULL ORDER BY id;
+    SELECT secret_kek_version,encode(secret_envelope,'hex') FROM api_resources WHERE secret_envelope IS NOT NULL ORDER BY id`);
+  const originalCiphertexts=ciphertexts();
+  sql(`CREATE TABLE rewrap_resource_before AS SELECT id,secret_envelope FROM api_resources WHERE id='${resource.id}'`);
+  sql(`UPDATE api_resources SET secret_envelope=decode('01','hex') WHERE id='${resource.id}'`);
+  const damagedCiphertexts=ciphertexts();
+  const auditCount=()=>sql("SELECT count(*) FROM audit_events WHERE action='kek.rewrapped'");
+  const beforeDamaged=auditCount();
+  cli(['rewrap','1','2','0'],'kek_envelope_authentication_failed',env);
+  expect(ciphertexts()).toBe(damagedCiphertexts);
+  expect(auditCount()).toBe(beforeDamaged);
+  expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1]});
+  sql('UPDATE api_resources r SET secret_envelope=b.secret_envelope FROM rewrap_resource_before b WHERE r.id=b.id');
+  expect(ciphertexts()).toBe(originalCiphertexts);
   const [retry,wrapped]=(await concurrentRewrap(['1','2','0'],env)).sort((a,b)=>Number(a.changed)-Number(b.changed));
-  expect(wrapped).toEqual({version:2,revision:1,signing_envelopes:3,domain_txt_envelopes:1,changed:true});
+  expect(wrapped).toEqual({version:2,revision:1,signing_envelopes:3,domain_txt_envelopes:1,oauth_client_secret_envelopes:1,api_resource_secret_envelopes:1,changed:true});
   expect(retry).toEqual({...wrapped,changed:false});
   expect(sql("SELECT (p.passkey_decoy_envelope<>b.passkey_decoy_envelope)::int FROM kek_policy p JOIN rewrap_policy_before b USING(singleton)")).toBe('1');
   expect(sql("SELECT count(*) FROM signing_keys k JOIN rewrap_before b USING (project_id,kid) WHERE k.kek_version=2 AND k.encrypted_key<>b.encrypted_key")).toBe('3');
@@ -219,9 +238,6 @@ async function exerciseKek({page,projectAdmin,browserMember,project,path,account
   expect(cli(['kek-status'])).toMatchObject({version:2,revision:1,registered_versions:[1,2]});
   expect(cli(['rewrap','2','1','1'],undefined,env)).toEqual({...wrapped,version:1,revision:2});
   expect((await fixtureFetch(rp+'/fixture/restart?keep-hosts=1',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
-  const ciphertexts=()=>sql(`SELECT version,revision,encode(passkey_decoy_envelope,'hex') FROM kek_policy;
-    SELECT kek_version,encode(encrypted_key,'hex') FROM signing_keys WHERE encrypted_key IS NOT NULL ORDER BY project_id,kid;
-    SELECT domain_txt_kek_version,encode(domain_txt_envelope,'hex') FROM projects WHERE domain_txt_envelope IS NOT NULL ORDER BY id`);
   const rolledBack=ciphertexts();
   cli(['rewrap','1','2','0'],'kek_revision_changed',env);
   expect(ciphertexts()===rolledBack).toBe(true);
@@ -231,11 +247,14 @@ async function exerciseKek({page,projectAdmin,browserMember,project,path,account
   expect(signedBy(await issue(),published).claims.sub).toBe(account.id);
 
   expect(cli(['rewrap','1','2','2'],undefined,env)).toEqual({...wrapped,revision:3});
+  rmSync(keyDir+'/1.key',{force:true});
   expect((await fixtureFetch(rp+'/fixture/restart-keyring',{method:'POST',headers:fixtureHeaders})).status).toBe(200);
   await browserMember.goto(primary+'/account');
   expect(await padding()).toEqual(originalOptions);
   expect((await checked(page,draftPath)).domain_record).toEqual(disclosed);
   expect(signedBy(await issue(),published).claims.sub).toBe(account.id);
+  expect(await revealSecret(projectAdmin,'website',website)).toBe(website.secret);
+  expect(await revealSecret(projectAdmin,'mcp-resource',resource)).toBe(resource.secret);
   const status=await checked(projectAdmin,path);
   expect(status.project.issuer).toBe(primary);
   const events=sql("SELECT count(*) FROM audit_events WHERE action='kek.rewrapped' AND project_id IS NULL AND actor_id IS NULL");

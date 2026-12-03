@@ -23,13 +23,13 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
         'revision',r.revision,'launch_url',r.launch_url,
         'access_token_format',r.access_token_format,'jwt_include_email',r.jwt_include_email,
         'allow_dynamic_registration',r.allow_dynamic_registration,'allow_dynamic_offline',r.allow_dynamic_offline,
-        'secret_revision',CASE WHEN r.secret_digest IS NOT NULL THEN COALESCE(r.secret_revision,r.id) END,'previous_secret_expires_at',CASE WHEN r.previous_secret_expires_at>clock_timestamp() THEN r.previous_secret_expires_at END,
+        'secret_revision',r.secret_revision,'secret_retrievable',r.secret_envelope IS NOT NULL,'previous_secret_expires_at',CASE WHEN r.previous_secret_expires_at>clock_timestamp() THEN r.previous_secret_expires_at END,
         'scopes',COALESCE((SELECT jsonb_agg(jsonb_build_object('scope',s.scope,'description',s.description) ORDER BY s.scope)
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)),'[]'::jsonb))
         FROM api_resources r WHERE r.project_id=$1 ORDER BY lower(r.name),r.id").bind(id).fetch_all(&mut **tx).await?;
     let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,
         'resource_id',r.id,'resource_name',r.name,'resource_uri',r.uri,
-        'secret_revision',CASE WHEN c.secret_digest IS NOT NULL THEN COALESCE(c.secret_revision,c.id) END,
+        'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
         'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
         'enabled',c.enabled,'dynamic',c.dynamic,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',a.allow_offline,
         'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
@@ -126,30 +126,45 @@ async fn create(
     Extension(row): Extension<Project>,
     Json(input): Json<Create>,
 ) -> Result<Json<Value>> {
-    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
     let format = input.access_token_format.as_deref().unwrap_or("opaque");
+    let (mut tx, actor, version) = if format == "opaque" {
+        let (tx, actor, version) = project_admin::write_with_kek(&app, &headers, &row).await?;
+        (tx, actor, Some(version))
+    } else {
+        let (tx, actor) = project_admin::write(&app, &headers, &row).await?;
+        (tx, actor, None)
+    };
     if !matches!(format, "opaque" | "jwt")
         || (format != "jwt" && input.jwt_include_email)
         || (input.allow_dynamic_offline && !input.allow_dynamic_registration)
     {
         return Err(Error::bad("invalid_mcp_resource"));
     }
-    let secret = if format == "opaque" {
+    if version.is_some() {
         actor.require_delivery(&headers)?;
-        Some(token())
-    } else {
-        None
-    };
+    }
     let url = security::mcp_resource_url(&input.uri).map_err(|_| Error::bad("invalid_mcp_uri"))?;
     if url.query().is_some() {
         return Err(Error::bad("invalid_mcp_resource"));
     }
     let id = Uuid::new_v4();
     let revision = Uuid::new_v4();
+    let secret = version
+        .map(|version| {
+            security::SealedSecret::generate(
+                app.0.keys.key(version)?,
+                version,
+                security::SecretPurpose::ApiResource,
+                row.id,
+                id,
+            )
+        })
+        .transpose()?;
+    let secret_revision = secret.as_ref().map(|secret| secret.revision);
     let registered = sqlx::query(
         "INSERT INTO api_resources (project_id,id,uri,name,enabled,revision,secret_digest,launch_url,
-            access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (project_id,uri) DO NOTHING",
+            access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline,secret_revision,secret_kek_version,secret_envelope)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (project_id,uri) DO NOTHING",
     )
     .bind(row.id)
     .bind(id)
@@ -157,12 +172,15 @@ async fn create(
     .bind(label(&input.name)?)
     .bind(input.enabled)
     .bind(revision)
-    .bind(secret.as_deref().map(digest))
+    .bind(secret.as_ref().map(|secret| secret.digest.as_slice()))
     .bind(applications::launch_url(input.launch_url.as_deref())?)
     .bind(format)
     .bind(input.jwt_include_email)
     .bind(input.allow_dynamic_registration)
     .bind(input.allow_dynamic_offline)
+    .bind(secret_revision)
+    .bind(version)
+    .bind(secret.as_ref().map(|secret| secret.envelope.as_slice()))
     .execute(&mut *tx)
     .await?;
     if registered.rows_affected() == 0 {
@@ -181,9 +199,9 @@ async fn create(
     )
     .await?;
     tx.commit().await?;
-    let mut response = json!({"id":id,"revision":revision,"kind":"mcp-resource"});
-    if let Some(secret) = secret {
-        response["secret"] = json!(secret);
+    let mut response = json!({"id":id,"revision":revision,"kind":"mcp-resource",
+        "secret_revision":secret_revision,"secret_retrievable":secret_revision.is_some()});
+    if secret_revision.is_some() {
         response["credential_id"] = json!(id);
     }
     Ok(Json(response))

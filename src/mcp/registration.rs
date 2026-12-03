@@ -1,5 +1,6 @@
 use super::*;
 use axum::extract::FromRequest;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 struct Registration {
@@ -8,6 +9,22 @@ struct Registration {
     response_types: Option<Vec<String>>,
     client_name: Option<String>,
     scope: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RegistrationResponse<'a> {
+    client_id: Uuid,
+    client_id_issued_at: i64,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    grant_types: Vec<&'static str>,
+    response_types: [&'static str; 1],
+    token_endpoint_auth_method: String,
+    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret_expires_at: Option<u64>,
 }
 
 struct Metadata {
@@ -169,12 +186,13 @@ pub(super) async fn register(
     }
 
     let id = Uuid::new_v4();
-    let secret = (!native).then(token);
+    let secret = (!native).then(|| Zeroizing::new(token()));
+    let secret_revision = secret.as_ref().map(|_| Uuid::new_v4());
     let issued: i64 = sqlx::query_scalar(
         "INSERT INTO oauth_clients
             (project_id,id,name,client_type,token_auth_method,secret_digest,revision,oidc_enabled,dynamic,
-             dynamic_requested_scopes,dynamic_allow_offline)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,false,true,$8,true)
+             dynamic_requested_scopes,dynamic_allow_offline,secret_revision,secret_kek_version,secret_envelope)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,false,true,$8,true,$9,NULL,NULL)
          RETURNING floor(extract(epoch FROM created_at))::bigint",
     )
     .bind(project.id)
@@ -182,9 +200,10 @@ pub(super) async fn register(
     .bind(&name)
     .bind(client_type)
     .bind(&method)
-    .bind(secret.as_deref().map(digest))
+    .bind(secret.as_ref().map(|secret| digest(secret.as_str())))
     .bind(Uuid::new_v4())
     .bind(requested.as_deref())
+    .bind(secret_revision)
     .fetch_one(&mut *tx)
     .await?;
     redirect_uris::save(&mut tx, project.id, id, native, &uris).await?;
@@ -222,15 +241,18 @@ pub(super) async fn register(
         grants.push("refresh_token");
         effective.push("offline_access".into());
     }
-    let mut response = json!({
-        "client_id":id,"client_id_issued_at":issued,"client_name":name,"redirect_uris":uris,
-        "grant_types":grants,"response_types":["code"],"token_endpoint_auth_method":method,
-        "scope":effective.join(" "),
-    });
-    if let Some(secret) = secret {
-        response["client_secret"] = json!(secret);
-        response["client_secret_expires_at"] = json!(0);
-    }
+    let response = RegistrationResponse {
+        client_id: id,
+        client_id_issued_at: issued,
+        client_name: name,
+        redirect_uris: uris,
+        grant_types: grants,
+        response_types: ["code"],
+        token_endpoint_auth_method: method,
+        scope: effective.join(" "),
+        client_secret: secret.as_ref().map(|secret| secret.as_str()),
+        client_secret_expires_at: secret.as_ref().map(|_| 0),
+    };
     Ok((
         StatusCode::CREATED,
         oidc::CREDENTIAL_RESPONSE_HEADERS,

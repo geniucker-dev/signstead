@@ -1,12 +1,14 @@
+import { cardFromHash, currentAppsTab, retainCards, toggleCard, type AppsTab, type CardTarget } from './card_navigation';
 import { ModalDialog } from './dialog';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from './i18n/context';
 import { StepUpReauthDialog } from './reauth';
 import * as Label from '@radix-ui/react-label';
 import { AuditPanel } from './audit';
-import { SecretRotation, type SecretChange } from './secret_rotation';
+import { SecretField, SecretRotation, type RevealSecret, type SecretChange } from './secret_rotation';
+import { applySecretChangeToDetails, type SecretChangeResult } from './secret_field_state';
 import { ResourceCard } from './mcp_resource';
-import { ApplicationEditor, ApplicationHeader, ClientEndpoints, RemoveApplication, ResourceEditor, type Application, type ApplicationRegister, type Resource } from './applications';
+import { ApplicationEditor, ApplicationHeader, CardSection, ClientEndpoints, RemoveApplication, ResourceEditor, type Application, type ApplicationRegister, type Resource } from './applications';
 import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
 import {
   AccountAvatar,
@@ -57,15 +59,7 @@ export type Details = DeliverySession & {
 };
 type Credential =
   | { links: InviteLink[] }
-  | { url: string; recovery?: boolean; revoke_passkeys?: boolean }
-  | {
-      id: string;
-      credential_id?: string;
-      secret: string;
-      kind?: 'website' | 'mcp-resource' | 'mcp-client';
-      token_endpoint_auth_method?: string;
-      previous_secret_expires_at?: string;
-    };
+  | { url: string; recovery?: boolean; revoke_passkeys?: boolean };
 type PendingDelivery = {
   attempt: DeliveryAttempt;
   session: DeliverySession;
@@ -120,15 +114,50 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   const [inviteResendId, setInviteResendId] = useState<string | null>(null);
   const [appDialog, setAppDialog] = useState<{ kind: 'add'; resourceId?: string } | { kind: 'edit' | 'delete'; application: Application }>();
   const [resourceDialog, setResourceDialog] = useState<{ kind: 'add' } | { kind: 'edit' | 'delete'; resource: Resource }>();
-  const [resourceTarget, setResourceTarget] = useState<string>();
+  const [expandedApps, setExpandedApps] = useState(() => new Set<string>());
+  const [expandedResources, setExpandedResources] = useState(() => new Set<string>());
+  const [appsTab, setAppsTab] = useState<AppsTab>('applications');
+  const [focusTarget, setFocusTarget] = useState<CardTarget>();
+  const manualApplications = details?.applications.filter(application => !application.dynamic) ?? [];
+  const dynamicConnectors = details?.applications.filter(application => application.dynamic) ?? [];
+  const selectedAppsTab = currentAppsTab(appsTab, dynamicConnectors.length);
+
+  function resetCards() {
+    setExpandedApps(new Set());
+    setExpandedResources(new Set());
+    setAppsTab('applications');
+    setFocusTarget(undefined);
+  }
+
+  function openCard(target: CardTarget, tab?: AppsTab) {
+    const setExpanded = target.section === 'applications' ? setExpandedApps : setExpandedResources;
+    setExpanded(cards => new Set(cards).add(target.id));
+    if (tab) setAppsTab(tab);
+    setSection(target.section);
+    setFocusTarget(target);
+  }
+
+  function navigate(next: Section) {
+    setFocusTarget(undefined);
+    setSection(next);
+    setMenuOpen(false);
+  }
+
   useEffect(() => {
-    if (section === 'resources' && resourceTarget) {
-      const card = document.getElementById('resource-' + resourceTarget);
-      card?.focus({ preventScroll: true });
-      card?.scrollIntoView({ block: 'start' });
-      setResourceTarget(undefined);
-    }
-  }, [section, resourceTarget]);
+    if (section !== focusTarget?.section || appDialog || resourceDialog) return;
+    const prefix = section === 'resources' ? 'resource-' : 'application-';
+    const card = document.getElementById(prefix + focusTarget.id);
+    if (!card) return;
+    // Radix restores focus after the editor closes. Move focus after that cleanup.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: 'start' });
+        setFocusTarget(undefined);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [section, focusTarget, details, selectedAppsTab, appDialog, resourceDialog]);
 
   const project = details?.project;
   const projectId = useRef(project?.id);
@@ -136,6 +165,35 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   useEffect(() => {
     reauth.cancel();
   }, [project?.id, reauth.cancel]);
+  useEffect(resetCards, [project?.id]);
+  useEffect(() => {
+    if (!details) return;
+    setExpandedApps(cards => retainCards(cards, details.applications));
+    setExpandedResources(cards => retainCards(cards, details.resources));
+  }, [details]);
+  useEffect(() => {
+    if (!dynamicConnectors.length) setAppsTab('applications');
+  }, [dynamicConnectors.length]);
+
+  const latestDetails = useRef(details);
+  latestDetails.current = details;
+  useEffect(() => {
+    if (!project?.id) return;
+    function followHash() {
+      const target = cardFromHash(location.hash);
+      if (!target) return;
+      if (target.section === 'resources') {
+        if (latestDetails.current?.resources.some(resource => resource.id === target.id)) openCard(target);
+      } else {
+        const app = latestDetails.current?.applications.find(application => application.id === target.id);
+        if (app) openCard(target, app.dynamic ? 'connectors' : 'applications');
+      }
+    }
+    followHash();
+    window.addEventListener('hashchange', followHash);
+    return () => window.removeEventListener('hashchange', followHash);
+  }, [project?.id]);
+
   const listing = details;
   const credential = delivery?.credential;
   const {
@@ -207,6 +265,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
     reauth.cancel();
     loadedSession.current = undefined;
     deliveryInProgress.current?.close();
+    resetCards();
     setDetails(undefined);
     setAccessLost(true);
   }
@@ -272,29 +331,36 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
     void load();
   }
 
-  async function changeProject<T = void>(action: string, body: unknown, method?: 'PATCH' | 'DELETE'): Promise<T> {
+  async function changeProject<T = void>(action: string, body: unknown, method?: 'PATCH' | 'DELETE',
+    options?: { expectedStatus?: number; onSuccess?: (result: T) => void },
+  ): Promise<T> {
     const targetPath = path + action;
     const payload = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
     try {
       const result = await reauth.withReauth(
-        ({ sessionId, isCurrent }) => api<T>(targetPath, payload, { method, deliverySession: sessionId, isCurrent }),
+        ({ sessionId, isCurrent }) => api<T>(targetPath, payload, {
+          method, expectedStatus: options?.expectedStatus, deliverySession: sessionId, isCurrent,
+        }),
         { sessionId: details?.current_session_id, isValid: () =>
           loadedSession.current === details?.current_session_id && projectId.current === project?.id },
       );
+      options?.onSuccess?.(result);
       // A self-demotion invalidates this session and navigates to the account page.
       if (!(action === '/member/role' && (body as { id: string }).id === details?.current_account_id)) {
         void load();
       }
       return result;
     } catch (err) {
-      if (shouldRefreshAfterWrite(err)) void load();
+      if (err instanceof ApiError && ['secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
+        void load(err);
+      } else if (shouldRefreshAfterWrite(err)) void load();
       throw err;
     }
   }
 
   async function prepareDelivery(
     proj: Project, target: string,
-    action: '/invite' | '/invite/resend' | '/recover' | '/secrets' | '/applications' | '/resources',
+    action: '/invite' | '/invite/resend' | '/recover',
     body: unknown, groups?: string[],
   ) {
     if (!details) throw new ApiError(401, 'authentication_required');
@@ -314,12 +380,11 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
         const pending = { project: proj, target, groups, session, attempt };
         setDelivery(pending);
         try {
-          let cred = await api<Credential>(targetPath, payload, {
+          const cred = await api<Credential>(targetPath, payload, {
             deliverySession: sessionId, isCurrent: () => attempt.isCurrent() && isCurrent(),
           });
           if (!attempt.isCurrent()) throw new ReauthCancelledError();
           if (!isCurrent()) throw new ApiError(409, 'security_session_changed');
-          if ('secret' in cred && cred.credential_id) cred = { ...cred, id: cred.credential_id };
           setDelivery({ ...pending, credential: cred });
         } catch (err) {
           if (!attempt.isCurrent()) {
@@ -344,7 +409,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       }
       void load();
     } catch (err) {
-      if (err instanceof ApiError && ['invite_status_changed', 'secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
+      if (err instanceof ApiError && ['invite_status_changed', 'security_session_changed'].includes(err.message)) {
         void load(err);
       } else if (shouldRefreshAfterWrite(err)) {
         void load();
@@ -353,17 +418,45 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
     }
   }
 
-  function registerApplication(project: Project): ApplicationRegister {
-    return (name, action, body) => (body.client_type === 'native_public' || (action === '/resources' && body.access_token_format === 'jwt'))
-      ? changeProject(action, body)
-      : prepareDelivery(project, name, action, body);
+  const currentSection = useRef(section);
+  currentSection.current = section;
+  const registerApplication: ApplicationRegister = async (_name, action, body) => {
+    const { id } = await changeProject<{ id: string }>(action, body);
+    if (action === '/resources') {
+      openCard({ section: 'resources', id });
+    } else if (currentSection.current === 'applications') {
+      openCard({ section: 'applications', id }, 'applications');
+    } else {
+      setExpandedApps(cards => new Set(cards).add(id));
+    }
+  };
+
+  async function changeSecret(_name: string, body: SecretChange) {
+    await changeProject<SecretChangeResult | undefined>('/secrets', body, undefined, {
+      expectedStatus: body.operation === 'revoke_previous' ? 204 : undefined,
+      onSuccess: result => setDetails(current => current && ({
+        ...current, ...applySecretChangeToDetails(current, body, result),
+      })),
+    });
   }
 
-  function changeSecret(proj: Project, target: string, body: SecretChange) {
-    return body.operation === 'revoke_previous'
-      ? changeProject('/secrets', body)
-      : prepareDelivery(proj, target, '/secrets', body);
-  }
+  const revealSecret: RevealSecret = async (body, isFieldCurrent) => {
+    try {
+      const result = await reauth.withReauth(
+        ({ sessionId, isCurrent }) => api<{ secret: string }>(path + '/secrets/reveal', body, {
+          deliverySession: sessionId, isCurrent,
+        }),
+        { sessionId: details?.current_session_id, isValid: () => isFieldCurrent() &&
+          loadedSession.current === details?.current_session_id && projectId.current === project?.id },
+      );
+      return result.secret;
+    } catch (err) {
+      if (isFieldCurrent() && err instanceof ApiError && ['secret_rotation_changed', 'security_session_changed'].includes(err.message)) {
+        void load(err);
+      }
+      throw err;
+    }
+  };
 
   const navigation: { key: Section; label: string; icon: IconName }[] = [
     { key: 'overview', label: t('overview'), icon: 'folder' },
@@ -401,7 +494,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
               <a className="nav-item" href="/account">← {t('backToMyApps')}</a>
               {navigation.map(item => (
                 <button key={item.key} type="button" className="nav-item" aria-current={section === item.key ? 'page' : undefined}
-                  onClick={() => { setSection(item.key); setMenuOpen(false); }}>
+                  onClick={() => navigate(item.key)}>
                   <Icon name={item.icon} /> <span>{item.label}</span>
                 </button>
               ))}
@@ -415,13 +508,16 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
             <header className="page-header"><div className="page-header-copy"><h1>{project.name}</h1></div></header>
             <div className="project-stat-grid">
               {([
-                ['applications', t('applications'), details.applications.length],
+                ['applications', t('applications'), manualApplications.length],
                 ['resources', t('apiResources'), details.resources.length],
                 ['members', t('members'), details.members.length],
                 ['groups', t('groups'), details.groups.length],
               ] as const).map(([key, label, count]) => (
-                <button type="button" className="stat-card stat-link" key={key} onClick={() => setSection(key)}>
+                <button type="button" className="stat-card stat-link" key={key} onClick={() => navigate(key)}>
                   <span className="stat-label">{label}</span><strong className="stat-value">{count}</strong>
+                  {key === 'applications' && dynamicConnectors.length > 0 && <span className="stat-sub">
+                    {formatPlural(dynamicConnectors.length, { one: 'overviewDynamicConnectorsOne', other: 'overviewDynamicConnectorsOther' })}
+                  </span>}
                 </button>
               ))}
               <div className="stat-card"><span className="stat-label">{t('projectAdminDirectory')}</span><strong className="stat-value">{activeAdminCount}</strong></div>
@@ -1115,7 +1211,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                   <h1>{t('applications')}</h1>
                   <p className="page-subtitle">{t('applicationsSubtitle')}</p>
                 </div>
-                {project.state === 'active' && details.applications.length > 0 && (
+                {project.state === 'active' && (manualApplications.length > 0 || dynamicConnectors.length > 0) && (
                   <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
                     <Icon name="plus" size={16} /> {t('addApplication')}
                   </button>
@@ -1126,28 +1222,46 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                   {t('projectSignInIsUnavailableSavedAssignmentsAreShownBelow')}
                 </Callout>
               )}
-              {details.applications.length === 0 && (
+              {dynamicConnectors.length > 0 && <div className="tabs-bar" role="tablist" aria-label={t('applications')}>
+                {([
+                  ['applications', t('applications'), manualApplications.length],
+                  ['connectors', t('dynamicConnectors'), dynamicConnectors.length],
+                ] as const).map(([tab, label, count], index, tabs) => <button key={tab} type="button"
+                  id={'apps-tab-' + tab} role="tab" aria-selected={selectedAppsTab === tab} aria-controls="apps-tab-panel"
+                  tabIndex={selectedAppsTab === tab ? 0 : -1} className="tab-btn"
+                  onClick={() => { setAppsTab(tab); setFocusTarget(undefined); }}
+                  onKeyDown={event => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    const next = tabs[event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : 1 - index][0];
+                    setAppsTab(next);
+                    setFocusTarget(undefined);
+                    document.getElementById('apps-tab-' + next)?.focus();
+                  }}>
+                  {label} <span className="tab-count">{count}</span>
+                </button>)}
+              </div>}
+              <div className="form-stack" id="apps-tab-panel" role={dynamicConnectors.length ? 'tabpanel' : undefined}
+                aria-labelledby={dynamicConnectors.length ? 'apps-tab-' + selectedAppsTab : undefined}>
+              {selectedAppsTab === 'applications' && manualApplications.length === 0 && (
                 <section className="card">
                   <EmptyState icon="apps" title={t('noApplicationsToDisplay')} description={t('noApplicationsHelp')}
-                    action={project.state === 'active' && <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
+                    action={project.state === 'active' && dynamicConnectors.length === 0 && <button type="button" className="btn btn-primary" onClick={() => setAppDialog({ kind: 'add' })}>
                       <Icon name="plus" size={16} /> {t('addApplication')}
                     </button>} />
                 </section>
               )}
-              {details.applications.map(application => {
+              {(selectedAppsTab === 'connectors' ? dynamicConnectors : manualApplications).map(application => {
                 const active = project.state === 'active';
                 const endpoint = `/applications/${application.id}`;
-                const actions = active && (
-                  <div className="btn-group">
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAppDialog({ kind: 'edit', application })}>
-                      {t('edit')}
-                    </button>
+                const lifecycle = active && (
+                  <div className="card-footer card-lifecycle-footer">
                     <Form size="sm" variant={application.enabled ? 'ghost-danger' : 'secondary'}
                       className="form-inline-action"
                       submit={application.enabled ? t('disable') : t('enable')}
                       action={() => changeProject(endpoint, { revision: application.revision, enabled: !application.enabled }, 'PATCH')} />
                     <button type="button" className="btn btn-ghost-danger btn-sm" onClick={() => setAppDialog({ kind: 'delete', application })}>
-                      {t('deleteApplication')}
+                      {t(application.dynamic ? 'deleteConnector' : 'deleteApplication')}
                     </button>
                   </div>
                 );
@@ -1159,28 +1273,64 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 const accessByUser = accessByClientUser.get(client.id);
                 const unassignedGroups = details.groups.filter(group => !groupGrants?.has(group.id));
                 const unassignedMembers = details.members.filter(member => !directGrants?.has(member.id));
+                const expanded = expandedApps.has(client.id);
+                const cardId = 'application-' + client.id;
+                const kind = client.oidc_enabled ? 'website' : 'mcp-client';
+                const confidential = !client.dynamic && client.client_type === 'confidential_web';
+                const resourceCount = client.resource_grants.length;
+                const callback = client.redirect_uris[0];
+                let callbackHost = callback;
+                if (callback) {
+                  try { callbackHost = new URL(callback).host || callback; } catch { /* Legacy URI */ }
+                }
+                const endpoints = <ClientEndpoints id={client.id} issuer={client.dynamic ? null : project.issuer}
+                  redirectUris={client.redirect_uris} apiClient={!client.oidc_enabled}
+                  secretSlot={confidential && <SecretField label={t(client.oidc_enabled ? 'clientSecret' : 'mcpClientSecret')}
+                    object={client} kind={kind} active={active} sessionKey={details.current_session_id} reveal={revealSecret} />} />;
                 return (
-                  <section className="card" key={application.id} aria-label={application.name}>
-                    <ApplicationHeader name={application.name} enabled={application.enabled}
-                      badge={t(!client.oidc_enabled ? 'apiClientBadge' : client.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
+                  <section className={`card card-collapsible${expanded ? ' is-expanded' : ''}`} key={client.id}
+                    id={cardId} tabIndex={-1} aria-label={client.name}>
+                    <ApplicationHeader name={client.name} enabled={client.enabled} cardId={cardId} expanded={expanded}
+                      onToggle={() => setExpandedApps(cards => toggleCard(cards, client.id))}
+                      copyValue={client.id} copyLabel={t('copyID')}
+                      actions={active && <button type="button" className="btn btn-secondary btn-sm"
+                        onClick={() => setAppDialog({ kind: 'edit', application })}>{t('edit')}</button>}
                       meta={<>
-                        {client.dynamic && <span>{t('dynamicClientBadge')}</span>}
+                        <span>{t(client.dynamic ? 'dynamicClientBadge' : !client.oidc_enabled ? 'apiClientBadge' :
+                          client.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}</span>
                         <span className="mono">{client.token_auth_method}</span>
-                        <span className={client.allow_no_pkce ? 'meta-warning' : undefined}>
-                          {client.allow_no_pkce ? t('legacyNoPKCEEnabled') : t('pkceS256Required')}
-                        </span>
-                        {client.oidc_enabled && <span>
-                          {client.consent_mode === 'explicit' ? t('askForConsent') : t('skipConsentFirstParty')}
+                        {client.dynamic && callbackHost && <span className="mono">{callbackHost}
+                          {client.redirect_uris.length > 1 ? ` +${client.redirect_uris.length - 1}` : ''}
                         </span>}
-                      </>}
-                      launchUrl={client.oidc_enabled ? client.launch_url : undefined} actions={actions} />
-                    <div className="card-body">
-                      <ClientEndpoints id={client.id} issuer={project.issuer} redirectUris={client.redirect_uris} apiClient={!client.oidc_enabled} />
-                      {client.client_type === 'confidential_web' && (
-                        <SecretRotation object={client} kind={client.oidc_enabled ? 'website' : 'mcp-client'} active={active}
-                          change={(name, body) => changeSecret(project, name, body)} />
-                      )}
-                      {client.oidc_enabled && <>
+                        {!client.dynamic && client.oidc_enabled && <span>
+                          {formatPlural(accessByUser?.size ?? 0, { one: 'summaryMembersOne', other: 'summaryMembersOther' })}
+                        </span>}
+                        {(client.dynamic || !client.oidc_enabled || resourceCount > 0) && <span>
+                          {formatPlural(resourceCount, { one: 'summaryResourcesOne', other: 'summaryResourcesOther' })}
+                        </span>}
+                        {(client.dynamic || !client.oidc_enabled) && <span>
+                          {formatPlural(new Set(resourceConnections.map(connection => connection.user_id)).size,
+                            { one: 'summaryConnectedMembersOne', other: 'summaryConnectedMembersOther' })}
+                        </span>}
+                        {!client.dynamic && client.allow_no_pkce && <span className="meta-warning">{t('legacyNoPKCEEnabled')}</span>}
+                        {!client.dynamic && client.previous_secret_expires_at && <span className="meta-warning">{t('rotationActiveSummary')}</span>}
+                      </>} />
+                    <div id={cardId + '-body'} className="card-body" hidden={!expanded}>
+                      {expanded && <>
+                      {client.dynamic ? endpoints : <CardSection title={t('credentialsAndEndpoints')} caption={t('credentialsAndEndpointsCaption')}>
+                        {endpoints}
+                        <div className="meta-inline">
+                          <span>{t(client.allow_no_pkce ? 'legacyNoPKCEEnabled' : 'pkceS256Required')}</span>
+                          {client.oidc_enabled && <>
+                            <span>{t(client.consent_mode === 'explicit' ? 'askForConsent' : 'skipConsentFirstParty')}</span>
+                            {client.launch_url ? <a className="mono" href={client.launch_url} target="_blank" rel="noreferrer">
+                              {client.launch_url}
+                            </a> : <span>{t('launchURLNotSet')}</span>}
+                          </>}
+                        </div>
+                        {confidential && <SecretRotation object={client} kind={kind} active={active} change={changeSecret} />}
+                      </CardSection>}
+                      {!client.dynamic && client.oidc_enabled && <CardSection title={t('signInAccess')} caption={t('signInAccessCaption')}>
                       <div className="form-grid-2">
                         {/* Group Assignments */}
                         <div className="surface-inset">
@@ -1375,8 +1525,10 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                           </ul>
                         </div>
                       )}
-                      </>}
-                      {(!client.oidc_enabled || client.resource_grants.length > 0) && <div className="surface-inset">
+                      </CardSection>}
+                      {(client.dynamic || !client.oidc_enabled || resourceCount > 0 || resourceConnections.length > 0) &&
+                        <CardSection title={t('apiResourceAccess')} caption={client.dynamic ? undefined : t('apiResourceAccessCaption')}>
+                        <div className="surface-inset">
                         <h3>{t('apiResources')}</h3>
                         {client.resource_grants.length === 0 && <p className="field-help">{t('noResourceGrants')}</p>}
                         <ul className="item-list">
@@ -1385,8 +1537,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                               <div className="item-row-title">
                                 <a href={'#resource-' + grant.resource_id} onClick={event => {
                                   event.preventDefault();
-                                  setSection('resources');
-                                  setResourceTarget(grant.resource_id);
+                                  openCard({ section: 'resources', id: grant.resource_id });
                                 }}>{grant.resource_name}</a>
                                 {grant.allow_offline && <span className="tag">{t('offlineAllowed')}</span>}
                               </div>
@@ -1394,8 +1545,8 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                             </div>
                           </li>)}
                         </ul>
-                      </div>}
-                      {(!client.oidc_enabled || resourceConnections.length > 0) && <div className="surface-inset">
+                      </div>
+                      <div className="surface-inset">
                         <h3>{t('memberConnections')}</h3>
                         {resourceConnections.length === 0 && <p className="field-help">{t('noMemberConnections')}</p>}
                         <ul className="item-list">
@@ -1408,11 +1559,15 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                               action={() => changeProject(endpoint + '/disconnect', { id: connection.id, kind: 'resource' })} />}
                           </li>)}
                         </ul>
-                      </div>}
+                      </div>
+                      </CardSection>}
+                      </>}
                     </div>
+                    {expanded && lifecycle}
                   </section>
                 );
               })}
+              </div>
             </div>
           )}
 
@@ -1439,16 +1594,29 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 const active = project.state === 'active';
                 return <ResourceCard key={resource.id} resource={resource} issuer={project.issuer} active={active}
                   memberById={memberById} groupById={groupById} change={changeProject}
-                  changeSecret={(name, body) => changeSecret(project, name, body)}
+                  changeSecret={changeSecret} reveal={revealSecret} sessionKey={details.current_session_id}
+                  expanded={expandedResources.has(resource.id)}
+                  onToggle={() => setExpandedResources(cards => toggleCard(cards, resource.id))}
+                  toggleClient={id => {
+                    const application = applicationById.get(id);
+                    return application ? changeProject('/applications/' + id, {
+                      revision: application.revision, enabled: !application.enabled,
+                    }, 'PATCH') : Promise.resolve();
+                  }}
+                  deleteClient={id => {
+                    const application = applicationById.get(id);
+                    if (application) setAppDialog({ kind: 'delete', application });
+                  }}
                   addClient={() => setAppDialog({ kind: 'add', resourceId: resource.id })}
                   editClient={id => {
                     const application = applicationById.get(id);
                     if (application) setAppDialog({ kind: 'edit', application });
                   }}
-                  actions={active && <div className="btn-group">
+                  actions={active &&
                     <button type="button" className="btn btn-secondary btn-sm" onClick={() => setResourceDialog({ kind: 'edit', resource })}>
                       {t('edit')}
-                    </button>
+                    </button>}
+                  lifecycle={active && <div className="card-footer card-lifecycle-footer">
                     <Form size="sm" variant={resource.enabled ? 'ghost-danger' : 'secondary'} className="form-inline-action"
                       submit={resource.enabled ? t('disable') : t('enable')}
                       action={() => changeProject('/resources/' + resource.id, { revision: resource.revision, enabled: !resource.enabled }, 'PATCH')} />
@@ -1461,7 +1629,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
           )}
 
           {appDialog?.kind === 'delete' ? (
-            <RemoveApplication name={appDialog.application.name}
+            <RemoveApplication name={appDialog.application.name} connector={appDialog.application.dynamic}
               close={() => setAppDialog(undefined)}
               remove={() => changeProject('/applications/' + appDialog.application.id, { revision: appDialog.application.revision }, 'DELETE')} />
           ) : appDialog && (
@@ -1474,7 +1642,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 setResourceDialog({ kind: 'add' });
               }}
               close={() => setAppDialog(undefined)} save={changeProject}
-              register={registerApplication(project)} />
+              register={registerApplication} />
           )}
           {resourceDialog?.kind === 'delete' ? (
             <RemoveApplication resource name={resourceDialog.resource.name}
@@ -1483,7 +1651,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
           ) : resourceDialog && (
             <ResourceEditor resource={resourceDialog.kind === 'edit' ? resourceDialog.resource : undefined}
               close={() => setResourceDialog(undefined)} save={changeProject}
-              register={registerApplication(project)} />
+              register={registerApplication} />
           )}
 
           {/* ---------- AUDIT LOG ---------- */}
@@ -1541,21 +1709,8 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
             attempt={delivery.attempt}
             issued={Boolean(credential)}
             requiresActive
-            title={
-              !credential
-                ? ''
-                : 'links' in credential
-                  ? t('memberInvitation')
-                  : 'url' in credential
-                    ? credential.recovery
-                      ? t('memberPasswordRecovery')
-                      : t('memberInvitation')
-                    : credential.kind === 'mcp-resource'
-                      ? t('resourceIntrospectionCredentials')
-                      : credential.kind === 'mcp-client'
-                        ? t('mcpClientCredentials')
-                        : t('clientCredentials')
-            }
+            title={credential && 'url' in credential && credential.recovery
+              ? t('memberPasswordRecovery') : t('memberInvitation')}
             close={delivery.attempt.close}
             lose={loseDelivery}
           >
@@ -1573,21 +1728,8 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                         {delivery.project.host}
                       </span>
                     </div>
-                    <div
-                      className="kv-item"
-                      style={
-                        'url' in credential || 'links' in credential
-                          ? { gridColumn: '1 / -1' }
-                          : undefined
-                      }
-                    >
-                      <span className="kv-label">
-                        {'url' in credential || 'links' in credential
-                          ? t('recipient')
-                          : credential.kind && credential.kind !== 'website'
-                            ? t('registration')
-                            : t('website')}
-                      </span>
+                    <div className="kv-item" style={{ gridColumn: '1 / -1' }}>
+                      <span className="kv-label">{t('recipient')}</span>
                       <strong className="kv-value">{delivery.target}</strong>
                     </div>
                     {'url' in credential && credential.recovery && (
@@ -1612,29 +1754,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                         </div>
                       </div>
                     )}
-                    {'id' in credential && (
-                      <div className="kv-item">
-                        <span className="kv-label">
-                          {credential.kind === 'mcp-resource'
-                            ? t('resourceID')
-                            : t('clientID')}
-                        </span>
-                        <code className="kv-value">{credential.id}</code>
-                      </div>
-                    )}
-                    {'id' in credential && credential.token_endpoint_auth_method && (
-                      <div className="kv-item">
-                        <span className="kv-label">
-                          {t('tokenAuthenticationMethod')}
-                        </span>
-                        <code
-                          className="kv-value"
-                          data-token-authentication={credential.token_endpoint_auth_method}
-                        >
-                          {credential.token_endpoint_auth_method}
-                        </code>
-                      </div>
-                    )}
                   </div>
                 </div>
 
@@ -1656,7 +1775,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                       />
                     ))}
                   </div>
-                ) : 'url' in credential ? (
+                ) : (
                   <CopyValueField
                     label={
                       credential.recovery
@@ -1670,29 +1789,6 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                         : t('sendThisSingleUseLinkPrivatelyItExpiresInSeven')
                     }
                   />
-                ) : (
-                  <>
-                    {credential.previous_secret_expires_at && (
-                      <Callout tone="info">
-                        {t('previousSecretExpires')}{' '}
-                        <time dateTime={credential.previous_secret_expires_at}>
-                          {formatDateTime(credential.previous_secret_expires_at, { dateStyle: 'medium', timeStyle: 'long' },
-                          )}
-                        </time>
-                      </Callout>
-                    )}
-                    <CopyValueField
-                      label={
-                        credential.kind === 'mcp-resource'
-                          ? t('resourceSecret')
-                          : credential.kind === 'mcp-client'
-                            ? t('mcpClientSecret')
-                            : t('clientSecret')
-                      }
-                      value={credential.secret}
-                      help={t('copyThisSecretNowItIsShownOnce')}
-                    />
-                  </>
                 )}
               </>
             )}

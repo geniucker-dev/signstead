@@ -66,10 +66,10 @@ async function stepUp(page,ageRecords,method,shot) {
   }
   expect((await confirmed).ok()).toBe(true);
   await expect(reauth).toHaveCount(0);
-  const credentials=dialog(page,'Client credentials');
-  await expect(credentials.getByLabel('Client secret',{exact:true})).toBeVisible();
-  await button(credentials,'Done').click();
-  await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  await expect(dialog(page,'Client credentials')).toHaveCount(0);
+  const card=page.getByRole('region',{name,exact:true});
+  await expect(card.getByRole('button',{name:'Show',exact:true})).toBeVisible();
+  await expect(card.getByRole('button',{name:'Copy secret',exact:true})).toBeVisible();
 }
 
 export async function exerciseDelegation({operator,browser,operatorEmail,consolePassword,ageRecords,shot,observe}) {

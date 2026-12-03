@@ -110,7 +110,7 @@ If the policy reports version 1 and revision 0, rewrap and recreate the service.
 )
 ```
 
-**Verify and remove online v1.** From a fresh shell, [check readiness](quickstart.md#2-configure-caddy-and-check-health), test a fresh sign-in, and check any pending TXT handoff. Verify both offline originals and active version 2 before removing the two online v1 paths.
+**Verify and remove online v1.** From a fresh shell, [check readiness](quickstart.md#2-configure-caddy-and-check-health), test a fresh sign-in, check any pending TXT handoff, and reveal an existing stored client or resource secret in `/admin`. Verify both offline originals and active version 2 before removing the two online v1 paths.
 
 ```sh
 (
@@ -134,9 +134,9 @@ Repeat readiness and sign-in checks. Back up the database and keep version 1 off
 
 ### CLI parameters and retries
 
-With all servers stopped and both key versions installed for the operator CLI, use `signstead key kek-status` to read the active version and revision. The arguments to `key rewrap` are source version, destination version, and current revision, for example `signstead key rewrap 1 2 0`. This re-encrypts signing keys, pending DNS challenges, and passkey padding and updates the active policy in one transaction.
+With all servers stopped and both key versions installed for the operator CLI, use `signstead key kek-status` to read the active version and revision. The arguments to `key rewrap` are source version, destination version, and current revision, for example `signstead key rewrap 1 2 0`. This atomically re-encrypts signing keys, pending DNS TXT challenges, passkey padding, and stored current secrets for manually registered confidential OAuth clients and opaque API resources, and updates the active policy in one transaction. Legacy digest-only credentials created before encrypted storage and dynamically registered connector secrets have no stored secret envelope, so they report `0` in the envelope counts until a manual secret is rotated.
 
-Retry a failed or uncertain request with the same arguments. If the same transition already committed, the CLI verifies the result. If the revision moved again, check current policy before starting another transition. Restart with the destination key available and verify readiness, sign-in, and any pending TXT handoff before removing the source key from the online mount.
+Retry a failed or uncertain request with the same arguments. If the same transition already committed, the CLI verifies the result. If the revision moved again, check current policy before starting another transition. Restart with the destination key available and verify readiness, sign-in, any pending TXT handoff, and revealing an existing stored client or resource secret in `/admin` before removing the source key from the online mount.
 
 ## Backup and isolated recovery
 

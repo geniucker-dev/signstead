@@ -1,4 +1,5 @@
 use crate::*;
+use security::{SecretContext, SecretPurpose};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 use zeroize::Zeroizing;
@@ -20,7 +21,17 @@ pub(crate) fn check_files(versions: &[i32]) -> std::result::Result<(), String> {
 impl Keyring {
     #[cfg(test)]
     pub(crate) fn test_only(key: [u8; 32]) -> Self {
-        Self(BTreeMap::from([(1, Zeroizing::new(key))]))
+        Self::test_versions([(1, key)])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_versions(versions: impl IntoIterator<Item = (i32, [u8; 32])>) -> Self {
+        Self(
+            versions
+                .into_iter()
+                .map(|(version, key)| (version, Zeroizing::new(key)))
+                .collect(),
+        )
     }
 
     pub(crate) fn load() -> std::result::Result<Self, String> {
@@ -223,15 +234,16 @@ async fn passkey_decoy(
 pub(crate) async fn initialize(db: &PgPool, keys: &Keyring) -> Result<Zeroizing<[u8; 32]>> {
     let mut tx = db.begin().await?;
     let version = lock_policy(&mut tx, true).await?;
+    let envelopes = lock_envelopes(&mut tx).await?;
     let decoy = passkey_decoy(&mut tx, keys, version).await?;
-    envelopes(&mut tx, keys, version, None).await?;
+    process_envelopes(&mut tx, keys, version, None, envelopes).await?;
     tx.commit().await?;
     Ok(decoy)
 }
 
 pub(crate) async fn status(db: &PgPool) -> Result<Value> {
     let mut tx = db.begin().await?;
-    let version = lock_policy(&mut tx, false).await?;
+    let version = lock_policy(&mut tx, true).await?;
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM kek_policy WHERE singleton")
         .fetch_one(&mut *tx)
         .await?;
@@ -240,17 +252,19 @@ pub(crate) async fn status(db: &PgPool) -> Result<Value> {
     )
     .fetch_all(&mut *tx)
     .await?;
-    let keys: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM signing_keys WHERE encrypted_key IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-    let domains: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM projects WHERE domain_txt_envelope IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
+    let (signing, domains, oauth_clients, api_resources): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM signing_keys WHERE encrypted_key IS NOT NULL),
+            (SELECT count(*) FROM projects WHERE domain_txt_envelope IS NOT NULL),
+            (SELECT count(*) FROM oauth_clients WHERE secret_envelope IS NOT NULL),
+            (SELECT count(*) FROM api_resources WHERE secret_envelope IS NOT NULL)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(
-        json!({"version":version,"revision":revision,"registered_versions":history,"signing_envelopes":keys,"domain_txt_envelopes":domains}),
+        json!({"version":version,"revision":revision,"registered_versions":history,"signing_envelopes":signing,"domain_txt_envelopes":domains,
+            "oauth_client_secret_envelopes":oauth_clients,"api_resource_secret_envelopes":api_resources}),
     )
 }
 
@@ -275,6 +289,7 @@ pub(crate) async fn rewrap(
         return Err(Error::conflict("kek_revision_changed"));
     }
 
+    let envelopes = lock_envelopes(&mut tx).await?;
     let decoy = passkey_decoy(&mut tx, keys, current).await?;
     let target = if retry {
         None
@@ -282,7 +297,8 @@ pub(crate) async fn rewrap(
         remember(&mut tx, keys, to).await?;
         Some(to)
     };
-    let (signing, domains) = envelopes(&mut tx, keys, current, target).await?;
+    let (signing, domains, oauth_clients, api_resources) =
+        process_envelopes(&mut tx, keys, current, target, envelopes).await?;
     if let Some(version) = target {
         let wrapped = security::seal(
             keys.key(version)?,
@@ -305,40 +321,88 @@ pub(crate) async fn rewrap(
             AuditActor::System,
             "kek.rewrapped",
             &format!(
-                "{from}->{to}; revision={next_revision}; signing={signing}; domain_txt={domains}"
+                "{from}->{to}; revision={next_revision}; signing={signing}; domain_txt={domains}; oauth_client_secrets={oauth_clients}; api_resource_secrets={api_resources}"
             ),
         )
         .await?;
     }
     tx.commit().await?;
     Ok(
-        json!({"version":to,"revision":next_revision,"signing_envelopes":signing,"domain_txt_envelopes":domains,"changed":!retry}),
+        json!({"version":to,"revision":next_revision,"signing_envelopes":signing,"domain_txt_envelopes":domains,
+            "oauth_client_secret_envelopes":oauth_clients,"api_resource_secret_envelopes":api_resources,"changed":!retry}),
     )
 }
 
+struct LockedEnvelopes {
+    domains: Vec<(Uuid, String, i32, Vec<u8>)>,
+    signing: Vec<(Uuid, Uuid, i32, Vec<u8>)>,
+    oauth_clients: Vec<SecretEnvelope>,
+    api_resources: Vec<SecretEnvelope>,
+}
+
 // The policy lock prevents new sealed rows until this transaction commits.
-async fn envelopes(
-    tx: &mut Tx<'_>,
-    keys: &Keyring,
-    current: i32,
-    target: Option<i32>,
-) -> Result<(usize, usize)> {
-    let from = keys.key(current)?;
-    let to = target
-        .map(|version| keys.key(version).map(|key| (version, key)))
-        .transpose()?;
-    let domains: Vec<(Uuid, String, i32, Vec<u8>)> = sqlx::query_as(
-        "SELECT id,host,domain_txt_kek_version,domain_txt_envelope FROM projects
-          WHERE domain_txt_envelope IS NOT NULL ORDER BY id FOR UPDATE",
+async fn lock_envelopes(tx: &mut Tx<'_>) -> Result<LockedEnvelopes> {
+    // Project writers lock the project before updating any of its child rows.
+    // The stored version defaults to 1 even when there is no domain envelope.
+    let projects: Vec<(Uuid, Option<String>, Option<i32>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id,host,CASE WHEN domain_txt_envelope IS NOT NULL THEN domain_txt_kek_version END,
+                domain_txt_envelope FROM projects ORDER BY id FOR UPDATE",
     )
     .fetch_all(&mut **tx)
     .await?;
+    let mut domains = Vec::new();
+    for (id, host, version, envelope) in projects {
+        match (version, envelope) {
+            (None, None) => {}
+            (Some(version), Some(envelope)) => {
+                domains.push((id, host.ok_or_else(Error::internal)?, version, envelope));
+            }
+            _ => return Err(Error::internal()),
+        }
+    }
     let signing: Vec<(Uuid, Uuid, i32, Vec<u8>)> = sqlx::query_as(
         "SELECT project_id,kid,kek_version,encrypted_key FROM signing_keys
           WHERE encrypted_key IS NOT NULL ORDER BY project_id,kid FOR UPDATE",
     )
     .fetch_all(&mut **tx)
     .await?;
+    let oauth_clients: Vec<SecretEnvelope> = sqlx::query_as(
+        "SELECT project_id,id,secret_revision,secret_kek_version,secret_envelope FROM oauth_clients
+         WHERE secret_envelope IS NOT NULL ORDER BY project_id,id FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let api_resources: Vec<SecretEnvelope> = sqlx::query_as(
+        "SELECT project_id,id,secret_revision,secret_kek_version,secret_envelope FROM api_resources
+         WHERE secret_envelope IS NOT NULL ORDER BY project_id,id FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(LockedEnvelopes {
+        domains,
+        signing,
+        oauth_clients,
+        api_resources,
+    })
+}
+
+async fn process_envelopes(
+    tx: &mut Tx<'_>,
+    keys: &Keyring,
+    current: i32,
+    target: Option<i32>,
+    envelopes: LockedEnvelopes,
+) -> Result<(i64, i64, i64, i64)> {
+    let LockedEnvelopes {
+        domains,
+        signing,
+        oauth_clients,
+        api_resources,
+    } = envelopes;
+    let from = keys.key(current)?;
+    let to = target
+        .map(|version| keys.key(version).map(|key| (version, key)))
+        .transpose()?;
     for (project, kid, version, copy) in &signing {
         if *version != current {
             return Err(Error::conflict("kek_envelope_version_mismatch"));
@@ -389,5 +453,49 @@ async fn envelopes(
             .await?;
         }
     }
-    Ok((signing.len(), domains.len()))
+    for (purpose, table, rows) in [
+        (SecretPurpose::OAuthClient, "oauth_clients", &oauth_clients),
+        (SecretPurpose::ApiResource, "api_resources", &api_resources),
+    ] {
+        for row in rows {
+            if row.secret_kek_version != current {
+                return Err(Error::conflict("kek_envelope_version_mismatch"));
+            }
+            let ctx = SecretContext {
+                purpose,
+                project: row.project_id,
+                id: row.id,
+                revision: row.secret_revision,
+            };
+            let clear = security::open_secret(from, current, ctx, &row.secret_envelope)?;
+            if let Some((version, key)) = to {
+                let wrapped = security::seal_secret(key, version, ctx, &clear)?;
+                sqlx::query(&format!(
+                    "UPDATE {table} SET secret_kek_version=$3,secret_envelope=$4
+                     WHERE project_id=$1 AND id=$2"
+                ))
+                .bind(row.project_id)
+                .bind(row.id)
+                .bind(version)
+                .bind(wrapped)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+    Ok((
+        signing.len() as i64,
+        domains.len() as i64,
+        oauth_clients.len() as i64,
+        api_resources.len() as i64,
+    ))
+}
+
+#[derive(sqlx::FromRow)]
+struct SecretEnvelope {
+    project_id: Uuid,
+    id: Uuid,
+    secret_revision: Uuid,
+    secret_kek_version: i32,
+    secret_envelope: Vec<u8>,
 }

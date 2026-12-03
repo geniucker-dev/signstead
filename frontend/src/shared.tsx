@@ -753,6 +753,7 @@ export function Form({
   extraActions,
   formId,
   hideSubmit = false,
+  submitLabel,
 }: {
   children?: ReactNode;
   action: (fields: Record<string, string>) => Promise<void>;
@@ -768,6 +769,7 @@ export function Form({
   extraActions?: ReactNode;
   formId?: string;
   hideSubmit?: boolean;
+  submitLabel?: string;
 }) {
   const { formatError, t } = useI18n();
   const [pending, setPending] = useState(false);
@@ -810,7 +812,7 @@ export function Form({
       {!hideSubmit && (
         extraActions ? (
           <div className="btn-group">
-            <button type="submit" className={btnClass} disabled={pending || disabled}>
+            <button type="submit" className={btnClass} aria-label={submitLabel} title={submitLabel} disabled={pending || disabled}>
               {pending ? <span className="spinner" aria-hidden="true" /> : submitIcon ? <Icon name={submitIcon} size={16} /> : null}
               {pending ? (t('working')) : submit}
             </button>
@@ -818,7 +820,7 @@ export function Form({
           </div>
         ) : (
           <div>
-            <button type="submit" className={btnClass} disabled={pending || disabled}>
+            <button type="submit" className={btnClass} aria-label={submitLabel} title={submitLabel} disabled={pending || disabled}>
               {pending ? <span className="spinner" aria-hidden="true" /> : submitIcon ? <Icon name={submitIcon} size={16} /> : null}
               {pending ? (t('working')) : submit}
             </button>

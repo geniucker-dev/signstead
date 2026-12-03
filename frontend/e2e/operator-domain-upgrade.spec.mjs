@@ -1,3 +1,4 @@
+import {ensureCardExpanded} from './console-ui.mjs';
 import {apiRequest,checkedRequest,claimProjectInvitation,createWebsite,createResource,createMcpClient,openInstanceProject,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import {randomUUID} from 'node:crypto';
 import {expect,test} from '@playwright/test';
@@ -285,17 +286,20 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
   const {applications}=await api(account,projectAdminApi+'/applications');
   expect(applications).toEqual(expect.arrayContaining([
     expect.objectContaining({oidc_enabled:true,name:'Legacy website',launch_url:launch,enabled:true,
-      id:credentials.id,redirect_uris:[callback],consent_mode:'implicit'}),
-    expect.objectContaining({oidc_enabled:false,id:client.id,redirect_uris:[clientCallback],
+      id:credentials.id,secret_retrievable:false,redirect_uris:[callback],consent_mode:'implicit'}),
+    expect.objectContaining({oidc_enabled:false,id:client.id,secret_retrievable:false,redirect_uris:[clientCallback],
       resource_grants:[expect.objectContaining({resource_id:resource.id,scopes:[scope],allow_offline:true})]}),
   ]));
   const {resources}=await api(account,projectAdminApi+'/resources');
   expect(resources).toEqual(expect.arrayContaining([
-    expect.objectContaining({name:'Legacy resource',enabled:true,id:resource.id,uri:resourceURI,
+    expect.objectContaining({name:'Legacy resource',enabled:true,id:resource.id,uri:resourceURI,secret_retrievable:false,
       sources:[expect.objectContaining({kind:'member',subject,scope})]}),
   ]));
   await projectNavigation(account).getByRole('button',{name:'Applications',exact:true}).click();
-  await expect(account.getByRole('heading',{name:'Legacy website',exact:true})).toBeVisible();
+  const website=account.getByRole('region',{name:'Legacy website',exact:true});
+  await ensureCardExpanded(website,'Legacy website');
+  await expect(website.locator('.secret-legacy-note')).toContainText('Created before encrypted secret storage was enabled.');
+  await expect(website.getByRole('button',{name:/^(Show|Copy secret)$/})).toHaveCount(0);
   await projectNavigation(account).getByRole('button',{name:'API Resources',exact:true}).click();
   await expect(account.getByRole('heading',{name:'Legacy resource',exact:true})).toBeVisible();
   expect((await userinfo()).status).toBe(200);

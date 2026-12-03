@@ -1,3 +1,4 @@
+import {ensureCardExpanded,revealCardSecret} from './console-ui.mjs';
 import {simulatedFocus} from './console-races.mjs';
 import {createDraft,openExternalCheck,chooseLanguage,claimProjectInvitation,loginProjectAdmin,openInstanceProject} from './console-ui.mjs';
 import { exerciseMcp } from './mcp-flow.mjs';
@@ -183,19 +184,10 @@ async function register(page, issuer, loginUri, {
     await page.bringToFront();
     await simulatedFocus(page);
   }
-  const dialog = page.getByRole('dialog');
-  if (delayedProject) {
-    await expect(dialog).toContainText(delayedProject);
-    await expect(dialog).toContainText(new URL(issuer).host);
-    await expect(dialog).toContainText(name);
-    await page.keyboard.press('Escape');
-    await page.mouse.click(4,4);
-    await expect(dialog).toBeVisible();
-  }
-  const client = await dialog.locator('code:not([data-token-authentication])').innerText();
-  const secret = await dialog.getByLabel('Client secret').inputValue();
-  expect(secret.length).toBe(43);
-  await dialog.getByRole('button',{name:'Done'}).click();
+  const card=page.getByRole('region',{name,exact:true});
+  await expect(card.locator('.card-collapse-trigger')).toHaveAttribute('aria-expanded','true');
+  const client=await card.getByLabel('Client ID',{exact:true}).inputValue();
+  const secret=await revealCardSecret(card,'Client secret');
   if (configure) {
     const configured = await fixtureFetch(rp + '/fixture/config', {
       method:'POST',headers:fixtureHeaders,body:JSON.stringify({issuer,client,secret})
@@ -351,6 +343,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   const first = await register(page,primary,login,{delayedProject:'Personal'});
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'Applications',exact:true}).click();
+  await ensureCardExpanded(page.getByRole('region',{name:'Test website',exact:true}),'Test website');
   await member.goto(login);
   await expect(member.getByRole('heading',{name:'Application access required'})).toBeVisible();
   await expect(member.locator('main')).toContainText(email);
@@ -573,6 +566,7 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await secondMember.close();
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await ensureCardExpanded(page.getByRole('region',{name:'Test website',exact:true}),'Test website');
   const assignedApp=page.locator('section.card').filter({has:page.getByRole('heading',{name:'Test website',exact:true})});
   await assignedApp.getByLabel('Member',{exact:true}).selectOption({label:secondEmail});
   await assignedApp.getByRole('button',{name:'Assign website'}).click();

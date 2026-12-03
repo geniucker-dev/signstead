@@ -1,4 +1,4 @@
-import {apiRequest,checkedRequest,projectAdminApi,projectNavigation} from './console-ui.mjs';
+import {ensureCardExpanded,apiRequest,checkedRequest,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import { expect } from '@playwright/test';
 
 export async function exerciseGroupAccess({
@@ -91,6 +91,7 @@ export async function exerciseGroupAccess({
   expect(roster.groups.filter(group => group.member_ids.includes(grouped)).map(group => group.id)).toEqual([readers]);
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await ensureCardExpanded(app,'Test website');
   await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(0);
   await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
   await expect(app.getByText(groupOnlyEmail+' · Group Readers',{exact:true})).toBeVisible();
@@ -104,6 +105,7 @@ export async function exerciseGroupAccess({
   await update('/grant',{client_id:client.client,user_id:ungrouped,allow:true});
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await ensureCardExpanded(app,'Test website');
   await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(2);
   await expect(app.getByRole('heading',{name:'Group assignments'})).toHaveCount(1);
   await expect(app.getByRole('heading',{name:'Effective configured access',exact:true})).toHaveCount(1);
@@ -177,6 +179,7 @@ export async function exerciseGroupAccess({
   expect(sameName.name).toBe('Readers');
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await ensureCardExpanded(app,'Test website');
   await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(1);
   await update('/groups/'+readers+'/grant',{client_id:client.client,allow:true});
   await update('/grant',{client_id:client.client,user_id:grouped,allow:true});
@@ -185,6 +188,7 @@ export async function exerciseGroupAccess({
     await update('/member/status',{id:grouped,disabled});
     await page.reload();
     await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+    await ensureCardExpanded(app,'Test website');
     await expect(groupedAccess).toBeVisible();
     if (disabled) await expect(groupedAccess).toContainText('Unavailable: member disabled');
     else await expect(groupedAccess).not.toContainText('Unavailable: member disabled');
@@ -193,5 +197,6 @@ export async function exerciseGroupAccess({
   await update('/groups/'+readers+'/grant',{client_id:client.client,allow:false});
   await page.reload();
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:/^Applications/}).click();
+  await ensureCardExpanded(app,'Test website');
   await expect(app.getByRole('button',{name:'Remove access',exact:true})).toHaveCount(1);
 }

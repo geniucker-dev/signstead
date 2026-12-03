@@ -29,6 +29,10 @@ pub(crate) fn router() -> Router<App> {
         .route("/api/project/admin/grant", post(grant))
         .route("/api/project/admin/secrets", post(secret_rotation::change))
         .route(
+            "/api/project/admin/secrets/reveal",
+            post(secret_rotation::reveal),
+        )
+        .route(
             "/api/project/admin/recover",
             post(project_recovery::issue_member),
         )
@@ -72,6 +76,18 @@ pub(crate) async fn write(
 ) -> Result<(Tx<'static>, AdminSession)> {
     let tx = project::changing_session(app, project).await?;
     authorize(tx, headers, project, true, true).await
+}
+
+pub(crate) async fn write_with_kek(
+    app: &App,
+    headers: &HeaderMap,
+    project: &Project,
+) -> Result<(Tx<'static>, AdminSession, i32)> {
+    let mut tx = app.0.db.begin().await?;
+    let version = kek::write_version(&mut tx, &app.0.keys).await?;
+    project::require_active(&mut tx, project, "FOR UPDATE").await?;
+    let (tx, actor) = authorize(tx, headers, project, true, true).await?;
+    Ok((tx, actor, version))
 }
 
 pub(crate) async fn write_with_authority(

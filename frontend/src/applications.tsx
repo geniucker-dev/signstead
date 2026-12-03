@@ -1,6 +1,6 @@
 import { ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
-import { useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl, StatusBadge } from './shared';
 import type { SecretState } from './secret_rotation';
 
@@ -23,6 +23,9 @@ export type ResourceClient = Pick<ResourceGrant, 'scopes' | 'allow_offline'> & {
   name: string;
   enabled: boolean;
   token_endpoint_auth_method: string;
+  secret_revision: string | null;
+  secret_retrievable: boolean;
+  previous_secret_expires_at: string | null;
   dynamic?: boolean;
 };
 export type ResourceSource = { scope: string; kind: 'member' | 'group'; subject: string };
@@ -216,9 +219,10 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
   const [allowNoPkce, setAllowNoPkce] = useState(application?.allow_no_pkce ?? false);
   const [grants, setGrants] = useState<Record<string, GrantOptions>>(() => {
     if (application) return Object.fromEntries(application.resource_grants.map(grant => [grant.resource_id, grant]));
-    const initialResource = resourceId ?? (resources.length === 1 ? resources[0].id : undefined);
+    const initialResource = resourceId ?? (kind === 'api' && resources.length === 1 ? resources[0].id : undefined);
     return initialResource ? { [initialResource]: emptyGrant } : {};
   });
+  const [apiAccessOpen, setApiAccessOpen] = useState(false);
   const oidc = kind !== 'api';
   const native = kind === 'native' || (kind === 'api' && apiClientType === 'native_public');
   const needsResource = !oidc && !application && resources.length === 0;
@@ -233,9 +237,8 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
   const initialGrants = application?.resource_grants ?? [];
   const invalidGrants = resourceGrants.some(grant => !grant.scopes.length
     && !initialGrants.some(initial => initial.resource_id === grant.resource_id && !initial.scopes.length));
-  const submittedGrants = oidc && !application ? [] : resourceGrants;
-  const missingGrants = !oidc && !submittedGrants.length;
-  const blockedGrants = ((application || !oidc) && invalidGrants) || (missingGrants && (!application || resources.length > 0));
+  const missingGrants = !oidc && !resourceGrants.length;
+  const blockedGrants = invalidGrants || (missingGrants && (!application || resources.length > 0));
 
   function selectResource(id: string, selected: boolean) {
     setGrants(current => {
@@ -245,6 +248,51 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
       return next;
     });
   }
+
+  const resourceFields = (
+    <fieldset className="application-fields">
+      <legend className="field-label">{t('apiResources')}</legend>
+      {resources.map(resource => {
+        const options = grants[resource.id];
+        return <div key={resource.id} className="surface-inset">
+          <label className="check-row">
+            <input type="checkbox" checked={Boolean(options)} onChange={event => selectResource(resource.id, event.target.checked)} />
+            <strong>{resource.name}</strong>
+          </label>
+          {options && <>
+            <fieldset className="application-fields">
+              <legend className="field-label">{t('scopes')}</legend>
+              {resource.scopes.map(scope => <label className="check-row" key={scope.scope}>
+                <input type="checkbox" checked={options.scopes.includes(scope.scope)} onChange={event => {
+                  const selected = event.target.checked;
+                  setGrants(current => {
+                    const options = current[resource.id];
+                    if (!options) return current;
+                    const scopes = selected ? [...options.scopes, scope.scope] : options.scopes.filter(item => item !== scope.scope);
+                    return { ...current, [resource.id]: { ...options, scopes } };
+                  });
+                }} />
+                <span><code>{scope.scope}</code> · {scope.description}</span>
+              </label>)}
+            </fieldset>
+            <label className="check-row">
+              <input type="checkbox" checked={options.allow_offline} onChange={event => {
+                const allow_offline = event.target.checked;
+                setGrants(current => {
+                  const options = current[resource.id];
+                  return options ? { ...current, [resource.id]: { ...options, allow_offline } } : current;
+                });
+              }} />
+              <span>{t('allowThisClientToRequestOfflineAccess')}</span>
+            </label>
+          </>}
+        </div>;
+      })}
+      {blockedGrants && <p className="field-help" role="status">
+        {t(missingGrants ? 'selectAnApiResource' : 'selectScopesForEachApiResource')}
+      </p>}
+    </fieldset>
+  );
 
   return (
     <ModalDialog open wide onClose={close} title={application ? t('editApplication') : t('addApplication')}>
@@ -256,7 +304,7 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
           action={async fields => {
             const body = {
               name: fields.name, redirect_uris: redirects, token_auth_method: native ? 'none' : method,
-              resource_grants: submittedGrants,
+              resource_grants: resourceGrants,
               ...(oidc ? {
                 launch_url: fields.launch_url || null, consent_mode: consent,
                 allow_no_pkce: !native && method === 'client_secret_post' && allowNoPkce,
@@ -274,7 +322,18 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
               <div className="choice-grid application-kind-grid">
                 {applicationKinds.map(choice => (
                   <label key={choice.value} className={'choice-card' + (choice.value === kind ? ' is-selected' : '')}>
-                    <input type="radio" name="application_type" aria-label={t(choice.label)} aria-describedby={descriptionId + choice.value} checked={choice.value === kind} onChange={() => setKind(choice.value)} />
+                    <input type="radio" name="application_type" aria-label={t(choice.label)} aria-describedby={descriptionId + choice.value} checked={choice.value === kind} onChange={() => {
+                      setGrants(current => {
+                        if (choice.value === 'api' && resources.length === 1 && !Object.keys(current).length) {
+                          return { [resources[0].id]: emptyGrant };
+                        }
+                        if (kind === 'api' && choice.value !== 'api') {
+                          return Object.fromEntries(Object.entries(current).filter(([, grant]) => grant.scopes.length));
+                        }
+                        return current;
+                      });
+                      setKind(choice.value);
+                    }} />
                     <span className="choice-card-title">{t(choice.label)}</span>
                     <span className="choice-card-desc" id={descriptionId + choice.value}>{t(choice.help)}</span>
                   </label>
@@ -322,50 +381,18 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
                   )}
                 </div>
               </details>}
-              {(!oidc || application) && resources.length > 0 && (
-                <fieldset className="application-fields">
-                  <legend className="field-label">{t('apiResources')}</legend>
-                  {resources.map(resource => {
-                    const options = grants[resource.id];
-                    return <div key={resource.id} className="surface-inset">
-                      <label className="check-row">
-                        <input type="checkbox" checked={Boolean(options)} onChange={event => selectResource(resource.id, event.target.checked)} />
-                        <strong>{resource.name}</strong>
-                      </label>
-                      {options && <>
-                        <fieldset className="application-fields">
-                          <legend className="field-label">{t('scopes')}</legend>
-                          {resource.scopes.map(scope => <label className="check-row" key={scope.scope}>
-                            <input type="checkbox" checked={options.scopes.includes(scope.scope)} onChange={event => {
-                              const selected = event.target.checked;
-                              setGrants(current => {
-                                const options = current[resource.id];
-                                if (!options) return current;
-                                const scopes = selected ? [...options.scopes, scope.scope] : options.scopes.filter(item => item !== scope.scope);
-                                return { ...current, [resource.id]: { ...options, scopes } };
-                              });
-                            }} />
-                            <span><code>{scope.scope}</code> · {scope.description}</span>
-                          </label>)}
-                        </fieldset>
-                        <label className="check-row">
-                          <input type="checkbox" checked={options.allow_offline} onChange={event => {
-                            const allow_offline = event.target.checked;
-                            setGrants(current => {
-                              const options = current[resource.id];
-                              return options ? { ...current, [resource.id]: { ...options, allow_offline } } : current;
-                            });
-                          }} />
-                          <span>{t('allowThisClientToRequestOfflineAccess')}</span>
-                        </label>
-                      </>}
-                    </div>;
-                  })}
-                  {blockedGrants && <p className="field-help" role="status">
-                    {t(missingGrants ? 'selectAnApiResource' : 'selectScopesForEachApiResource')}
-                  </p>}
-                </fieldset>
-              )}
+              {resources.length > 0 && (oidc ? (
+                <details className="disclosure" open={apiAccessOpen} onToggle={event => setApiAccessOpen(event.currentTarget.open)}>
+                  <summary>
+                    <span className="disclosure-summary-label">
+                      {t('optionalApiResourceAccess')}
+                      {resourceGrants.length > 0 && <span className="tab-count">{resourceGrants.length}</span>}
+                    </span>
+                    <Icon name="chevron-down" size={16} />
+                  </summary>
+                  <div className="disclosure-body">{resourceFields}</div>
+                </details>
+              ) : resourceFields)}
             </>
           )}
         </Form>
@@ -484,12 +511,12 @@ export function ResourceEditor({ resource, close, save, register }: {
   </ModalDialog>;
 }
 
-export function RemoveApplication({ name, resource, close, remove }: {
-  name: string; resource?: boolean; close: () => void; remove: () => Promise<void>
+export function RemoveApplication({ name, resource, connector, close, remove }: {
+  name: string; resource?: boolean; connector?: boolean; close: () => void; remove: () => Promise<void>
 }) {
   const { t } = useI18n();
 
-  const label = resource ? t('deleteApiResource') : t('deleteApplication');
+  const label = t(resource ? 'deleteApiResource' : connector ? 'deleteConnector' : 'deleteApplication');
   return (
     <ModalDialog open onClose={close} title={label} description={name}>
       <div className="form-stack">
@@ -497,7 +524,7 @@ export function RemoveApplication({ name, resource, close, remove }: {
           extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}>
           <label className="check-row">
             <input required type="checkbox" />
-            <span>{t('permanentlyDeleteThisConfigurationAndRevokeItsActiveConnections')}</span>
+            <span>{t(connector ? 'deleteConnectorConfirm' : 'permanentlyDeleteThisConfigurationAndRevokeItsActiveConnections')}</span>
           </label>
         </Form>
       </div>
@@ -505,50 +532,98 @@ export function RemoveApplication({ name, resource, close, remove }: {
   );
 }
 
-export function ApplicationHeader({ name, badge, enabled, launchUrl, actions, meta }: { name: string; badge: string; enabled: boolean; launchUrl?: string | null; actions?: ReactNode; meta?: ReactNode }) {
+function QuickCopyButton({ value, label }: { value: string; label: string }) {
   const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const generation = useRef(0);
+  useEffect(() => () => {
+    generation.current++;
+    clearTimeout(timer.current);
+  }, [value]);
+  return <button type="button" className="btn btn-ghost btn-sm card-copy-btn" onClick={async event => {
+    event.stopPropagation();
+    const request = ++generation.current;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (request !== generation.current) return;
+      clearTimeout(timer.current);
+      setCopied(true);
+      timer.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // The field remains available in the expanded card.
+    }
+  }}>
+    <Icon name={copied ? 'check' : 'copy'} size={15} /> {copied ? t('copied') : label}
+  </button>;
+}
 
+export function ApplicationHeader({ name, enabled, cardId, expanded, onToggle, copyValue, copyLabel, actions, meta }: {
+  name: string; enabled: boolean; cardId: string; expanded: boolean; onToggle: () => void;
+  copyValue: string; copyLabel: string; actions?: ReactNode; meta: ReactNode;
+}) {
+  const { t } = useI18n();
   return (
-    <div className="card-header">
+    <div className="card-header card-header-collapsible">
       <div className="card-header-copy">
         <div className="item-row-title">
-          <h2>{name}</h2>
+          <h2 className="card-collapse-heading">
+            <button type="button" className="card-collapse-trigger" id={cardId + '-trigger'}
+              aria-expanded={expanded} aria-controls={cardId + '-body'} onClick={onToggle}>
+              <Icon name="chevron-down" size={16} /> {name}
+            </button>
+          </h2>
           <StatusBadge tone={enabled ? 'success' : 'neutral'}>
             {enabled ? t('enabled') : t('disabled')}
           </StatusBadge>
         </div>
-        <div className="meta-inline"><span>{badge}</span>{meta}</div>
-        {launchUrl
-          ? <a className="card-description mono" target="_blank" rel="noreferrer" href={launchUrl}>{launchUrl}</a>
-          : launchUrl === null && <p className="card-description">{t('launchURLNotSet')}</p>}
+        <div className="meta-inline card-collapse-meta">{meta}</div>
       </div>
-      {actions}
+      <div className="card-header-actions btn-group" onClick={event => event.stopPropagation()}>
+        <QuickCopyButton key={copyValue} value={copyValue} label={copyLabel} />
+        {actions}
+      </div>
     </div>
   );
 }
 
-export function ClientEndpoints({ id, redirectUris, issuer, apiClient }: {
-  id: string; redirectUris?: string[]; issuer?: string | null; apiClient?: boolean
+export function CardSection({ title, caption, children }: {
+  title: string; caption?: string; children: ReactNode;
+}) {
+  return <div className="card-section">
+    <div className="card-section-header">
+      <h3>{title}</h3>
+      {caption && <p className="section-caption">{caption}</p>}
+    </div>
+    {children}
+  </div>;
+}
+
+export function ClientEndpoints({ id, redirectUris, issuer, apiClient, secretSlot }: {
+  id: string; redirectUris?: string[]; issuer?: string | null; apiClient?: boolean; secretSlot?: ReactNode
 }) {
   const { t } = useI18n();
 
   return (
     <div className="application-endpoints">
       <CopyValueField label={t('clientID')} value={id} />
-      {issuer && (
-        <>
-          <CopyValueField label={t('issuerURL')} value={issuer} />
-          <CopyValueField
-            label={apiClient ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
-            value={issuer + (apiClient ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
-        </>
-      )}
+      {secretSlot}
       {redirectUris?.length ? (
         <div className="field field-full copy-field">
           <span className="field-label">{t('redirectURIs')}</span>
           <ul className="application-uri-list mono">{redirectUris.map(uri => <li key={uri}>{uri}</li>)}</ul>
         </div>
       ) : null}
+      {issuer && (
+        <details className="disclosure">
+          <summary><span>{t('protocolDiscovery')}</span><Icon name="chevron-down" size={16} /></summary>
+          <div className="disclosure-body">
+            <CopyValueField label={t('issuerURL')} value={issuer} />
+            <CopyValueField label={apiClient ? t('oauthMetadataURL') : t('oidcDiscoveryURL')}
+              value={issuer + (apiClient ? '/.well-known/oauth-authorization-server' : '/.well-known/openid-configuration')} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }

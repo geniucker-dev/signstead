@@ -1,4 +1,4 @@
-import {checkedRequest,loginProjectAdmin,openInstanceProject,projectAdminApi} from './console-ui.mjs';
+import {ensureCardExpanded,revealCardSecret,revealSecret,checkedRequest,loginProjectAdmin,openInstanceProject,projectAdminApi} from './console-ui.mjs';
 import {expect} from '@playwright/test';
 import {backgroundAuthorization,firstAuthorizationFocus,foregroundAuthorization,holdAuthorizationRead,mountWithoutFocus} from './pending-authorization.mjs';
 import {fixtureFetch, primary, secondary, rp} from './network.mjs';
@@ -13,18 +13,6 @@ const definitions=[
 
 async function fixture(path,body) {
   return fixtureFetch(rp+path,{method:'POST',headers:fixtureHeaders,body:JSON.stringify(body)});
-}
-
-async function delivery(page,label) {
-  const dialog=page.getByRole('dialog');
-  await expect(dialog.getByLabel(label)).toBeVisible();
-  const result={id:await dialog.locator('code:not([data-token-authentication])').innerText(),secret:await dialog.getByLabel(label).inputValue()};
-  if(label==='MCP client secret') {
-    result.token_auth_method=await dialog.locator('[data-token-authentication]').innerText();
-    expect(result.token_auth_method).toBe('client_secret_basic');
-  }
-  await dialog.getByRole('button',{name:'Done',exact:true}).click();
-  return result;
 }
 
 async function fillResource(page,name,uri) {
@@ -42,6 +30,7 @@ async function fillResource(page,name,uri) {
 }
 
 async function registerClient(page,region,name,scopes,offline=false) {
+  await ensureCardExpanded(region);
   await region.getByRole('button',{name:'Add client for this resource',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Add application',exact:true});
   await dialog.getByLabel('Application name',{exact:true}).fill(name);
@@ -51,11 +40,14 @@ async function registerClient(page,region,name,scopes,offline=false) {
   await expect(offlineAccess).not.toBeChecked();
   await offlineAccess.setChecked(offline);
   await dialog.getByRole('button',{name:'Add application',exact:true}).click();
-  return delivery(page,'MCP client secret');
+  await expect(dialog).toHaveCount(0);
+  const {applications}=await checkedRequest(page,projectAdminApi+'/workspace');
+  const client=applications.find(row=>row.name===name);
+  return {id:client.id,token_auth_method:client.token_auth_method,secret:await revealSecret(page,'mcp-client',client)};
 }
 
 async function setOfflineAccess(page,client,allowed) {
-  await client.getByRole('button',{name:'Edit application',exact:true}).click();
+  await client.getByRole('button',{name:'Edit',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Edit application',exact:true});
   const offline=dialog.getByRole('checkbox',{name:'Allow this client to request offline access',exact:true});
   await expect(offline).toBeChecked({checked:!allowed});
@@ -68,9 +60,10 @@ async function setOfflineAccess(page,client,allowed) {
 async function registerResource(page,name,uri) {
   await page.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   await fillResource(page,name,uri);
-  const result=await delivery(page,'Resource secret');
-  await expect(page.getByRole('region',{name,exact:true}).getByText('No permissions assigned.',{exact:true})).toBeVisible();
-  return result;
+  const card=page.getByRole('region',{name,exact:true});
+  await expect(card.getByText('No permissions assigned.',{exact:true})).toBeVisible();
+  const id=await card.getByLabel('Resource ID',{exact:true}).inputValue();
+  return {id,secret:await revealCardSecret(card,'Resource secret')};
 }
 
 async function postFromPage(page,path,body,area='console') {
@@ -186,9 +179,10 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
   await owner.reload();
   await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
   const region=owner.getByRole('region',{name:resourceName,exact:true});
+  await ensureCardExpanded(region,resourceName);
   const resourceID=resource.id;
   await expect(region.getByLabel('Resource ID',{exact:true})).toHaveValue(resourceID);
-  await expect(owner.getByLabel('Resource secret')).toHaveCount(0);
+  await expect(region.getByLabel('Resource secret',{exact:true})).toHaveValue('••••••••••••••••');
   const client=await registerClient(owner,region,'Local sample reader',[scope,'sample.summary']);
   const subject=await directory(owner,email);
   expect((await fixture('/fixture/mcp/config',{issuer:primary,uri:resourceURI,resourceID,
@@ -318,6 +312,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     expect(await call(browserClient)).toMatchObject({status:401,body:{error:'invalid_token'}});
     await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
     await applyPermission(region,email);
+    await ensureCardExpanded(region,resourceName);
     await expect(direct).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
 
@@ -333,6 +328,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     await allow(browserClient);
     await owner.reload();
     await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
+    await ensureCardExpanded(region,resourceName);
     await region.getByRole('button',{name:'Disconnect member',exact:true}).click();
     await expect(region.getByText('No member connections.',{exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
@@ -349,11 +345,11 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     expect((await fixture('/fixture/mcp/online',{online:true})).status).toBe(204);
     expect((await call(browserClient)).status).toBe(200);
 
-    await region.locator('.card-header').getByRole('button',{name:'Disable',exact:true}).click();
-    await expect(region.locator('.card-header').getByRole('button',{name:'Enable',exact:true})).toBeVisible();
+    await region.locator('.card-footer').getByRole('button',{name:'Disable',exact:true}).click();
+    await expect(region.locator('.card-footer').getByRole('button',{name:'Enable',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
-    await region.locator('.card-header').getByRole('button',{name:'Enable',exact:true}).click();
-    await expect(region.locator('.card-header').getByRole('button',{name:'Disable',exact:true})).toBeVisible();
+    await region.locator('.card-footer').getByRole('button',{name:'Enable',exact:true}).click();
+    await expect(region.locator('.card-footer').getByRole('button',{name:'Disable',exact:true})).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     await connect(browserClient);
     await allow(browserClient);
@@ -380,6 +376,7 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     });
     await loginProjectAdmin(owner,primary,projectAdminEmail,consolePassword);
     await owner.getByRole('navigation',{name:'Project admin'}).getByRole('button',{name:'API Resources',exact:true}).click();
+    await ensureCardExpanded(region,resourceName);
     await expect(direct).toBeVisible();
     expect((await call(browserClient)).status).toBe(401);
     expect((await fixtureFetch(secondary+'/.well-known/openid-configuration')).status).toBe(200);
@@ -667,6 +664,7 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
     const navigation=owner.getByRole('navigation',{name:'Project admin'});
     await navigation.getByRole('button',{name:'Applications',exact:true}).click();
     const application=owner.getByRole('region',{name:'Offline sample reader',exact:true});
+    await ensureCardExpanded(application,'Offline sample reader');
     await application.getByRole('button',{name:'Disable',exact:true}).click();
     await application.getByRole('button',{name:'Enable',exact:true}).click();
     await expect(application.getByRole('button',{name:'Disable',exact:true})).toBeVisible();
@@ -674,11 +672,11 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await approveOffline(first,'offline');
-    await region.locator('.card-header').getByRole('button',{name:'Disable',exact:true}).click();
-    await expect(region.locator('.card-header').getByRole('button',{name:'Enable',exact:true})).toBeVisible();
+    await region.locator('.card-footer').getByRole('button',{name:'Disable',exact:true}).click();
+    await expect(region.locator('.card-footer').getByRole('button',{name:'Enable',exact:true})).toBeVisible();
     expect(await metadata()).toEqual(['authorization_code']);
-    await region.locator('.card-header').getByRole('button',{name:'Enable',exact:true}).click();
-    await expect(region.locator('.card-header').getByRole('button',{name:'Disable',exact:true})).toBeVisible();
+    await region.locator('.card-footer').getByRole('button',{name:'Enable',exact:true}).click();
+    await expect(region.locator('.card-footer').getByRole('button',{name:'Disable',exact:true})).toBeVisible();
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
 
     await approveOffline(first,'offline');

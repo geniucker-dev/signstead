@@ -271,6 +271,88 @@ pub fn open_domain_txt(
     String::from_utf8(value).map_err(|_| Error::internal())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SecretPurpose {
+    OAuthClient,
+    ApiResource,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SecretContext {
+    pub purpose: SecretPurpose,
+    pub project: Uuid,
+    pub id: Uuid,
+    pub revision: Uuid,
+}
+
+impl SecretContext {
+    fn aad(self, version: i32) -> String {
+        let purpose = match self.purpose {
+            SecretPurpose::OAuthClient => "oauth-client-secret",
+            SecretPurpose::ApiResource => "api-resource-secret",
+        };
+        let Self {
+            project,
+            id,
+            revision,
+            ..
+        } = self;
+        format!("signstead:{purpose}:v{version}:{project}:{id}:{revision}")
+    }
+}
+
+pub(crate) fn seal_secret(
+    kek: &[u8; 32],
+    version: i32,
+    ctx: SecretContext,
+    clear: &[u8],
+) -> Result<Vec<u8>> {
+    seal(kek, ctx.aad(version).as_bytes(), clear)
+}
+
+pub(crate) fn open_secret(
+    kek: &[u8; 32],
+    version: i32,
+    ctx: SecretContext,
+    envelope: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    open(kek, ctx.aad(version).as_bytes(), envelope)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| Error::conflict("kek_envelope_authentication_failed"))
+}
+
+pub(crate) struct SealedSecret {
+    pub revision: Uuid,
+    pub digest: Vec<u8>,
+    pub envelope: Vec<u8>,
+}
+
+impl SealedSecret {
+    pub(crate) fn generate(
+        kek: &[u8; 32],
+        version: i32,
+        purpose: SecretPurpose,
+        project: Uuid,
+        id: Uuid,
+    ) -> Result<Self> {
+        let revision = Uuid::new_v4();
+        let ctx = SecretContext {
+            purpose,
+            project,
+            id,
+            revision,
+        };
+        let clear = zeroize::Zeroizing::new(token());
+        let digest = digest(&clear);
+        let envelope = seal_secret(kek, version, ctx, clear.as_bytes())?;
+        Ok(Self {
+            revision,
+            digest,
+            envelope,
+        })
+    }
+}
+
 pub(crate) fn seal(kek: &[u8; 32], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     let nonce = random::<12>();
     let mut envelope = nonce.to_vec();

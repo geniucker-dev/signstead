@@ -1,10 +1,10 @@
+import {checkedRequest,chooseLanguage,createActiveProject,ensureCardExpanded,projectAdminApi,revealCardSecret} from './console-ui.mjs';
 import {expect,test} from '@playwright/test';
 import {createHash,createPublicKey,randomBytes,verify} from 'node:crypto';
 import {mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {chooseLanguage,createActiveProject} from './console-ui.mjs';
 import {admin,fixtureFetch,primary,rp} from './network.mjs';
 
 const password='synthetic applications fixture password';
@@ -48,13 +48,12 @@ async function screenshot(page,name,{sidebar=false,desktopTarget,mobileDetail}={
   await page.setViewportSize(desktop);
 }
 
-async function registerCredentials(page) {
-  const delivery=dialog(page,'Client credentials');
-  await expect(button(delivery,'Done')).toBeVisible();
-  const client=await delivery.locator('code:not([data-token-authentication])').innerText();
-  const secret=await delivery.getByLabel('Client secret',{exact:true}).inputValue();
-  await button(delivery,'Done').click();
-  return {client,secret};
+async function registerCredentials(page,name) {
+  const application=card(page,name);
+  await expect(application.locator('.card-collapse-trigger')).toHaveAttribute('aria-expanded','true');
+  await expect(dialog(page,'Client credentials')).toHaveCount(0);
+  const client=await application.getByLabel('Client ID',{exact:true}).inputValue();
+  return {client,secret:await revealCardSecret(application,'Client secret')};
 }
 
 
@@ -248,22 +247,25 @@ async function exerciseDynamicJwt(page, member, navigation) {
 
   const endpoints = resourceCard.locator('.application-endpoints');
   const primaryEndpoints = endpoints.locator(':scope > .copy-field').getByRole('textbox');
-  await expect(primaryEndpoints).toHaveCount(4);
+  await expect(primaryEndpoints).toHaveCount(3);
   await expect(primaryEndpoints.first()).toHaveAccessibleName('Resource URI');
   for (const [label, value] of [
     ['Resource URI', uri], ['JWKS URL', primary + '/oauth/jwks'],
-    ['Issuer URL', primary], ['Registration endpoint', primary + '/oauth/register'],
+    ['Registration endpoint', primary + '/oauth/register'],
   ]) {
     const field = endpoints.getByRole('textbox', { name: label, exact: true });
     await expect(field).toBeVisible();
     await expect(field).toHaveValue(value);
   }
   const protocol = endpoints.locator('details.disclosure');
+  const issuerUrl = protocol.getByLabel('Issuer URL', { exact: true });
+  await expect(issuerUrl).toBeHidden();
   const metadataUrl = protocol.getByLabel('OAuth Metadata URL', { exact: true });
   const resourceId = protocol.getByLabel('Resource ID', { exact: true });
   await expect(metadataUrl).toBeHidden();
   await expect(resourceId).toBeHidden();
   await protocol.locator('summary').getByText('Protocol endpoints', { exact: true }).click();
+  await expect(issuerUrl).toHaveValue(primary);
   await expect(metadataUrl).toBeVisible();
   await expect(metadataUrl).toHaveValue(primary + '/.well-known/oauth-authorization-server');
   await expect(resourceId).toBeVisible();
@@ -324,6 +326,7 @@ async function exerciseDynamicJwt(page, member, navigation) {
   expect(token_endpoint_auth_method).toBe('none');
   await page.reload();
   await button(navigation, 'API Resources').click();
+  await ensureCardExpanded(resourceCard,name);
   await expect(resourceCard.getByRole('heading', { name: connector })).toHaveCount(0);
 
   const flow = authorization(client_id, redirect);
@@ -368,21 +371,61 @@ async function exerciseDynamicJwt(page, member, navigation) {
 
   await page.reload();
   await button(navigation, 'API Resources').click();
-  const resourceConnector = resourceCard.locator('.surface-inset').filter({
+  await ensureCardExpanded(resourceCard,name);
+  const resourceConnector = resourceCard.locator('.resource-client-row').filter({
     has: page.getByRole('heading', { name: connector, exact: true }),
   });
   await expect(resourceConnector.locator('.meta-inline').getByText('Dynamic', { exact: true })).toBeVisible();
+  await button(resourceConnector,'Edit').click();
+  await expect(dialog(page,'Edit application')).toBeVisible();
+  await button(dialog(page,'Edit application'),'Cancel').click();
+  await button(resourceConnector,`Disable ${connector} across project`).click();
+  await button(resourceConnector,`Enable ${connector} across project`).click();
+  await expect(button(resourceConnector,`Disable ${connector} across project`)).toBeVisible();
   await button(navigation, 'Applications').click();
-  await expect(card(page, connector).locator('.card-header .meta-inline').getByText('Dynamic', { exact: true })).toBeVisible();
+  const connectorsTab=page.getByRole('tab',{name:/Dynamic connectors/});
+  await connectorsTab.click();
+  const connectorCard=card(page,connector);
+  await expect(connectorCard.locator('.card-header .meta-inline').getByText('Dynamic', { exact: true })).toBeVisible();
+  await expect(connectorCard.locator('.card-collapse-trigger')).toHaveAttribute('aria-expanded','false');
+  const hash='#'+await connectorCard.getAttribute('id');
+  await page.evaluate(hash=>{location.hash=hash;},hash);
+  await expect(connectorCard).toBeFocused();
+  await expect(connectorCard.getByLabel('Client ID',{exact:true})).toHaveValue(client_id);
+  await expect(connectorCard.getByLabel('Issuer URL',{exact:true})).toHaveCount(0);
+  await expect(connectorCard.getByRole('button',{name:'Show',exact:true})).toHaveCount(0);
+  await page.reload();
+  await expect(connectorsTab).toHaveAttribute('aria-selected','true');
+  await expect(connectorCard).toBeFocused();
+  await page.evaluate(()=>history.replaceState(null,'',location.pathname+location.search));
 
   await button(navigation, 'API Resources').click();
+  await ensureCardExpanded(resourceCard,name);
   await editResource.click();
   await offline.check();
   await button(edit, 'Save changes').click();
   await expect(edit).toHaveCount(0);
   await expect(resourceMeta.getByText('Dynamic offline', { exact: true })).toBeVisible();
   await exerciseMcpIdentity(member, { name, uri, redirect: rp + '/chatgpt-callback', offline: true });
+  await page.bringToFront();
+  await page.reload();
+  await button(navigation, 'API Resources').click();
+  await ensureCardExpanded(resourceCard,name);
+  const {applications}=await checkedRequest(page,projectAdminApi+'/workspace');
+  for (const app of applications.filter(app=>app.dynamic)) {
+    const row=resourceCard.locator('.resource-client-row').filter({
+      has:page.getByRole('heading',{name:app.name,exact:true}),
+    });
+    await expect(row).toBeVisible();
+    await button(row,'Delete').click();
+    const deletion=dialog(page,'Delete connector');
+    await deletion.getByRole('checkbox').check();
+    await button(deletion,'Delete connector').click();
+    await expect(row).toHaveCount(0);
+  }
   await button(navigation, 'Applications').click();
+  await expect(page.getByRole('tab',{name:/Dynamic connectors/})).toHaveCount(0);
+  await expect(card(page,renamedWebsite)).toBeVisible();
 }
 
 test('unified applications, exact redirects, public CLI, explicit consent and system languages',async({page,browser})=>{
@@ -501,8 +544,15 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
       mobileDetail:{name:'advanced',target:add.getByRole('radiogroup',{name:'Token authentication'})},
     });
     await button(add,'Add application').click();
-    const oidc=await registerCredentials(page);
+    const oidc=await registerCredentials(page,website);
     const original=card(page,website);
+    await page.evaluate(() => Object.defineProperty(navigator,'clipboard',{
+      configurable:true,value:{writeText:async value=>{ window.testClipboard=value; }},
+    }));
+    await button(original,'Copy ID').click();
+    await expect(button(original,'Copied')).toBeVisible();
+    await expect(original.locator('.card-collapse-trigger')).toHaveAttribute('aria-expanded','true');
+    expect(await page.evaluate(()=>window.testClipboard)).toBe(oidc.client);
     await button(original,'Assign website').click();
     await expect(button(original,'Remove access')).toBeVisible();
     const filters=page.getByRole('radiogroup',{name:'Application type'});
@@ -539,9 +589,8 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     }
     await screenshot(page,'06-add-api-mcp');
     await button(addResource,'Add API resource').click();
-    const resourceDelivery=dialog(page,'Resource introspection credentials');
-    await expect(resourceDelivery.getByLabel('Resource secret',{exact:true})).toBeVisible();
-    await button(resourceDelivery,'Done').click();
+    await expect(dialog(page,'Resource introspection credentials')).toHaveCount(0);
+    await expect(card(page,resource).getByLabel('Resource secret',{exact:true})).toHaveValue('••••••••••••••••');
     await expect(original).toHaveCount(0);
     await chooseLanguage(page,'简体中文');
     await expect(page.locator('.sidebar-nav').getByRole('button',{name:'API 资源',exact:true})).toBeVisible();
@@ -549,6 +598,25 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     await chooseLanguage(page,'English');
 
     const resourceCard=card(page,resource);
+    const resourceTrigger=resourceCard.locator('.card-collapse-trigger');
+    await resourceTrigger.click();
+    await button(resourceCard,'Copy URI').click();
+    await expect(button(resourceCard,'Copied')).toBeVisible();
+    await expect(resourceTrigger).toHaveAttribute('aria-expanded','false');
+    expect(await page.evaluate(()=>window.testClipboard)).toBe(rp+'/mcp');
+    await ensureCardExpanded(resourceCard,resource);
+
+    await button(navigation,'Applications').click();
+    await applicationPage(page).click();
+    const optionalEditor=dialog(page,'Add application');
+    const optionalAccess=optionalEditor.locator('details').filter({hasText:'Optional: API resource access'});
+    await expect(optionalAccess).not.toHaveAttribute('open','');
+    await optionalAccess.locator('summary').click();
+    await expect(optionalAccess.getByRole('checkbox',{name:resource,exact:true})).not.toBeChecked();
+    await optionalAccess.getByRole('checkbox',{name:resource,exact:true}).check();
+    await expect(optionalAccess.locator('.tab-count')).toHaveText('1');
+    await button(optionalEditor,'Cancel').click();
+    await button(navigation,'API Resources').click();
     await button(resourceCard,'Add client for this resource').click();
     const addClient=dialog(page,'Add application');
     await expect(addClient.getByRole('radio',{name:'MCP / API client',exact:true})).toBeChecked();
@@ -567,12 +635,9 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     await addClient.getByRole('checkbox',{name:resource,exact:true}).check();
     await addClient.getByRole('checkbox',{name:/studio\.read/}).check();
     await button(addClient,'Add application').click();
-    const clientDelivery=dialog(page,'MCP client credentials');
-    await expect(clientDelivery.getByLabel('MCP client secret',{exact:true})).toBeVisible();
-    await expect(clientDelivery.locator('[data-token-authentication]')).toHaveText('client_secret_basic');
-    await button(clientDelivery,'Done').click();
+    await expect(dialog(page,'MCP client credentials')).toHaveCount(0);
     await expect(resourceCard.getByRole('heading',{name:'Studio Integration',exact:true})).toBeVisible();
-    await button(resourceCard,'Edit application').click();
+    await button(resourceCard.locator('.resource-client-row').filter({hasText:'Studio Integration'}),'Edit').click();
     const editClient=dialog(page,'Edit application');
     await editClient.getByLabel('Application name',{exact:true}).fill('Updated Integration');
     await editClient.getByLabel('Redirect URI 1',{exact:true}).fill(secondCallback);
@@ -726,6 +791,7 @@ test('unified applications, exact redirects, public CLI, explicit consent and sy
     }
 
     await exerciseDynamicJwt(page, member, navigation);
+    await ensureCardExpanded(updated,renamedWebsite);
 
     await page.bringToFront();
     await button(updated,'Delete application').click();
