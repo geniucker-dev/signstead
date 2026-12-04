@@ -160,22 +160,72 @@ async fn eligible(
     .await?)
 }
 
+pub(crate) enum NarrowTarget<'a> {
+    #[allow(dead_code)] // Available for project-wide scope changes.
+    Project,
+    Users {
+        ids: &'a [Uuid],
+        resource: Option<Uuid>,
+    },
+    Resource(Uuid),
+    Client {
+        id: Uuid,
+        resource: Option<Uuid>,
+    },
+}
+
 // Call while holding the project write lock after removing a permission source.
 // Narrow existing consent permanently so re-granting a scope requires fresh consent.
-pub(crate) async fn narrow(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
-    sqlx::query(
-        "UPDATE mcp_grants g SET scopes=ARRAY(SELECT e.scope FROM mcp_eligible_scopes e
-        WHERE (e.project_id,e.client_id,e.user_id)=(g.project_id,g.client_id,g.user_id)
-        AND e.resource_id=g.resource_id AND e.scope=ANY(g.scopes) ORDER BY e.scope COLLATE \"C\") WHERE g.project_id=$1",
-    )
+pub(crate) async fn narrow(tx: &mut Tx<'_>, project: Uuid, target: NarrowTarget<'_>) -> Result<()> {
+    let (users, resource, client) = match target {
+        NarrowTarget::Project => (None, None, None),
+        NarrowTarget::Users { ids: [], .. } => return Ok(()),
+        NarrowTarget::Users { ids, resource } => (Some(ids), resource, None),
+        NarrowTarget::Resource(id) => (None, Some(id), None),
+        NarrowTarget::Client { id, resource } => (None, resource, Some(id)),
+    };
+    const FILTER: &str = "g.project_id = $1
+        AND ($2::uuid[] IS NULL OR g.user_id = ANY($2))
+        AND ($3::uuid IS NULL OR g.resource_id = $3)
+        AND ($4::uuid IS NULL OR g.client_id = $4)";
+    sqlx::query(&format!(
+        r#"WITH retained AS MATERIALIZED (
+            SELECT g.project_id, g.id,
+                   ARRAY(
+                       SELECT e.scope
+                       FROM mcp_eligible_scopes e
+                       WHERE (e.project_id, e.client_id, e.resource_id, e.user_id) =
+                             (g.project_id, g.client_id, g.resource_id, g.user_id)
+                         AND e.scope = ANY(g.scopes)
+                       ORDER BY e.scope COLLATE "C"
+                   ) AS scopes
+            FROM mcp_grants g
+            WHERE {FILTER}
+        )
+        UPDATE mcp_grants g SET scopes = r.scopes
+        FROM retained r
+        WHERE (g.project_id, g.id) = (r.project_id, r.id)
+          AND g.scopes IS DISTINCT FROM r.scopes"#
+    ))
     .bind(project)
+    .bind(users)
+    .bind(resource)
+    .bind(client)
     .execute(&mut **tx)
     .await?;
-    sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND cardinality(scopes)=0")
-        .bind(project)
-        .execute(&mut **tx)
-        .await?;
-    personal_tokens::revoke_lost_scopes(tx, project).await
+    sqlx::query(&format!(
+        "DELETE FROM mcp_grants g WHERE {FILTER} AND cardinality(g.scopes) = 0"
+    ))
+    .bind(project)
+    .bind(users)
+    .bind(resource)
+    .bind(client)
+    .execute(&mut **tx)
+    .await?;
+    if !matches!(target, NarrowTarget::Client { .. }) {
+        personal_tokens::revoke_lost_scopes(tx, project, users, resource).await?;
+    }
+    Ok(())
 }
 
 // Use the post-update client scopes while holding the project write lock.
@@ -209,7 +259,7 @@ fn browser_cookie(id: &str) -> String {
 }
 
 #[derive(sqlx::FromRow)]
-struct ResourceTarget {
+pub(crate) struct ResourceTarget {
     id: Uuid,
     uri: String,
     enabled: bool,
@@ -238,6 +288,11 @@ async fn targets(
     .await?)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CREDENTIAL_TARGET_LOOKUPS: std::cell::Cell<usize>;
+}
+
 async fn credential_target(
     tx: &mut Tx<'_>,
     project: Uuid,
@@ -245,6 +300,8 @@ async fn credential_target(
     credential: &str,
     refresh: bool,
 ) -> Result<Option<ResourceTarget>> {
+    #[cfg(test)]
+    let _ = CREDENTIAL_TARGET_LOOKUPS.try_with(|lookups| lookups.set(lookups.get() + 1));
     let table = if refresh {
         "mcp_refresh_tokens"
     } else {
@@ -264,15 +321,13 @@ async fn credential_target(
     .await?)
 }
 
-pub(crate) async fn owns_code(
+pub(crate) async fn code_target(
     tx: &mut Tx<'_>,
     project: Uuid,
     client: Uuid,
     code: &str,
-) -> Result<bool> {
-    Ok(credential_target(tx, project, client, code, false)
-        .await?
-        .is_some())
+) -> Result<Option<ResourceTarget>> {
+    credential_target(tx, project, client, code, false).await
 }
 
 fn strict_form_param_utf8(raw_query: Option<&str>, target_key: &str) -> bool {
@@ -736,6 +791,7 @@ pub(crate) async fn exchange(
     enabled: bool,
     native: bool,
     input: &oidc::Exchange,
+    resolved_code: Option<ResourceTarget>,
 ) -> Result<Response> {
     if !matches!(
         input.grant_type.as_str(),
@@ -750,6 +806,8 @@ pub(crate) async fn exchange(
             .await?
             .pop()
             .ok_or_else(|| Error::bad("invalid_target"))?
+    } else if let Some(resource) = resolved_code {
+        resource
     } else {
         let credential = if refresh {
             input.refresh_token.as_deref()

@@ -464,11 +464,22 @@ const MISSING_SCOPE: &str = "EXISTS (
     )
 )";
 
-pub(super) async fn revoke_lost_scopes(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
-    sqlx::query(&format!("{REVOKE} AND project_id=$1 AND {MISSING_SCOPE}"))
-        .bind(project)
-        .execute(&mut **tx)
-        .await?;
+pub(super) async fn revoke_lost_scopes(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    users: Option<&[Uuid]>,
+    resource: Option<Uuid>,
+) -> Result<()> {
+    sqlx::query(&format!(
+        "{REVOKE} AND t.project_id=$1
+         AND ($2::uuid[] IS NULL OR t.user_id=ANY($2))
+         AND ($3::uuid IS NULL OR t.resource_id=$3) AND {MISSING_SCOPE}"
+    ))
+    .bind(project)
+    .bind(users)
+    .bind(resource)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

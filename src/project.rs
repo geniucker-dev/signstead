@@ -606,7 +606,8 @@ async fn account(
     .await?;
     let profile = project_profile::read(&mut tx, project.id, id).await?;
     let mut connections = mcp::member_connections(&mut tx, project.id, id).await?;
-    connections.extend(applications::website_connections(&mut tx, project.id, Some(id)).await?);
+    connections
+        .extend(applications::website_connections(&mut tx, project.id, Some(id), None).await?);
     let personal_token_resources =
         mcp::personal_tokens::member_resources(&mut tx, project.id, id).await?;
     let personal_tokens = mcp::personal_tokens::member_tokens(&mut tx, project.id, id).await?;

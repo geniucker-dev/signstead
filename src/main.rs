@@ -55,16 +55,24 @@ type PatSignedHook = (
     tokio::sync::oneshot::Receiver<()>,
 );
 type RateKey = (Option<Uuid>, &'static str, Vec<u8>);
+#[derive(Default)]
+struct RateState {
+    entries: HashMap<RateKey, (Instant, u32)>,
+    next_expiry: Option<Instant>,
+    #[cfg(test)]
+    scans: usize,
+}
+
 struct Config {
     db: PgPool,
-    rates: Mutex<HashMap<RateKey, (Instant, u32)>>,
+    rates: Mutex<RateState>,
     admin: String,
     reserved: HashSet<String>,
     domain_dns: Option<std::net::SocketAddr>,
     keys: kek::Keyring,
     passkey_decoy_key: zeroize::Zeroizing<[u8; 32]>,
     dummy_hash: String,
-    password_slots: tokio::sync::Semaphore,
+    password_slots: Arc<tokio::sync::Semaphore>,
     key_slots: tokio::sync::Semaphore,
     pat_key_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -76,19 +84,48 @@ struct Config {
 struct Error(StatusCode, &'static str);
 impl App {
     fn limit(&self, project: Option<Uuid>, purpose: &'static str, subject: &str) -> Result<()> {
-        let mut rates = self.0.rates.lock().map_err(|_| Error::internal())?;
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
         let key = (project, purpose, security::digest(subject));
-        if rates.len() >= 8192 && !rates.contains_key(&key) {
-            rates.retain(|_, (start, _)| now.duration_since(*start) < window);
-            if rates.len() >= 8192 {
+        self.0
+            .rates
+            .lock()
+            .map_err(|_| Error::internal())?
+            .admit(key, Instant::now())
+    }
+}
+
+impl RateState {
+    fn admit(&mut self, key: RateKey, now: Instant) -> Result<()> {
+        const CAPACITY: usize = 8192;
+        const WINDOW: Duration = Duration::from_secs(60);
+        if self.entries.len() >= CAPACITY && !self.entries.contains_key(&key) {
+            if self.next_expiry.is_some_and(|expiry| now < expiry) {
+                return Err(Error::busy());
+            }
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            self.next_expiry = None;
+            self.entries.retain(|_, (start, _)| {
+                let expiry = *start + WINDOW;
+                if now >= expiry {
+                    return false;
+                }
+                self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
+                true
+            });
+            if self.entries.len() >= CAPACITY {
                 return Err(Error::busy());
             }
         }
-        let entry = rates.entry(key).or_insert((now, 0));
-        if now.duration_since(entry.0) >= window {
+        let purpose = key.1;
+        let entry = self.entries.entry(key).or_insert((now, 0));
+        if now >= entry.0 + WINDOW {
             *entry = (now, 0);
+        }
+        if entry.1 == 0 {
+            let expiry = entry.0 + WINDOW;
+            self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
         }
         let limit = match purpose {
             "oidc.authorize" => 120,
@@ -281,22 +318,23 @@ struct Credentials {
 }
 
 async fn password(app: &App, input: String, hash: Option<String>) -> Result<bool> {
-    let _permit = app
-        .0
-        .password_slots
-        .try_acquire()
+    let permit = Arc::clone(&app.0.password_slots)
+        .try_acquire_owned()
         .map_err(|_| Error::busy())?;
     let exists = hash.is_some();
-    let valid = security::verify(input, hash.unwrap_or_else(|| app.0.dummy_hash.clone())).await?;
+    let valid = security::verify(
+        input,
+        hash.unwrap_or_else(|| app.0.dummy_hash.clone()),
+        permit,
+    )
+    .await?;
     Ok(exists && valid)
 }
 async fn new_password(app: &App, input: String) -> Result<String> {
-    let _permit = app
-        .0
-        .password_slots
-        .try_acquire()
+    let permit = Arc::clone(&app.0.password_slots)
+        .try_acquire_owned()
         .map_err(|_| Error::busy())?;
-    security::hash(input).await
+    security::hash(input, permit).await
 }
 
 fn static_files(router: Router<App>, area: &str, paths: &[&str]) -> Router<App> {
@@ -481,7 +519,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let keys = kek::Keyring::load()?;
     let passkey_decoy_key = kek::initialize(&db, &keys).await.map_err(|error| error.1)?;
-    let dummy_hash = security::hash(security::token())
+    let password_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let permit = Arc::clone(&password_slots)
+        .try_acquire_owned()
+        .map_err(|_| "Could not initialize password checks")?;
+    let dummy_hash = security::hash(security::token(), permit)
         .await
         .map_err(|_| "Could not initialize password checks")?;
     let domain_dns = std::env::var("SIGNSTEAD_DOMAIN_DNS")
@@ -499,7 +541,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         keys,
         passkey_decoy_key,
         dummy_hash,
-        password_slots: tokio::sync::Semaphore::new(4),
+        password_slots,
         key_slots: tokio::sync::Semaphore::new(1),
         pat_key_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         #[cfg(test)]
@@ -638,6 +680,21 @@ async fn prune_expired(db: &PgPool) {
         );
         prune_batches(db, &cutoff, table, &statement).await;
     }
+    for has_jwk in ["TRUE", "FALSE"] {
+        let statement = format!(
+            "WITH doomed AS (
+                SELECT id
+                FROM mcp_personal_tokens
+                WHERE (public_jwk IS NOT NULL) = {has_jwk}
+                  AND LEAST(expires_at, revoked_at) <= $1::text::timestamptz
+                ORDER BY LEAST(expires_at, revoked_at), id
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+            )
+            DELETE FROM mcp_personal_tokens t USING doomed d WHERE t.id = d.id"
+        );
+        prune_batches(db, &cutoff, "mcp_personal_tokens", &statement).await;
+    }
     // Keep the project-first lock order for session deletion and its cascades.
     prune_batches(db, &cutoff, "project_sessions",
         "WITH locked_projects AS MATERIALIZED (
@@ -719,6 +776,42 @@ async fn prune_batches(db: &PgPool, cutoff: &str, table: &str, statement: &str) 
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn full_rate_map_rejects_new_keys_until_next_expiry() {
+    let mut rates = RateState::default();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    let key = |index: u32| (None, "test", index.to_be_bytes().to_vec());
+    rates.admit(key(0), start).unwrap();
+    for index in 1..8192 {
+        rates.admit(key(index), later).unwrap();
+    }
+    for index in 8192..8256 {
+        assert_eq!(
+            rates.admit(key(index), later).unwrap_err().1,
+            "try_again_later"
+        );
+    }
+    rates.admit(key(1), later).unwrap();
+    assert_eq!(rates.entries[&key(1)].1, 2);
+    assert_eq!(rates.scans, 0);
+    let expiry = start + Duration::from_secs(60);
+    assert_eq!(rates.next_expiry, Some(expiry));
+    assert!(
+        rates
+            .admit(key(8192), expiry - Duration::from_nanos(1))
+            .is_err()
+    );
+    assert_eq!(rates.scans, 0);
+    rates.admit(key(8192), expiry).unwrap();
+    assert!(!rates.entries.contains_key(&key(0)));
+    assert_eq!(rates.entries.len(), 8192);
+    assert_eq!(rates.next_expiry, Some(later + Duration::from_secs(60)));
+    assert!(rates.admit(key(0), expiry).is_err());
+    assert_eq!(rates.scans, 1);
 }
 
 #[cfg(test)]

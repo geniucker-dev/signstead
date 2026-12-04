@@ -1045,7 +1045,7 @@ async fn upgrade_and_application_protocol() {
         keys,
         passkey_decoy_key,
         dummy_hash: String::new(),
-        password_slots: tokio::sync::Semaphore::new(1),
+        password_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         key_slots: tokio::sync::Semaphore::new(1),
         pat_key_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         pat_signed: Mutex::new(None),
@@ -2093,7 +2093,7 @@ async fn oauth_test_app_with_keys(db: &PgPool, keys: kek::Keyring) -> App {
         keys,
         passkey_decoy_key,
         dummy_hash: String::new(),
-        password_slots: tokio::sync::Semaphore::new(1),
+        password_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         key_slots: tokio::sync::Semaphore::new(1),
         pat_key_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         pat_signed: Mutex::new(None),
@@ -2240,6 +2240,84 @@ fn unattested_registration(options: &Value, id: Uuid, aaguid: Uuid, transports: 
             "transports":transports,
         },
     })
+}
+
+#[tokio::test]
+async fn project_passkey_reads_and_starts_share_the_project_lock() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, user) = oauth_test_project(&db).await;
+    let mut reader = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+        .bind(project)
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        status(
+            &browser.get("/api/project/passkeys", "").await,
+            StatusCode::OK,
+        );
+        for (path, body) in [
+            (
+                "/api/project/passkeys/register/start",
+                json!({
+                    "account_id":user,"current_session_id":browser.delivery_session.unwrap()
+                }),
+            ),
+            ("/api/project/passkeys/assert/start", json!({})),
+        ] {
+            let response = browser.json(Method::POST, path, body, "").await;
+            status(&response, StatusCode::OK);
+        }
+    })
+    .await
+    .expect("project passkey reads and starts should complete under a share lock");
+    reader.commit().await.unwrap();
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn aborted_password_request_keeps_argon2_slot_until_worker_exits() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let app = oauth_test_app(&db).await;
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (resume, gate) = tokio::sync::oneshot::channel();
+    *security::PASSWORD_WORKER_GATE.lock().unwrap() = Some((started, gate));
+    let pending = tokio::spawn({
+        let app = app.clone();
+        async move { new_password(&app, security::GATED_TEST_PASSWORD.into()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+
+    let error = password(&app, "another password".into(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.0, error.1),
+        (StatusCode::TOO_MANY_REQUESTS, "try_again_later")
+    );
+    resume.send(()).unwrap();
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&app.0.password_slots).acquire_owned(),
+    )
+    .await
+    .expect("the slot should be released after Argon2 finishes")
+    .unwrap();
+    drop(permit);
+    new_password(&app, "another password".into()).await.unwrap();
+    drop_test_schema(control, db, schema).await;
 }
 
 #[tokio::test]
@@ -2930,10 +3008,40 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
         "invalid_grant"
     );
     let oidc_tokens = json(exchange(&oidc_code, None, false).await, StatusCode::OK).await;
-    let a_tokens = json(exchange(&code_a, None, true).await, StatusCode::OK).await;
+    let a_tokens = mcp::CREDENTIAL_TARGET_LOOKUPS
+        .scope(std::cell::Cell::new(0), async {
+            let result = json(exchange(&code_a, None, true).await, StatusCode::OK).await;
+            assert_eq!(mcp::CREDENTIAL_TARGET_LOOKUPS.with(std::cell::Cell::get), 1);
+            result
+        })
+        .await;
     let b_tokens = json(exchange(&code_b, Some(B), true).await, StatusCode::OK).await;
     assert!(a_tokens["id_token"].is_string());
     assert!(b_tokens["id_token"].is_string());
+    for kind in ["applications", "resources"] {
+        let path = format!("/api/project/admin/{kind}");
+        let listed = json(browser.get(&path, "").await, StatusCode::OK).await;
+        for entry in listed[kind].as_array().unwrap() {
+            let detail = format!("{path}/{}", entry["id"].as_str().unwrap());
+            assert_eq!(
+                json(browser.get(&detail, "").await, StatusCode::OK).await,
+                *entry
+            );
+        }
+        status(
+            &browser.get(&format!("{path}/{}", Uuid::new_v4()), "").await,
+            StatusCode::NOT_FOUND,
+        );
+    }
+    let workspace = json(
+        browser.get("/api/project/admin/workspace", "").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(workspace.get("mcp").is_none());
+    assert!(workspace["events"].is_array());
+    assert!(workspace["clients"].is_array());
+
     let inspect = async |resource: &Value, tokens: &Value| {
         json(
             browser
@@ -2996,6 +3104,46 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
         json(browser.userinfo(&oidc_tokens).await, StatusCode::OK).await["sub"],
         member.to_string()
     );
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
+        .bind(project)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let resource_id = |value: &Value| value["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let (first, second) = (resource_id(&a), resource_id(&b));
+    let surviving_grant: (Uuid, String) = sqlx::query_as(
+        "SELECT id,xmin::text FROM mcp_grants WHERE project_id=$1 AND resource_id=$2",
+    )
+    .bind(project)
+    .bind(second)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM mcp_user_scopes WHERE project_id=$1 AND user_id=$2")
+        .bind(project)
+        .bind(member)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    mcp::narrow(
+        &mut tx,
+        project,
+        mcp::NarrowTarget::Users {
+            ids: &[member],
+            resource: Some(first),
+        },
+    )
+    .await
+    .unwrap();
+    let surviving: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id,xmin::text FROM mcp_grants WHERE project_id=$1")
+            .bind(project)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(surviving, [surviving_grant]);
+    tx.rollback().await.unwrap();
     drop_test_schema(control, db, schema).await;
 }
 
@@ -6331,6 +6479,13 @@ mod mcp_access_batch {
         .fetch_one(&db)
         .await
         .unwrap();
+        let xmin = async || -> String {
+            sqlx::query_scalar("SELECT xmin::text FROM mcp_grants WHERE id=$1")
+                .bind(grant)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        };
         let consent = async || -> Option<Vec<String>> {
             sqlx::query_scalar("SELECT scopes FROM mcp_grants WHERE project_id=$1 AND id=$2")
                 .bind(project)
@@ -6547,10 +6702,37 @@ mod mcp_access_batch {
                 ("mcp.scope_assigned", "e"),
             ]
         );
+        let retained_xmin = xmin().await;
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        mcp::narrow(
+            &mut tx,
+            project,
+            mcp::NarrowTarget::Users {
+                ids: &[],
+                resource: Some(resource_id),
+            },
+        )
+        .await
+        .unwrap();
+        mcp::narrow(
+            &mut tx,
+            project,
+            mcp::NarrowTarget::Resource(Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(xmin().await, retained_xmin);
         replace(&browser, &primary, "member", actor, &["a", "d", "e"]).await;
         assert_eq!(consent().await.unwrap(), ["b"]);
         replace(&browser, &primary, "member", actor, &[]).await;
         assert_eq!(consent().await.unwrap(), ["b"]);
+        assert_eq!(xmin().await, retained_xmin);
         replace(&browser, &primary, "group", group_id, &[]).await;
         assert_eq!(consent().await, None);
         drop_test_schema(control, db, schema).await;
@@ -7011,6 +7193,15 @@ async fn dynamic_confidential_clients_cannot_use_admin_secret_operations() {
 
 #[tokio::test]
 async fn kek_initialize_waits_for_scope_removal_on_an_active_project() {
+    kek_initialize_during_scope_removal(true).await;
+}
+
+#[tokio::test]
+async fn steady_state_kek_reads_finish_during_scope_removal() {
+    kek_initialize_during_scope_removal(false).await;
+}
+
+async fn kek_initialize_during_scope_removal(bootstrap: bool) {
     let Some((control, db, schema)) = test_database().await else {
         return;
     };
@@ -7035,6 +7226,21 @@ async fn kek_initialize_waits_for_scope_removal_on_an_active_project() {
     .await
     .unwrap();
     assert!(no_domain && sealed_client && sealed_resource);
+
+    let keys = kek::Keyring::test_only(TEST_KEK);
+    let decoy = kek::initialize(&db, &keys).await.unwrap();
+    if bootstrap {
+        sqlx::query("UPDATE kek_policy SET passkey_decoy_envelope=NULL WHERE singleton")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (keys, expected) in [
+            (kek::Keyring::test_only([0; 32]), "kek_version_key_mismatch"),
+            (kek::Keyring::test_versions([]), "kek_version_unavailable"),
+        ] {
+            assert_eq!(kek::initialize(&db, &keys).await.unwrap_err().1, expected);
+        }
+    }
 
     // Pause the scope edit at the resource update, before it updates the affected client.
     sqlx::raw_sql(
@@ -7061,23 +7267,44 @@ async fn kek_initialize_waits_for_scope_removal_on_an_active_project() {
         writer_query.contains("UPDATE api_resources"),
         "{writer_query}"
     );
-    let initialize = tokio::spawn({
-        let db = db.clone();
-        async move { kek::initialize(&db, &kek::Keyring::test_only(TEST_KEK)).await }
-    });
-    let (_, _, waiting_query) = blocked_backend(&db, writer_pid).await;
-    sqlx::query("SELECT pg_advisory_unlock(701030)")
-        .execute(&mut gate)
+    if bootstrap {
+        let initialize = tokio::spawn({
+            let db = db.clone();
+            async move { kek::initialize(&db, &keys).await }
+        });
+        let (_, _, waiting_query) = blocked_backend(&db, writer_pid).await;
+        assert!(waiting_query.contains("FROM projects"), "{waiting_query}");
+        sqlx::query("SELECT pg_advisory_unlock(701030)")
+            .execute(&mut gate)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), initialize)
+            .await
+            .expect("initialization should finish after the resource update resumes")
+            .unwrap()
+            .unwrap();
+    } else {
+        let (initialized, report) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(kek::initialize(&db, &keys), kek::status(&db))
+        })
         .await
+        .expect("steady-state KEK reads should finish while the project is locked");
+        assert_eq!(*initialized.unwrap(), *decoy);
+        let report = report.unwrap();
+        assert_eq!(report["version"], 1);
+        assert_eq!(report["oauth_client_secret_envelopes"], 1);
+        assert_eq!(report["api_resource_secret_envelopes"], 1);
+        assert!(!update.is_finished());
+        sqlx::query("SELECT pg_advisory_unlock(701030)")
+            .execute(&mut gate)
+            .await
+            .unwrap();
+    }
+    let updated = tokio::time::timeout(Duration::from_secs(10), update)
+        .await
+        .unwrap()
         .unwrap();
-    let (updated, initialized) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(update, initialize)
-    })
-    .await
-    .expect("both transactions should finish after the resource update resumes");
-    assert!(waiting_query.contains("FROM projects"), "{waiting_query}");
-    status(&updated.unwrap(), StatusCode::OK);
-    initialized.unwrap().unwrap();
+    status(&updated, StatusCode::OK);
     let client_id: Uuid = client["id"].as_str().unwrap().parse().unwrap();
     let retained = sqlx::query_scalar::<_, String>(
         "SELECT scope FROM client_resource_scopes WHERE project_id=$1 AND client_id=$2",
@@ -7314,6 +7541,62 @@ mod personal_access_tokens {
 
     fn id(value: &Value) -> Uuid {
         value["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn sweeper_deletes_expired_and_revoked_pats_and_skips_locked_rows() {
+        let Some((control, db, schema)) = test_database().await else {
+            return;
+        };
+        MIGRATOR.run(&db).await.unwrap();
+        let (browser, _, member) = oauth_test_project(&db).await;
+        let opaque = resource(&browser, member, "opaque-cleanup", "opaque", false).await;
+        let jwt = resource(&browser, member, "jwt-cleanup", "jwt", false).await;
+        let expired_opaque = id(&issue(&browser, member, &opaque).await);
+        let expired_jwt = id(&issue(&browser, member, &jwt).await);
+        let revoked_opaque = id(&issue(&browser, member, &opaque).await);
+        let revoked_jwt = id(&issue(&browser, member, &jwt).await);
+        let locked = id(&issue(&browser, member, &opaque).await);
+        let live = id(&issue(&browser, member, &jwt).await);
+        sqlx::query(
+            "UPDATE mcp_personal_tokens
+            SET created_at=created_at-interval '8 days', expires_at=expires_at-interval '8 days'
+            WHERE id=ANY($1)",
+        )
+        .bind(&[expired_opaque, expired_jwt, locked][..])
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE mcp_personal_tokens SET revoked_at=clock_timestamp(), public_jwk=NULL
+            WHERE id=ANY($1)",
+        )
+        .bind(&[revoked_opaque, revoked_jwt][..])
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut locker = db.begin().await.unwrap();
+        sqlx::query("SELECT id FROM mcp_personal_tokens WHERE id=$1 FOR UPDATE")
+            .bind(locked)
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), prune_expired(&db))
+            .await
+            .expect("the sweeper should skip locked PATs");
+        let remaining = async || -> Vec<Uuid> {
+            sqlx::query_scalar("SELECT id FROM mcp_personal_tokens ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        };
+        let mut expected = [locked, live];
+        expected.sort();
+        assert_eq!(remaining().await, expected);
+        locker.commit().await.unwrap();
+        prune_expired(&db).await;
+        assert_eq!(remaining().await, [live]);
+        drop_test_schema(control, db, schema).await;
     }
 
     async fn configure(browser: &Browser, resource: &Value, mut change: Value) -> Value {
@@ -7975,7 +8258,7 @@ mod personal_access_tokens {
             .await["error"],
             "try_again_later"
         );
-        app.0.rates.lock().unwrap().clear();
+        *app.0.rates.lock().unwrap() = RateState::default();
         for _ in 0..30 {
             app.limit(None, "pat.jwt.ip", "127.0.0.1").unwrap();
         }
@@ -7989,7 +8272,7 @@ mod personal_access_tokens {
             .await["error"],
             "try_again_later"
         );
-        app.0.rates.lock().unwrap().clear();
+        *app.0.rates.lock().unwrap() = RateState::default();
 
         let (_, other) = member_browser(&db, &app, project).await;
         sqlx::query("WITH seeds AS (
@@ -8176,7 +8459,7 @@ mod personal_access_tokens {
             let resource = resource(&admin, user, action, "opaque", false).await;
             let token = issue(&browser, user, &resource).await;
             if action == "password" {
-                let hash = security::hash("Original-password-2026!".into())
+                let hash = new_password(&app, "Original-password-2026!".into())
                     .await
                     .unwrap();
                 sqlx::query("UPDATE project_users SET password_hash=$2 WHERE id=$1")

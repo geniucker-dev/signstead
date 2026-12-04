@@ -197,8 +197,16 @@ async fn workspace(
     .fetch_all(&mut *tx)
     .await?;
     let events = audit_log::recent(&mut tx, Some(id)).await?;
-    let mcp = mcp::admin::configuration(&mut tx, id).await?;
-    let applications = applications::configuration(&mut tx, id, &mcp).await?;
+    let mut mcp = mcp::admin::configuration(&mut tx, id, None).await?;
+    let applications = applications::configuration(
+        &mut tx,
+        id,
+        None,
+        mcp["clients"].as_array().map_or(&[], Vec::as_slice),
+        mcp["connections"].as_array().map_or(&[], Vec::as_slice),
+    )
+    .await?;
+    let resources = mcp["resources"].take();
     let clients: Vec<_> = applications
         .iter()
         .filter(|client| client["oidc_enabled"] == true)
@@ -208,8 +216,8 @@ async fn workspace(
     Ok(Json(json!({
         "current_account_id":actor.user,"email":actor.email,"current_session_id":actor.id,
         "project":project,"members":members,"invites":invites,"clients":clients,"grants":grants,
-        "groups":groups,"group_grants":group_grants,"access":access,"events":events,"mcp":mcp,
-        "applications":applications,"resources":mcp["resources"],
+        "groups":groups,"group_grants":group_grants,"access":access,"events":events,
+        "applications":applications,"resources":resources,
     })))
 }
 

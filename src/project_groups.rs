@@ -96,6 +96,7 @@ async fn delete(
     .bind(group)
     .fetch_all(&mut *tx)
     .await?;
+    let members = members(&mut tx, id, group).await?;
     sqlx::query_scalar::<_, Uuid>(
         "DELETE FROM project_groups WHERE project_id=$1 AND id=$2 RETURNING id",
     )
@@ -115,7 +116,15 @@ async fn delete(
         .await?;
     }
     website_access::revoke_lost(&mut tx, id, None, None).await?;
-    mcp::narrow(&mut tx, id).await?;
+    mcp::narrow(
+        &mut tx,
+        id,
+        mcp::NarrowTarget::Users {
+            ids: &members,
+            resource: None,
+        },
+    )
+    .await?;
     audit(
         &mut tx,
         Some(id),
@@ -171,7 +180,15 @@ async fn membership(
     if changed > 0 {
         if !input.allow {
             website_access::revoke_lost(&mut tx, id, None, Some(user)).await?;
-            mcp::narrow(&mut tx, id).await?;
+            mcp::narrow(
+                &mut tx,
+                id,
+                mcp::NarrowTarget::Users {
+                    ids: &[user],
+                    resource: None,
+                },
+            )
+            .await?;
         }
         audit(
             &mut tx,
@@ -249,4 +266,14 @@ async fn grant(
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn members(tx: &mut Tx<'_>, project: Uuid, group: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT user_id FROM group_members WHERE project_id=$1 AND group_id=$2 ORDER BY user_id",
+    )
+    .bind(project)
+    .bind(group)
+    .fetch_all(&mut **tx)
+    .await?)
 }

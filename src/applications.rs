@@ -27,7 +27,9 @@ pub(crate) fn member_router() -> Router<App> {
 pub(crate) async fn configuration(
     tx: &mut Tx<'_>,
     project: Uuid,
-    mcp: &Value,
+    id: Option<Uuid>,
+    associations: &[Value],
+    resource_connections: &[Value],
 ) -> Result<Vec<Value>> {
     let mut clients: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',c.id,'name',c.name,'enabled',c.enabled,'revision',c.revision,
@@ -39,17 +41,15 @@ pub(crate) async fn configuration(
             'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris)
          FROM oauth_clients c CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
              WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
-         WHERE c.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved) ORDER BY lower(c.name),c.id",
-    ).bind(project).fetch_all(&mut **tx).await?;
-    let website_connections = website_connections(tx, project, None).await?;
+         WHERE c.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved)
+           AND ($2::uuid IS NULL OR c.id=$2) ORDER BY lower(c.name),c.id",
+    ).bind(project).bind(id).fetch_all(&mut **tx).await?;
+    let website_connections = website_connections(tx, project, None, id).await?;
     let connections = project_admin::group_by_id(
-        website_connections
-            .iter()
-            .chain(mcp["connections"].as_array().into_iter().flatten()),
+        website_connections.iter().chain(resource_connections),
         "client_id",
     );
-    let resource_clients =
-        project_admin::group_by_id(mcp["clients"].as_array().into_iter().flatten(), "id");
+    let resource_clients = project_admin::group_by_id(associations, "id");
     for client in &mut clients {
         let id = client["id"].as_str().unwrap_or_default();
         let associated_connections = json!(connections.get(id).map_or(&[][..], Vec::as_slice));
@@ -71,10 +71,16 @@ pub(crate) async fn configuration(
     Ok(clients)
 }
 
-async fn read(app: &App, headers: &HeaderMap, row: &Project) -> Result<Vec<Value>> {
+async fn read(
+    app: &App,
+    headers: &HeaderMap,
+    row: &Project,
+    id: Option<Uuid>,
+) -> Result<Vec<Value>> {
     let (mut tx, _) = project_admin::read(app, headers, row).await?;
-    let mcp = mcp::admin::configuration(&mut tx, row.id).await?;
-    let result = configuration(&mut tx, row.id, &mcp).await?;
+    let associations = mcp::admin::associations(&mut tx, row.id, None, id).await?;
+    let connections = mcp::admin::connections(&mut tx, row.id, None, id).await?;
+    let result = configuration(&mut tx, row.id, id, &associations, &connections).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -85,7 +91,7 @@ async fn list(
     Extension(row): Extension<Project>,
 ) -> Result<Json<Value>> {
     Ok(Json(
-        json!({"applications":read(&app,&headers,&row).await?}),
+        json!({"applications":read(&app,&headers,&row,None).await?}),
     ))
 }
 
@@ -95,10 +101,10 @@ async fn detail(
     Extension(row): Extension<Project>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
-    read(&app, &headers, &row)
+    read(&app, &headers, &row, Some(id))
         .await?
         .into_iter()
-        .find(|value| value["id"] == id.to_string())
+        .next()
         .map(Json)
         .ok_or_else(Error::missing)
 }
@@ -429,7 +435,12 @@ async fn update(
     }
     if let Some(grants) = input.resource_grants {
         save_grants(&mut tx, project, id, &grants, actor.audit(project)).await?;
-        mcp::narrow(&mut tx, project).await?;
+        mcp::narrow(
+            &mut tx,
+            project,
+            mcp::NarrowTarget::Client { id, resource: None },
+        )
+        .await?;
     }
     if !enabled {
         mcp::admin::revoke_runtime(&mut tx, project, id, false).await?;
@@ -506,14 +517,16 @@ pub(crate) async fn website_connections(
     tx: &mut Tx<'_>,
     project: Uuid,
     member: Option<Uuid>,
+    client: Option<Uuid>,
 ) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object('kind','website','id',w.client_id,
         'client_id',w.client_id,'user_id',w.user_id,'client',c.name,'client_type',c.client_type,'member',u.email,'scopes',w.scopes,
         'approved_at',w.approved_at)
         FROM website_consents w JOIN oauth_clients c ON (c.project_id,c.id)=(w.project_id,w.client_id)
         JOIN project_users u ON (u.project_id,u.id)=(w.project_id,w.user_id)
-        WHERE w.project_id=$1 AND ($2::uuid IS NULL OR w.user_id=$2) ORDER BY c.name,u.email,w.client_id")
-        .bind(project).bind(member).fetch_all(&mut **tx).await?)
+        WHERE w.project_id=$1 AND ($2::uuid IS NULL OR w.user_id=$2)
+          AND ($3::uuid IS NULL OR w.client_id=$3) ORDER BY c.name,u.email,w.client_id")
+        .bind(project).bind(member).bind(client).fetch_all(&mut **tx).await?)
 }
 
 #[derive(Deserialize)]

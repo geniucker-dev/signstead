@@ -22,7 +22,11 @@ pub fn router() -> Router<App> {
         .route("/api/project/admin/mcp/disconnect", post(disconnect))
 }
 
-pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
+pub(crate) async fn configuration(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    resource: Option<Uuid>,
+) -> Result<Value> {
     let mut resources:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled,
         'revision',r.revision,'launch_url',r.launch_url,'allow_personal_tokens',r.allow_personal_tokens,
         'access_token_format',r.access_token_format,'jwt_include_email',r.jwt_include_email,
@@ -36,37 +40,15 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
           WHERE (t.project_id,t.resource_id)=(r.project_id,r.id) AND {}),'[]'::jsonb),
         'scopes',COALESCE((SELECT jsonb_agg(jsonb_build_object('scope',s.scope,'description',s.description) ORDER BY s.scope)
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)),'[]'::jsonb))
-        FROM api_resources r WHERE r.project_id=$1 ORDER BY lower(r.name),r.id",personal_tokens::live_predicate())).bind(id).fetch_all(&mut **tx).await?;
-    let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,
-        'resource_id',r.id,'resource_name',r.name,'resource_uri',r.uri,
-        'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
-        'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
-        'enabled',c.enabled,'dynamic',c.dynamic,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',a.allow_offline,
-        'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
-        WHERE (s.project_id,s.client_id,s.resource_id)=(a.project_id,a.client_id,a.resource_id) ORDER BY s.scope))
-        FROM client_resource_access a
-        JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
-        JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
-        CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
-            WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
-        WHERE a.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved) ORDER BY lower(r.name),lower(c.name),r.id,c.id").bind(id).fetch_all(&mut **tx).await?;
+        FROM api_resources r WHERE r.project_id=$1 AND ($2::uuid IS NULL OR r.id=$2)
+        ORDER BY lower(r.name),r.id",personal_tokens::live_predicate())).bind(project).bind(resource).fetch_all(&mut **tx).await?;
+    let clients = associations(tx, project, resource, None).await?;
     let sources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,
-        'kind','member','subject',user_id) FROM mcp_user_scopes WHERE project_id=$1
+        'kind','member','subject',user_id) FROM mcp_user_scopes WHERE project_id=$1 AND ($2::uuid IS NULL OR resource_id=$2)
         UNION ALL SELECT jsonb_build_object('resource_id',resource_id,'scope',scope,'kind','group','subject',group_id)
-        FROM mcp_group_scopes WHERE project_id=$1").bind(id).fetch_all(&mut **tx).await?;
-    let connections: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('kind','resource','id',g.id,'client_id',g.client_id,'resource_id',g.resource_id,
-        'resource',r.name,'member',u.email,'user_id',u.id,'client',c.name,'scopes',g.scopes,'offline_until',f.expires_at)
-        FROM mcp_grants g JOIN project_users u ON (u.project_id,u.id)=(g.project_id,g.user_id)
-        JOIN oauth_clients c ON (c.project_id,c.id)=(g.project_id,g.client_id)
-        JOIN api_resources r ON (r.project_id,r.id)=(g.project_id,g.resource_id)
-        LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
-            AND f.expires_at>clock_timestamp()
-        WHERE g.project_id=$1 ORDER BY u.email,c.name,g.id",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
+        FROM mcp_group_scopes WHERE project_id=$1 AND ($2::uuid IS NULL OR resource_id=$2)
+        ORDER BY 1").bind(project).bind(resource).fetch_all(&mut **tx).await?;
+    let connections = connections(tx, project, resource, None).await?;
     for (field, entries) in [
         ("clients", &clients),
         ("sources", &sources),
@@ -82,9 +64,57 @@ pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
     Ok(json!({"resources":resources,"clients":clients,"sources":sources,"connections":connections}))
 }
 
-async fn read(app: &App, headers: &HeaderMap, row: &Project) -> Result<Value> {
+pub(crate) async fn associations(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    resource: Option<Uuid>,
+    client: Option<Uuid>,
+) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,
+        'resource_id',r.id,'resource_name',r.name,'resource_uri',r.uri,
+        'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
+        'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
+        'enabled',c.enabled,'dynamic',c.dynamic,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',a.allow_offline,
+        'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
+        WHERE (s.project_id,s.client_id,s.resource_id)=(a.project_id,a.client_id,a.resource_id) ORDER BY s.scope))
+        FROM client_resource_access a
+        JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
+        JOIN api_resources r ON (r.project_id,r.id)=(a.project_id,a.resource_id)
+        CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
+            WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
+        WHERE a.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved)
+          AND ($2::uuid IS NULL OR a.resource_id=$2) AND ($3::uuid IS NULL OR a.client_id=$3)
+        ORDER BY lower(r.name),lower(c.name),r.id,c.id")
+        .bind(project).bind(resource).bind(client).fetch_all(&mut **tx).await?)
+}
+
+pub(crate) async fn connections(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    resource: Option<Uuid>,
+    client: Option<Uuid>,
+) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object('kind','resource','id',g.id,'client_id',g.client_id,'resource_id',g.resource_id,
+        'resource',r.name,'member',u.email,'user_id',u.id,'client',c.name,'scopes',g.scopes,'offline_until',f.expires_at)
+        FROM mcp_grants g JOIN project_users u ON (u.project_id,u.id)=(g.project_id,g.user_id)
+        JOIN oauth_clients c ON (c.project_id,c.id)=(g.project_id,g.client_id)
+        JOIN api_resources r ON (r.project_id,r.id)=(g.project_id,g.resource_id)
+        LEFT JOIN mcp_refresh_families f ON (f.project_id,f.grant_id)=(g.project_id,g.id)
+            AND f.expires_at>clock_timestamp()
+        WHERE g.project_id=$1 AND ($2::uuid IS NULL OR g.resource_id=$2)
+          AND ($3::uuid IS NULL OR g.client_id=$3) ORDER BY u.email,c.name,g.id",
+    )
+    .bind(project)
+    .bind(resource)
+    .bind(client)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+async fn read(app: &App, headers: &HeaderMap, row: &Project, id: Option<Uuid>) -> Result<Value> {
     let (mut tx, _) = project_admin::read(app, headers, row).await?;
-    let mut mcp = configuration(&mut tx, row.id).await?;
+    let mut mcp = configuration(&mut tx, row.id, id).await?;
     tx.commit().await?;
     Ok(mcp["resources"].take())
 }
@@ -94,7 +124,9 @@ async fn list(
     headers: HeaderMap,
     Extension(row): Extension<Project>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!({"resources":read(&app,&headers,&row).await?})))
+    Ok(Json(
+        json!({"resources":read(&app,&headers,&row,None).await?}),
+    ))
 }
 
 async fn detail(
@@ -103,12 +135,12 @@ async fn detail(
     Extension(row): Extension<Project>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
-    read(&app, &headers, &row)
+    read(&app, &headers, &row, Some(id))
         .await?
         .as_array_mut()
         .into_iter()
         .flatten()
-        .find(|value| value["id"] == id.to_string())
+        .next()
         .map(|value| Json(value.take()))
         .ok_or_else(Error::missing)
 }
@@ -298,7 +330,7 @@ async fn update(
     if let Some(scopes) = &input.scopes {
         save_scopes(&mut tx, project, id, scopes).await?;
         invalidate_narrowed_requests(&mut tx, project, id, None).await?;
-        narrow(&mut tx, project).await?;
+        narrow(&mut tx, project, NarrowTarget::Resource(id)).await?;
     }
     if before_offline && !offline {
         let changed: Vec<Uuid> = sqlx::query_scalar(
@@ -682,6 +714,14 @@ async fn access(
     let removed: Vec<_> = old.difference(&desired).cloned().collect();
     let added: Vec<_> = desired.difference(&old).cloned().collect();
 
+    let members = if removed.is_empty() {
+        Vec::new()
+    } else {
+        match input.kind {
+            Kind::Member => vec![input.subject],
+            Kind::Group => project_groups::members(&mut tx, project, input.subject).await?,
+        }
+    };
     if !removed.is_empty() {
         sqlx::query(&format!(
             "DELETE FROM {table}
@@ -707,7 +747,15 @@ async fn access(
         .await?;
     }
     if !removed.is_empty() {
-        narrow(&mut tx, project).await?;
+        narrow(
+            &mut tx,
+            project,
+            NarrowTarget::Users {
+                ids: &members,
+                resource: Some(input.resource),
+            },
+        )
+        .await?;
     }
     for (assigned, scope) in removed
         .iter()

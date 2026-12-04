@@ -85,6 +85,13 @@ impl Scope {
         }
     }
 
+    async fn read_project(&self, app: &App) -> Result<Tx<'static>> {
+        match self {
+            Self::Project(project) => project::active(app, project).await,
+            Self::Console => self.lock(app).await,
+        }
+    }
+
     async fn password_transaction(&self, app: &App, confirm: bool) -> Result<Tx<'static>> {
         match self {
             Self::Console => {
@@ -265,7 +272,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
-    let mut tx = scope.lock(&app).await?;
+    let mut tx = scope.read_project(&app).await?;
     let (id, email) = scope.actor(&mut tx, &headers, false).await?;
     let keys: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'name',name) FROM passkeys
@@ -305,7 +312,7 @@ async fn register_start(
     Json(input): Json<SessionContext>,
 ) -> Result<Json<Value>> {
     let scope = Scope::from(scope);
-    let mut tx = scope.lock(&app).await?;
+    let mut tx = scope.read_project(&app).await?;
     let (user, email) = input.actor(&scope, &mut tx, &headers, true).await?;
     app.limit(scope.project(), "passkey.register", &user.to_string())?;
     let existing = keys(&mut tx, scope.id(), scope.rp(&app)?, user).await?;
@@ -623,7 +630,7 @@ async fn assert_start(
         "passkey.browser",
         &URL_SAFE_NO_PAD.encode(&browser_id),
     )?;
-    let mut tx = scope.lock(&app).await?;
+    let mut tx = scope.read_project(&app).await?;
     let (purpose, user, email) = if input.reauthenticate {
         let (user, email) = scope.actor(&mut tx, &headers, false).await?;
         if let Some(expected) = input.account_id {

@@ -1064,15 +1064,17 @@ async fn exchange(
     else {
         return Ok(invalid_client());
     };
-    if input.resource.is_some()
-        || input.grant_type == "refresh_token"
-        || !configured.oidc_enabled
-        || (input.grant_type == "authorization_code"
-            && match input.code.as_deref() {
-                Some(code) => mcp::owns_code(&mut tx, project.id, client, code).await?,
-                None => false,
-            })
+    let mcp_only =
+        input.resource.is_some() || input.grant_type == "refresh_token" || !configured.oidc_enabled;
+    let resolved_code = if !mcp_only
+        && input.grant_type == "authorization_code"
+        && let Some(code) = input.code.as_deref()
     {
+        mcp::code_target(&mut tx, project.id, client, code).await?
+    } else {
+        None
+    };
+    if mcp_only || resolved_code.is_some() {
         return mcp::exchange(
             &app,
             &project,
@@ -1081,6 +1083,7 @@ async fn exchange(
             configured.enabled,
             method == "none",
             &input,
+            resolved_code,
         )
         .await;
     }

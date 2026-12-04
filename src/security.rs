@@ -12,6 +12,7 @@ use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::OwnedSemaphorePermit;
 use url::{Host, Position, Url};
 use uuid::Uuid;
 
@@ -38,11 +39,38 @@ pub(crate) fn authorization_review(transaction: &str, session: &[u8]) -> String 
     encode(&digest(&format!("{transaction}.{}", encode(session))))
 }
 
-pub async fn hash(password: String) -> Result<String> {
+#[cfg(test)]
+type PasswordWorkerGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+pub(crate) static PASSWORD_WORKER_GATE: std::sync::Mutex<Option<PasswordWorkerGate>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) const GATED_TEST_PASSWORD: &str = "password-worker-cancellation-gate";
+
+#[cfg(test)]
+fn pause_password_worker(password: &str) {
+    if password == GATED_TEST_PASSWORD {
+        let gate = PASSWORD_WORKER_GATE.lock().unwrap().take();
+        if let Some((started, resume)) = gate {
+            started.send(()).unwrap();
+            let _ = resume.blocking_recv();
+        }
+    }
+}
+
+pub async fn hash(password: String, permit: OwnedSemaphorePermit) -> Result<String> {
     if password.chars().count() < 12 || password.len() > 1024 {
         return Err(Error::bad("invalid_password"));
     }
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        pause_password_worker(&password);
         Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map(|hash| hash.to_string())
@@ -52,11 +80,14 @@ pub async fn hash(password: String) -> Result<String> {
     .map_err(|_| Error::internal())?
 }
 
-pub async fn verify(password: String, hash: String) -> Result<bool> {
+pub async fn verify(password: String, hash: String, permit: OwnedSemaphorePermit) -> Result<bool> {
     if password.len() > 1024 {
         return Ok(false);
     }
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        pause_password_worker(&password);
         let hash = PasswordHash::new(&hash).map_err(|_| Error::internal())?;
         Ok(Argon2::default()
             .verify_password(password.as_bytes(), &hash)
