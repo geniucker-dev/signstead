@@ -52,11 +52,24 @@ export type Application = ClientCredentials & {
   resource_grants: ResourceGrant[];
   connections: ApplicationConnection[];
 };
+export type ResourcePersonalToken = {
+  id: string;
+  name: string;
+  user_id: string;
+  email: string;
+  scopes: string[];
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+};
+
 export type Resource = Omit<SecretState, 'secret_revision'> & (
   | { access_token_format: 'opaque'; secret_revision: string }
   | { access_token_format: 'jwt'; secret_revision: null }
 ) & {
   jwt_include_email: boolean;
+  allow_personal_tokens: boolean;
+  personal_tokens: ResourcePersonalToken[];
   allow_dynamic_registration: boolean;
   allow_dynamic_offline: boolean;
   uri: string;
@@ -416,6 +429,8 @@ export function ResourceEditor({ resource, close, save, register }: {
   const [jwtIncludeEmail, setJwtIncludeEmail] = useState(resource?.jwt_include_email ?? false);
   const [dynamicRegistration, setDynamicRegistration] = useState(resource?.allow_dynamic_registration ?? false);
   const [dynamicOffline, setDynamicOffline] = useState(resource?.allow_dynamic_offline ?? false);
+  const [allowPersonalTokens, setAllowPersonalTokens] = useState(resource?.allow_personal_tokens ?? false);
+  const personalTokensHelp = useId();
   const formatHelp = useId();
   const emailHelp = useId();
   const registrationHelp = useId();
@@ -428,6 +443,7 @@ export function ResourceEditor({ resource, close, save, register }: {
           const body = {
             name: fields.name,
             jwt_include_email: format === 'jwt' && jwtIncludeEmail,
+            allow_personal_tokens: allowPersonalTokens,
             allow_dynamic_registration: dynamicRegistration,
             allow_dynamic_offline: dynamicRegistration && dynamicOffline,
           };
@@ -501,6 +517,25 @@ export function ResourceEditor({ resource, close, save, register }: {
             </div>}
             {Boolean(resource?.allow_dynamic_offline) && (!dynamicRegistration || !dynamicOffline) &&
               <Callout tone="warning" role="status">{t('dynamicOfflineRevocationWarning')}</Callout>}
+          </fieldset>
+        </div>
+        <div className="surface-inset">
+          <fieldset className="application-fields">
+            <legend className="field-label">{t('personalAccessTokens')}</legend>
+            <div className="field">
+              <label className="check-row">
+                <input type="checkbox" checked={allowPersonalTokens} aria-describedby={personalTokensHelp}
+                  onChange={event => setAllowPersonalTokens(event.target.checked)} />
+                <span>{t('allowPersonalAccessTokens')}</span>
+              </label>
+              <p className="field-help" id={personalTokensHelp}>
+                {t(format === 'jwt' ? 'allowPersonalAccessTokensJwtHelp' : 'allowPersonalAccessTokensOpaqueHelp')}
+              </p>
+            </div>
+            {Boolean(resource?.allow_personal_tokens) && !allowPersonalTokens &&
+              <Callout tone="warning" role="status">
+                {t(format === 'jwt' ? 'personalTokensDisableJwtWarning' : 'personalTokensDisableOpaqueWarning')}
+              </Callout>}
           </fieldset>
         </div>
         <div className="surface-inset">

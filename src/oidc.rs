@@ -119,10 +119,17 @@ async fn oauth_metadata(
 
 async fn jwks(State(app): State<App>, Extension(project): Extension<Project>) -> Result<Response> {
     let mut tx = project::active(&app, &project).await?;
-    let keys: Vec<Value> = sqlx::query_scalar(
-        "SELECT jwk FROM signing_keys WHERE project_id=$1
-        AND state IN ('next','active','retiring') ORDER BY published_at,kid",
-    )
+    let keys: Vec<Value> = sqlx::query_scalar(&format!(
+        "SELECT jwk FROM (
+            SELECT jwk,0 AS source,published_at AS since,kid FROM signing_keys
+            WHERE project_id=$1 AND state IN ('next','active','retiring')
+            UNION ALL
+            SELECT t.public_jwk,1,t.created_at,t.kid {} WHERE t.project_id=$1
+                AND t.kid IS NOT NULL AND t.public_jwk IS NOT NULL AND {}
+         ) keys ORDER BY source,since,kid",
+        mcp::personal_tokens::LIVE_JOINS,
+        mcp::personal_tokens::live_predicate()
+    ))
     .bind(project.id)
     .fetch_all(&mut *tx)
     .await?;

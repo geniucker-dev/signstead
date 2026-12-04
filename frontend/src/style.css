@@ -2290,6 +2290,14 @@ a.card-description {
   border-bottom: 0;
 }
 
+.portal-account > .card > .card-header > .card-header-copy {
+  flex: 1 1 16rem;
+}
+
+.portal-account > .card > .card-header > .btn {
+  flex-shrink: 0;
+}
+
 .portal-account > .card > .item-list {
   margin-top: var(--space-3);
 }
@@ -2512,11 +2520,6 @@ a.card-description {
   min-height: 2rem;
 }
 
-.permission-panel-header h3 {
-  margin: 0;
-  font-size: var(--text-body);
-}
-
 .permission-source-row {
   align-items: flex-start;
   flex-wrap: wrap;
@@ -2711,4 +2714,63 @@ a.card-description {
 .resource-client-row {
   display: grid;
   gap: var(--space-2);
+}
+
+.permission-panel-header h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-body);
+}
+
+.pat-resource-summary {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.pat-resource-summary dd {
+  margin: 0;
+}
+
+.pat-snippet,
+.reviewed-delivery .disclosure-body {
+  min-width: 0;
+}
+
+.pat-snippet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.pat-snippet-pre {
+  margin: var(--space-2) 0 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-muted);
+  color: var(--ink-primary);
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.pat-snippet-pre code {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: inherit;
+  overflow-wrap: normal;
 }

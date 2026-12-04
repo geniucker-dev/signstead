@@ -159,6 +159,7 @@ async fn preview(
 
 pub(crate) async fn invalidate_sessions(tx: &mut Tx<'_>, project: Uuid, user: Uuid) -> Result<()> {
     project::revoke_sessions(tx, project, user).await?;
+    mcp::personal_tokens::revoke_member_tokens(tx, project, user).await?;
     sqlx::query("DELETE FROM mcp_grants WHERE project_id=$1 AND user_id=$2")
         .bind(project)
         .bind(user)

@@ -2,6 +2,9 @@ import { I18nProvider, preloadInitialLocale, useI18n } from './i18n/context';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { McpConnections, type McpConnection } from './mcp';
+import {
+  PersonalTokensSection, type IssuedPersonalToken, type MemberPersonalToken, type PersonalTokenResource,
+} from './personal_tokens';
 import type { Consent } from './mcp_consent';
 import type { InitialSecurity, Security } from './account_security';
 import { ConsentTrust, Monogram } from './consent-trust';
@@ -20,9 +23,11 @@ import {
   MemberProfileFields,
 
   PasswordField,
+  ReauthCancelledError,
   Topbar,
 
   useLinkToken,
+  useStepUpReauth,
 } from './shared';
 
 const base = '/api/project';
@@ -41,6 +46,7 @@ if (consentPage) void loadConsent().catch(() => {});
 const ProjectAdmin = lazy(loadAdmin);
 const McpConsent = lazy(loadConsent);
 const AccountSecurity = lazy(loadSecurity);
+const StepUpReauthDialog = lazy(() => import('./reauth').then(module => ({ default: module.StepUpReauthDialog })));
 const invite = location.pathname === '/invite';
 const recovery = location.pathname === '/recover';
 const securityPage = location.pathname === '/account/security';
@@ -78,6 +84,8 @@ type Account = {
   profile: Profile;
   apps: { id: string; name: string; launch_url: string; kind: 'website' | 'resource' }[];
   connections: McpConnection[];
+  personal_token_resources?: PersonalTokenResource[];
+  personal_tokens?: MemberPersonalToken[];
 };
 
 function safeHost(uri: string): string {
@@ -105,6 +113,9 @@ function Auth() {
   const error = authorizationPath ? pending.error : pageError;
 
   const [member, setMember] = useState<Account>();
+  const reauth = useStepUpReauth(member?.current_session_id);
+  const memberRef = useRef(member);
+  memberRef.current = member;
   const [security, setSecurity] = useState<InitialSecurity>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -194,6 +205,49 @@ function Auth() {
     } finally {
       disconnectLock.current = false;
       setDisconnecting(false);
+    }
+  }
+
+  async function mutatePersonalToken<T>(acc: Account, endpoint: string, body: object, expectedStatus: number, isStillOpen?: () => boolean) {
+    setAccountChanged(false);
+    const isCurrentAccount = () => memberRef.current?.id === acc.id &&
+      memberRef.current?.current_session_id === acc.current_session_id;
+    try {
+      const result = await reauth.withReauth(async ({ sessionId, isCurrent }) => {
+        const response = await api<T>(base + endpoint, { ...body, account_id: acc.id }, {
+          isCurrent, expectedStatus, deliverySession: sessionId,
+        });
+        if (!isCurrent()) throw new ReauthCancelledError();
+        return response;
+      }, { sessionId: acc.current_session_id, isValid: () => isCurrentAccount() && (isStillOpen?.() ?? true) });
+      void readMember(acc.id);
+      return result;
+    } catch (err) {
+      if (err instanceof ApiError &&
+          ['mcp_account_changed', 'passkey_account_changed', 'authorization_account_changed'].includes(err.message)) {
+        if (isCurrentAccount()) {
+          setAccountChanged(true);
+          setMember(undefined);
+          await readMember(acc.id);
+        }
+        throw new ReauthCancelledError();
+      }
+      if (err instanceof ApiError && err.status === 409 && isCurrentAccount()) {
+        if (err.message === 'security_session_changed') {
+          await readMember(acc.id);
+        } else if (['personal_tokens_disabled', 'personal_token_disclosure_changed'].includes(err.message)) {
+          void readMember(acc.id);
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function revokePersonalToken(acc: Account, id: string) {
+    try {
+      await mutatePersonalToken<void>(acc, '/personal-tokens/revoke', { id }, 204);
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) throw err;
     }
   }
 
@@ -443,8 +497,20 @@ function Auth() {
                   disconnect={connection => disconnectMember(member.id, connection)}
                 />
               )}
+              {((member.personal_token_resources?.length ?? 0) > 0 || (member.personal_tokens?.length ?? 0) > 0) && (
+                <PersonalTokensSection key={`${member.id}/${member.current_session_id}`} email={member.email}
+                  resources={member.personal_token_resources ?? []} tokens={member.personal_tokens ?? []}
+                  createToken={(request, isStillOpen) =>
+                    mutatePersonalToken<IssuedPersonalToken>(member, '/personal-tokens', request, 200, isStillOpen)}
+                  revokeToken={id => revokePersonalToken(member, id)} />
+              )}
             </>
           )}
+          {!securityPage && reauth.open && <Suspense fallback={null}>
+            <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+              canSubmit={() => reauth.isActive(reauth.generation)}
+              onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />
+          </Suspense>}
         </main>
       </>
     );

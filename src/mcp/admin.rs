@@ -13,20 +13,30 @@ pub fn router() -> Router<App> {
             "/api/project/admin/resources/{resource}/disconnect",
             post(disconnect_resource),
         )
+        .route(
+            "/api/project/admin/personal-tokens/revoke",
+            post(personal_tokens::admin_revoke),
+        )
         .route("/api/project/admin/mcp/access", post(access))
         .route("/api/project/admin/mcp/offline", post(offline))
         .route("/api/project/admin/mcp/disconnect", post(disconnect))
 }
 
 pub async fn configuration(tx: &mut Tx<'_>, id: Uuid) -> Result<Value> {
-    let mut resources:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled,
-        'revision',r.revision,'launch_url',r.launch_url,
+    let mut resources:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',r.id,'name',r.name,'uri',r.uri,'enabled',r.enabled,
+        'revision',r.revision,'launch_url',r.launch_url,'allow_personal_tokens',r.allow_personal_tokens,
         'access_token_format',r.access_token_format,'jwt_include_email',r.jwt_include_email,
         'allow_dynamic_registration',r.allow_dynamic_registration,'allow_dynamic_offline',r.allow_dynamic_offline,
         'secret_revision',r.secret_revision,'secret_retrievable',r.secret_envelope IS NOT NULL,'previous_secret_expires_at',CASE WHEN r.previous_secret_expires_at>clock_timestamp() THEN r.previous_secret_expires_at END,
+        'personal_tokens',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'id',t.id,'name',t.name,'user_id',t.user_id,'email',u.email,'scopes',t.scopes,
+            'created_at',t.created_at,'expires_at',t.expires_at,'last_used_at',t.last_used_at
+          ) ORDER BY t.created_at DESC,t.id)
+          FROM mcp_personal_tokens t JOIN project_users u ON (u.project_id,u.id)=(t.project_id,t.user_id)
+          WHERE (t.project_id,t.resource_id)=(r.project_id,r.id) AND {}),'[]'::jsonb),
         'scopes',COALESCE((SELECT jsonb_agg(jsonb_build_object('scope',s.scope,'description',s.description) ORDER BY s.scope)
           FROM mcp_scopes s WHERE (s.project_id,s.resource_id)=(r.project_id,r.id)),'[]'::jsonb))
-        FROM api_resources r WHERE r.project_id=$1 ORDER BY lower(r.name),r.id").bind(id).fetch_all(&mut **tx).await?;
+        FROM api_resources r WHERE r.project_id=$1 ORDER BY lower(r.name),r.id",personal_tokens::live_predicate())).bind(id).fetch_all(&mut **tx).await?;
     let clients:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.id,'name',c.name,
         'resource_id',r.id,'resource_name',r.name,'resource_uri',r.uri,
         'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
@@ -115,6 +125,8 @@ struct Create {
     #[serde(default)]
     jwt_include_email: bool,
     #[serde(default)]
+    allow_personal_tokens: bool,
+    #[serde(default)]
     allow_dynamic_registration: bool,
     #[serde(default)]
     allow_dynamic_offline: bool,
@@ -163,8 +175,8 @@ async fn create(
     let secret_revision = secret.as_ref().map(|secret| secret.revision);
     let registered = sqlx::query(
         "INSERT INTO api_resources (project_id,id,uri,name,enabled,revision,secret_digest,launch_url,
-            access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline,secret_revision,secret_kek_version,secret_envelope)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (project_id,uri) DO NOTHING",
+            access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline,secret_revision,secret_kek_version,secret_envelope,allow_personal_tokens)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (project_id,uri) DO NOTHING",
     )
     .bind(row.id)
     .bind(id)
@@ -181,6 +193,7 @@ async fn create(
     .bind(secret_revision)
     .bind(version)
     .bind(secret.as_ref().map(|secret| secret.envelope.as_slice()))
+    .bind(input.allow_personal_tokens)
     .execute(&mut *tx)
     .await?;
     if registered.rows_affected() == 0 {
@@ -225,6 +238,7 @@ struct Update {
     enabled: Option<bool>,
     scopes: Option<Vec<ScopeDefinition>>,
     jwt_include_email: Option<bool>,
+    allow_personal_tokens: Option<bool>,
     allow_dynamic_registration: Option<bool>,
     allow_dynamic_offline: Option<bool>,
     #[serde(default, deserialize_with = "applications::nullable_string")]
@@ -241,13 +255,14 @@ async fn update(
     let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
     let project = row.id;
     check_revision(&mut tx, project, id, input.revision).await?;
-    let (before, format, before_email, before_registration, before_offline): (bool, String, bool, bool, bool) =
-        sqlx::query_as("SELECT enabled,access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline
+    let (before, format, before_email, before_registration, before_offline, before_pat): (bool, String, bool, bool, bool, bool) =
+        sqlx::query_as("SELECT enabled,access_token_format,jwt_include_email,allow_dynamic_registration,allow_dynamic_offline,allow_personal_tokens
             FROM api_resources WHERE project_id=$1 AND id=$2")
             .bind(project).bind(id).fetch_one(&mut *tx).await?;
     let revision = Uuid::new_v4();
     let enabled = input.enabled.unwrap_or(before);
     let email = input.jwt_include_email.unwrap_or(before_email);
+    let allow_pat = input.allow_personal_tokens.unwrap_or(before_pat);
     let registration = input
         .allow_dynamic_registration
         .unwrap_or(before_registration);
@@ -264,7 +279,7 @@ async fn update(
     sqlx::query(
         "UPDATE api_resources SET name=COALESCE($3,name),enabled=$4,revision=$5,
         launch_url=CASE WHEN $6 THEN $7 ELSE launch_url END,
-        jwt_include_email=$8,allow_dynamic_registration=$9,allow_dynamic_offline=$10
+        jwt_include_email=$8,allow_dynamic_registration=$9,allow_dynamic_offline=$10,allow_personal_tokens=$11
         WHERE project_id=$1 AND id=$2",
     )
     .bind(project)
@@ -277,6 +292,7 @@ async fn update(
     .bind(email)
     .bind(registration)
     .bind(offline)
+    .bind(allow_pat)
     .execute(&mut *tx)
     .await?;
     if let Some(scopes) = &input.scopes {
@@ -337,11 +353,15 @@ async fn update(
     if !enabled || (email && !before_email) {
         revoke_runtime(&mut tx, project, id, true).await?;
     }
+    if (before && !enabled) || (before_pat && !allow_pat) || email != before_email {
+        personal_tokens::revoke_resource_tokens(&mut tx, project, id).await?;
+    }
     if before == enabled
         || input.name.is_some()
         || input.scopes.is_some()
         || input.launch_url.is_some()
         || email != before_email
+        || allow_pat != before_pat
         || registration != before_registration
         || offline != before_offline
     {
@@ -392,6 +412,7 @@ async fn remove(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    personal_tokens::revoke_resource_tokens(&mut tx, row.id, id).await?;
     sqlx::query("DELETE FROM api_resources WHERE project_id=$1 AND id=$2")
         .bind(row.id)
         .bind(id)

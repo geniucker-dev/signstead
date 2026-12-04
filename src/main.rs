@@ -49,6 +49,11 @@ type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Clone)]
 struct App(Arc<Config>);
+#[cfg(test)]
+type PatSignedHook = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 type RateKey = (Option<Uuid>, &'static str, Vec<u8>);
 struct Config {
     db: PgPool,
@@ -61,6 +66,9 @@ struct Config {
     dummy_hash: String,
     password_slots: tokio::sync::Semaphore,
     key_slots: tokio::sync::Semaphore,
+    pat_key_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    pat_signed: Mutex<Option<PatSignedHook>>,
     signers: signing_keys::Signers,
 }
 
@@ -84,7 +92,8 @@ impl App {
         }
         let limit = match purpose {
             "oidc.authorize" => 120,
-            "oauth.register" => 30,
+            "oauth.register" | "pat.jwt.ip" => 30,
+            "pat.jwt.member" => 5,
             _ => 12,
         };
         if entry.1 >= limit {
@@ -492,6 +501,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         dummy_hash,
         password_slots: tokio::sync::Semaphore::new(4),
         key_slots: tokio::sync::Semaphore::new(1),
+        pat_key_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        #[cfg(test)]
+        pat_signed: Mutex::new(None),
         signers: signing_keys::Signers::default(),
     }));
     let admin = static_files(
@@ -557,7 +569,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(prune(app));
     tokio::try_join!(
         axum::serve(admin_listener, admin).into_future(),
-        axum::serve(auth_listener, auth).into_future(),
+        axum::serve(
+            auth_listener,
+            auth.into_make_service_with_connect_info::<std::net::SocketAddr>()
+        )
+        .into_future(),
         axum::serve(ops_listener, ops).into_future()
     )?;
     Ok(())

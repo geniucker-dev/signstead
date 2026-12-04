@@ -19,6 +19,7 @@ pub fn router() -> Router<App> {
         .route("/api/project/logout", post(logout))
         .route("/api/project/account", get(account))
         .merge(applications::member_router())
+        .merge(mcp::personal_tokens::member_router())
         .route("/api/project/profile", post(project_profile::update))
 }
 
@@ -606,8 +607,12 @@ async fn account(
     let profile = project_profile::read(&mut tx, project.id, id).await?;
     let mut connections = mcp::member_connections(&mut tx, project.id, id).await?;
     connections.extend(applications::website_connections(&mut tx, project.id, Some(id)).await?);
+    let personal_token_resources =
+        mcp::personal_tokens::member_resources(&mut tx, project.id, id).await?;
+    let personal_tokens = mcp::personal_tokens::member_tokens(&mut tx, project.id, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"id":id,"email":email,"role":role,"project":project.name,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections}),
+        json!({"id":id,"email":email,"role":role,"project":project.name,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections,
+            "personal_token_resources":personal_token_resources,"personal_tokens":personal_tokens}),
     ))
 }

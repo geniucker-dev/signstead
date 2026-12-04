@@ -27,7 +27,7 @@ pub(crate) async fn revoke(db: &PgPool) -> Result<Value> {
     // Operate on a stopped, isolated instance. Fail promptly if a transaction
     // is still using these tables, and serialize the check, changes and audit.
     sqlx::query(&format!(
-        "LOCK TABLE projects, invites, console_invites, oauth_clients, client_redirect_uris, client_resource_access, client_resource_scopes, website_grants, website_group_grants, {tables} IN ACCESS EXCLUSIVE MODE NOWAIT"
+        "LOCK TABLE projects, invites, console_invites, oauth_clients, client_redirect_uris, client_resource_access, client_resource_scopes, website_grants, website_group_grants, mcp_personal_tokens, {tables} IN ACCESS EXCLUSIVE MODE NOWAIT"
     ))
     .execute(&mut *tx)
     .await
@@ -76,7 +76,13 @@ pub(crate) async fn revoke(db: &PgPool) -> Result<Value> {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    let changed = has_runtime || members > 0 || administrators > 0 || domains > 0 || clients > 0;
+    let personal_tokens = mcp::personal_tokens::revoke_all(&mut tx).await?;
+    let changed = personal_tokens > 0
+        || has_runtime
+        || members > 0
+        || administrators > 0
+        || domains > 0
+        || clients > 0;
     if changed {
         audit(
             &mut tx,

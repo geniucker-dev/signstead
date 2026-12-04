@@ -72,6 +72,34 @@ New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返�
 
 在本机使用 MCP Inspector 网页端时，请打开 `http://127.0.0.1:6274`。Inspector 根据页面的 Origin 生成 OAuth 回调地址，而 Signstead 要求使用 HTTP 的环回回调直接填写 IP 地址。[MCP Inspector 配置](https://github.com/modelcontextprotocol/inspector/blob/main/docs/mcp-server-configuration.md)
 
+### 个人访问令牌
+
+如果 MCP 宿主、命令行工具或 CI / 自动化脚本只支持静态 `Authorization: Bearer <token>` 请求头（例如不使用 `mcp-remote` 的 T3 Code `mcp_config.json`，或无法打开浏览器完成交互式 OAuth 授权的无头 Agent），可以使用个人访问令牌。
+
+个人访问令牌默认关闭。启用与使用流程如下：
+
+1. 项目管理员在 `/admin` 编辑目标 API 资源，开启**允许使用个人访问令牌**。
+2. 在该资源上至少拥有一项权限范围的成员打开 `/account`，通过密码或通行密钥确认身份后，选择所需的权限范围及有效期（7、30 或 90 天）创建令牌。每位成员在单个资源下最多同时保留 5 个活跃的个人访问令牌。
+3. Signstead 会一次性展示该令牌，并附上可直接粘贴的 `Authorization` 请求头与 `mcp_config.json` `headers` 配置示例：
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "url": "https://api.example.org/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+令牌的验证与撤销行为取决于资源的访问令牌格式：
+
+- **不透明令牌资源。** 每次请求都会通过 `/oauth/introspect` 实时校验。撤销令牌、收窄权限、禁用成员或关闭资源上的个人令牌都会立即生效，同时记录令牌的上次使用时间。
+- **签名 JWT 资源。** 每个个人令牌都使用独立的一次性 RS256 签名密钥（`kid`）签发，公钥发布在 `/oauth/jwks` 中（每个项目最多同时保留 32 个活跃的 JWT 个人令牌），私钥在签名后立即销毁。撤销令牌、移除该令牌包含的任一权限范围、禁用成员或关闭资源上的个人令牌时，对应的 `kid` 会立即从 `/oauth/jwks` 中移除；缓存了 JWKS 的 API 服务端在缓存刷新前仍可能短暂接受该令牌。
+
 ### Fast Note Sync Service（MCP）
 
 1. 在 Signstead 中创建名为 **Fast Note Sync MCP** 的**签名 JWT** 资源，URI 为 `https://fns.example.com/api/mcp`。定义 `notes:read`、`notes:write`、`files:read`、`files:write` 和 `vaults:read`，并将所需范围分配给要连接的成员或用户组。
@@ -98,6 +126,8 @@ oauth:
 ```
 
 4. 重启 FNS，在 MCP 客户端中添加 `https://fns.example.com/api/mcp`，然后在 Signstead 登录并同意连接。
+
+如果 MCP 宿主无法运行 OAuth 或 `mcp-remote`（例如仅支持静态请求头的 T3 Code），可在 Fast Note Sync API 资源上开启**允许使用个人访问令牌**。成员随后可在 `/account` 签发限定权限范围的 JWT 个人令牌，直接通过 `Authorization: Bearer <token>` 接入上述同一套 FNS OAuth / JWKS 配置，无需在不同客户端之间共用短期的 OAuth 刷新令牌。
 
 ### 离线访问与刷新令牌轮换
 

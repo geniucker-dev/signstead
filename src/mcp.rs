@@ -5,6 +5,7 @@ use sqlx::types::Json as Stored;
 use std::collections::BTreeSet;
 
 pub(crate) mod admin;
+pub(crate) mod personal_tokens;
 mod refresh;
 mod registration;
 
@@ -174,7 +175,7 @@ pub(crate) async fn narrow(tx: &mut Tx<'_>, project: Uuid) -> Result<()> {
         .bind(project)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    personal_tokens::revoke_lost_scopes(tx, project).await
 }
 
 // Use the post-update client scopes while holding the project write lock.
@@ -1030,23 +1031,7 @@ async fn introspect(
         return Ok(oidc::invalid_client());
     };
     let mut tx = project::active(&app, &project).await?;
-    #[derive(sqlx::FromRow)]
-    struct ResourceCredential {
-        #[sqlx(flatten)]
-        secrets: secret_rotation::SecretDigests,
-        enabled: bool,
-    }
-    let registered: Option<ResourceCredential> = sqlx::query_as(
-        "SELECT secret_digest,
-        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
-        enabled FROM api_resources WHERE project_id=$1 AND id=$2",
-    )
-    .bind(project.id)
-    .bind(resource)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(ResourceCredential { enabled, .. }) =
-        registered.filter(|credential| credential.secrets.matches(&secret))
+    let Some(enabled) = resource_credential(&mut tx, project.id, resource, &secret, false).await?
     else {
         return Ok(oidc::invalid_client());
     };
@@ -1062,7 +1047,9 @@ async fn introspect(
         WHERE t.project_id=$1 AND t.digest=$2 AND g.resource_id=$3 AND c.enabled AND r.enabled AND t.expires_at>clock_timestamp()")
         .bind(project.id).bind(digest(&input.token)).bind(resource).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
-        return Ok(inactive());
+        let pat = personal_tokens::introspect(&mut tx, &project, resource, &input.token).await?;
+        tx.commit().await?;
+        return Ok(pat.map_or_else(inactive, |value| Json(value).into_response()));
     };
     let current = eligible(
         &mut tx,
@@ -1083,6 +1070,32 @@ async fn introspect(
     tx.commit().await?;
     Ok(Json(json!({"active":true,"iss":project.origin()?,"aud":row.uri,"sub":row.user_id,"scope":scopes.join(" "),
         "exp":row.exp,"client_id":row.client_id,"token_type":"Bearer"})).into_response())
+}
+
+async fn resource_credential(
+    tx: &mut Tx<'_>,
+    project: Uuid,
+    resource: Uuid,
+    secret: &str,
+    opaque_only: bool,
+) -> Result<Option<bool>> {
+    #[derive(sqlx::FromRow)]
+    struct ResourceCredential {
+        #[sqlx(flatten)]
+        secrets: secret_rotation::SecretDigests,
+        enabled: bool,
+    }
+    let registered: Option<ResourceCredential> = sqlx::query_as(
+        "SELECT secret_digest,
+        CASE WHEN previous_secret_expires_at>clock_timestamp() THEN previous_secret_digest END AS previous_secret_digest,
+        enabled FROM api_resources WHERE project_id=$1 AND id=$2
+        AND (NOT $3 OR access_token_format='opaque')",
+    )
+    .bind(project).bind(resource).bind(opaque_only)
+    .fetch_optional(&mut **tx).await?;
+    Ok(registered
+        .filter(|credential| credential.secrets.matches(secret))
+        .map(|credential| credential.enabled))
 }
 
 #[derive(Deserialize)]
@@ -1115,6 +1128,14 @@ async fn revoke(
         .await?
         .is_none()
     {
+        if method == "client_secret_basic"
+            && let Some(secret) = secret.as_deref()
+            && resource_credential(&mut tx, project.id, client, secret, true).await? == Some(true)
+        {
+            personal_tokens::revoke_opaque(&mut tx, project.id, client, &input.token).await?;
+            tx.commit().await?;
+            return Ok(StatusCode::OK.into_response());
+        }
         return Ok(oidc::invalid_client());
     }
     sqlx::query("DELETE FROM access_tokens WHERE project_id=$1 AND client_id=$2 AND digest=$3")

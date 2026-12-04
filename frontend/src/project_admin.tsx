@@ -1594,6 +1594,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
                 const active = project.state === 'active';
                 return <ResourceCard key={resource.id} resource={resource} issuer={project.issuer} active={active}
                   memberById={memberById} groupById={groupById} change={changeProject}
+                  revokePersonalToken={id => changeProject('/personal-tokens/revoke', { id }, undefined, { expectedStatus: 204 })}
                   changeSecret={changeSecret} reveal={revealSecret} sessionKey={details.current_session_id}
                   expanded={expandedResources.has(resource.id)}
                   onToggle={() => setExpandedResources(cards => toggleCard(cards, resource.id))}

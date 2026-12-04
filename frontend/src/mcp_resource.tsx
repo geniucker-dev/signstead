@@ -100,7 +100,7 @@ function ResourceEndpoints({ resource, issuer, secretSlot }: { resource: Resourc
 }
 
 export function ResourceCard({
-  resource, issuer, memberById, groupById, active, actions, lifecycle, expanded, onToggle, addClient, editClient, toggleClient, deleteClient, change, changeSecret, reveal, sessionKey,
+  resource, issuer, memberById, groupById, active, actions, lifecycle, expanded, onToggle, addClient, editClient, toggleClient, deleteClient, change, changeSecret, reveal, sessionKey, revokePersonalToken,
 }: {
   resource: Resource;
   issuer: string;
@@ -113,6 +113,7 @@ export function ResourceCard({
   onToggle: () => void;
   toggleClient: (id: string) => Promise<void>;
   deleteClient: (id: string) => void;
+  revokePersonalToken: (id: string) => Promise<void>;
   reveal: RevealSecret;
   sessionKey: string;
   addClient: () => void;
@@ -120,8 +121,9 @@ export function ResourceCard({
   change: ApplicationWrite;
   changeSecret: (name: string, body: SecretChange) => Promise<void>;
 }) {
-  const { t, formatPlural } = useI18n();
+  const { t, formatPlural, formatRich, formatDateTime } = useI18n();
   const { clients, sources, connections } = resource;
+  const personalTokens = resource.personal_tokens ?? [];
   const [editor, setEditor] = useState<PermissionEditor | null>(null);
   const groupedSources = groupPermissionSources(sources, resource.scopes, memberById, groupById);
   const assigned = new Set(groupedSources.map(entry => entry.key));
@@ -153,6 +155,9 @@ export function ResourceCard({
           <span>{t(resource.access_token_format === 'jwt' ? 'jwtTokenBadge' : 'opaqueTokenBadge')}</span>
           {resource.allow_dynamic_registration && <span>{t('dynamicRegistrationBadge')}</span>}
           {resource.allow_dynamic_offline && <span>{t('dynamicOfflineBadge')}</span>}
+          {resource.allow_personal_tokens && <span>{t('personalTokensBadge')}</span>}
+          {personalTokens.length > 0 && <span>{formatPlural(personalTokens.length,
+            { one: 'summaryPersonalTokensOne', other: 'summaryPersonalTokensOther' })}</span>}
           {resource.jwt_include_email && <span>{t('jwtEmailClaimBadge')}</span>}
           <span>{formatPlural(resource.scopes.length, { one: 'summaryScopesOne', other: 'summaryScopesOther' })}</span>
           <span>{formatPlural(clients.length, { one: 'summaryClientsOne', other: 'summaryClientsOther' })}</span>
@@ -308,6 +313,37 @@ export function ResourceCard({
           )}
         </div>
       </div>
+      {(resource.allow_personal_tokens || personalTokens.length > 0) && <div className="surface-inset">
+        <div className="permission-panel-header">
+          <h3>{t('personalAccessTokens')}
+            {personalTokens.length > 0 && <span className="tab-count">{personalTokens.length}</span>}
+          </h3>
+        </div>
+        {personalTokens.length === 0 ? <p className="field-help">{t('noPersonalAccessTokens')}</p> :
+          <ul className="item-list item-list-bordered">
+            {personalTokens.map(token => <li className="item-row item-row-compact" key={token.id}>
+              <div className="item-row-main">
+                <div className="item-row-title">
+                  <span>{token.name}</span><span className="permission-subject-kind">{token.email}</span>
+                </div>
+                <div className="tag-list">{token.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
+                <div className="item-row-meta">
+                  <span>{formatRich('personalTokenExpiresAt', {
+                    date: <time dateTime={token.expires_at}>{formatDateTime(token.expires_at)}</time>,
+                  })}</span>
+                  {resource.access_token_format === 'opaque' && <>
+                    <span aria-hidden="true">·</span>
+                    <span>{token.last_used_at ? formatRich('personalTokenLastUsedAt', {
+                      date: <time dateTime={token.last_used_at}>{formatDateTime(token.last_used_at)}</time>,
+                    }) : t('personalTokenNeverUsed')}</span>
+                  </>}
+                </div>
+              </div>
+              {active && <Form variant="ghost-danger" size="sm" className="form-inline-action"
+                submit={t('revoke')} action={() => revokePersonalToken(token.id)} />}
+            </li>)}
+          </ul>}
+      </div>}
 
         </CardSection>
         <CardSection title={t('authorizedClientsAndConnectors')} caption={t('authorizedClientsAndConnectorsCaption')}>

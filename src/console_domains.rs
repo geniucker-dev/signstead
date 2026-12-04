@@ -688,6 +688,7 @@ async fn activate_domain(
 }
 
 async fn revoke_runtime(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    mcp::personal_tokens::revoke_project_tokens(tx, id).await?;
     for statement in [
         "UPDATE invites SET revoked_at=clock_timestamp() WHERE project_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced",
         "DELETE FROM mcp_requests WHERE project_id=$1",

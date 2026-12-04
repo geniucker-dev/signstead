@@ -72,6 +72,34 @@ The client appears in the admin workspace after a member approves a connection. 
 
 For the local MCP Inspector web client, open it at `http://127.0.0.1:6274`. Inspector derives the OAuth callback from the page origin, and Signstead requires an IP literal for plain HTTP loopback callbacks. [MCP Inspector configuration](https://github.com/modelcontextprotocol/inspector/blob/main/docs/mcp-server-configuration.md)
 
+### Personal access tokens
+
+Use personal access tokens for MCP hosts, CLI tools, and CI or automation scripts that only support static `Authorization: Bearer <token>` headers—such as T3 Code’s `mcp_config.json` without `mcp-remote`, or headless agents that cannot run an interactive browser OAuth flow.
+
+Personal access tokens are disabled by default. To use them:
+
+1. In `/admin`, edit the API resource and enable **Allow personal access tokens**.
+2. A member who holds at least one scope on that resource opens `/account`, confirms their identity with a password or passkey, selects the needed scopes and a 7-, 30-, or 90-day expiration, and creates the token (up to 5 active tokens per member per resource).
+3. Signstead shows the token once along with a ready-to-paste `Authorization` header and `mcp_config.json` `headers` example:
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "url": "https://api.example.org/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+Verification and revocation follow the resource’s access token format:
+
+- **Opaque resources.** Each call is verified through `/oauth/introspect`. Revoking a token, narrowing permissions, disabling the member, or turning off personal tokens on the resource takes effect immediately, and Signstead records the token’s last-used time.
+- **Signed JWT resources.** Each token uses its own single-use RS256 signing key (`kid`) published in `/oauth/jwks` (up to 32 active JWT personal tokens per project), and the private key is discarded immediately after signing. Revoking the token, removing any of its scopes, disabling the member, or turning off personal tokens on the resource immediately removes that `kid` from `/oauth/jwks`; API servers that cache JWKS may continue accepting the token briefly until their JWKS cache refreshes.
+
 ### Fast Note Sync Service (MCP)
 
 1. In Signstead, create **Fast Note Sync MCP** as a **Signed JWT** resource with URI `https://fns.example.com/api/mcp`. Define `notes:read`, `notes:write`, `files:read`, `files:write`, and `vaults:read`. Assign the necessary scopes to the members or groups that will connect.
@@ -98,6 +126,8 @@ oauth:
 ```
 
 4. Restart FNS and add its `https://fns.example.com/api/mcp` URL to the MCP client. Sign in and approve access in Signstead.
+
+If an MCP host cannot run OAuth or `mcp-remote` (for example T3 Code static headers), enable **Allow personal access tokens** on the Fast Note Sync API resource. Members can then create a scoped JWT personal token on `/account` and pass it directly via `Authorization: Bearer <token>` against the exact same FNS OAuth and JWKS configuration, without sharing short-lived OAuth refresh tokens across clients.
 
 ### Offline access and refresh tokens
 
