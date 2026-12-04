@@ -36,15 +36,17 @@ cargo test --locked
 
 如需运行数据库集成测试，将 `SIGNSTEAD_TEST_DATABASE_URL` 指向一次性 PostgreSQL 数据库，授予测试角色创建 schema 的权限，然后重新运行 Rust 测试。
 
-浏览器测试需要 Bun、PostgreSQL 客户端工具、OpenSSL、`script` 和 Playwright Chromium。可传入测试文件路径，只运行指定套件。
+浏览器测试需要 Bun、PostgreSQL 客户端工具、OpenSSL、`script` 和 Playwright Chromium。传入测试文件路径可单独运行指定套件；传入 `--all` 会只构建一次前端界面和 Rust 二进制，再在各自独立的临时实例中依次运行全部 E2E 套件。反复调试时可设置 `SIGNSTEAD_E2E_SKIP_BUILD=1`，直接复用已有的 `frontend/dist` 和 `target/debug/signstead` 构建产物。
 
 ```sh
 (cd frontend && bun --bun x playwright install chromium --only-shell)
 tests/run-e2e.sh
 tests/run-e2e.sh e2e/applications.spec.mjs --workers=1
+tests/run-e2e.sh --all
+SIGNSTEAD_E2E_SKIP_BUILD=1 tests/run-e2e.sh e2e/applications.spec.mjs --workers=1
 ```
 
-Linux 上的窗口焦点测试使用完整版 Chromium 和 Xvfb。
+Linux 上的窗口焦点测试使用完整版 Chromium 和 Xvfb（环境具备这两项时，`tests/run-e2e.sh --all` 会自动在 Xvfb 下使用完整版 Chromium 运行这两个套件）。
 
 ```sh
 (cd frontend && bun --bun x playwright install chromium --no-shell)

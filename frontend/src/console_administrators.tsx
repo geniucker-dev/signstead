@@ -4,7 +4,7 @@ import { ReviewedDelivery } from './console_delivery';
 import type { DeliveryAttempt, DeliverySession } from './delivery_state';
 import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
-  api, ApiError, Callout, CopyValueField, Field, Form, Icon, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,
+  api, ApiError, Callout, CopyValueField, Field, Form, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,
 } from './shared';
 
 const base = '/api/console';

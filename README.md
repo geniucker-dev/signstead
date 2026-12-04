@@ -36,15 +36,17 @@ cargo test --locked
 
 To include the database integration test, set `SIGNSTEAD_TEST_DATABASE_URL` to a disposable PostgreSQL database where the test user can create schemas, then rerun the Rust tests.
 
-Run browser tests with Bun, PostgreSQL client tools, OpenSSL, `script`, and Playwright Chromium. Pass a spec path to run an individual suite.
+Run browser tests with Bun, PostgreSQL client tools, OpenSSL, `script`, and Playwright Chromium. Pass a spec path to run an individual suite, or `--all` to build the UI and Rust binary once and run every E2E suite sequentially in isolated temporary instances. During iterative debugging, set `SIGNSTEAD_E2E_SKIP_BUILD=1` to reuse an existing `frontend/dist` and `target/debug/signstead` build.
 
 ```sh
 (cd frontend && bun --bun x playwright install chromium --only-shell)
 tests/run-e2e.sh
 tests/run-e2e.sh e2e/applications.spec.mjs --workers=1
+tests/run-e2e.sh --all
+SIGNSTEAD_E2E_SKIP_BUILD=1 tests/run-e2e.sh e2e/applications.spec.mjs --workers=1
 ```
 
-The window focus tests on Linux use full Chromium and Xvfb.
+The window focus tests on Linux use full Chromium and Xvfb (`tests/run-e2e.sh --all` runs them under Xvfb and full Chromium automatically when available).
 
 ```sh
 (cd frontend && bun --bun x playwright install chromium --no-shell)

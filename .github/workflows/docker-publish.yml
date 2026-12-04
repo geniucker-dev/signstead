@@ -49,6 +49,7 @@ jobs:
         run: cargo +1.96.0 fmt --all -- --check
       - name: Run Rust tests with PostgreSQL
         env:
+          SIGNSTEAD_REQUIRE_TEST_DATABASE: "1"
           SIGNSTEAD_TEST_DATABASE_URL: postgresql://signstead:signstead-test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/signstead
         run: cargo +1.96.0 test --locked
       - name: Test and build the frontend
