@@ -1263,13 +1263,14 @@ async fn disconnect(
     Json(input): Json<Disconnect>,
 ) -> Result<StatusCode> {
     let mut tx = project::changing_session(&app, &project).await?;
-    let (user, _) = project::session(&mut tx, &headers, project.id)
-        .await?
-        .ok_or_else(Error::unauthorized)?;
-    if user != input.account_id {
-        return Err(Error::conflict("mcp_account_changed"));
-    }
-    project::require_recent(&mut tx, &headers, project.id).await?;
+    let user = project::require_recent_delivery_session(
+        &mut tx,
+        &headers,
+        project.id,
+        input.account_id,
+        "mcp_account_changed",
+    )
+    .await?;
     if !disconnect_grant(&mut tx, project.id, input.id, None, Some(user), None).await? {
         return Err(Error::missing());
     }

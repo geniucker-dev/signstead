@@ -790,12 +790,12 @@ async function verifyAccountSnapshot({browser,region,email,memberPassword}) {
     await expect(old.getByText('sample.read',{exact:true})).toBeVisible();
     await expect(old.getByText('sample.summary',{exact:true})).toHaveCount(0);
 
-    const mutate=(account_id,id)=>swapped.evaluate(async input=>{
+    const mutate=(account_id,id)=>swapped.evaluate(async ({input,session})=>{
       const {csrf}=await (await fetch('/api/project/csrf')).json();
       const response=await fetch('/api/project/mcp/connections',{method:'POST',
-        headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(input)});
+        headers:{'content-type':'application/json','x-csrf-token':csrf,'x-signstead-delivery-session':session},body:JSON.stringify(input)});
       return {status:response.status,body:await response.json()};
-    },{account_id,id});
+    },{input:{account_id,id},session:b.current_session_id});
     expect(await mutate(a.id,b.connections[0].id)).toEqual({status:409,body:{error:'mcp_account_changed'}});
     expect((await mutate(b.id,a.connections[0].id)).status).toBe(404);
 
@@ -805,9 +805,36 @@ async function verifyAccountSnapshot({browser,region,email,memberPassword}) {
     await expect(old.getByText('sample.summary',{exact:true})).toBeVisible();
     await expect(old.getByText('sample.read',{exact:true})).toHaveCount(0);
     expect((await snapshot(old)).connections).toEqual(b.connections);
-    const disconnect=old.waitForResponse(response=>response.url().endsWith('/api/project/mcp/connections')
-      && response.request().method()==='POST',{timeout:10_000});
-    await old.getByRole('button',{name:'Disconnect',exact:true}).click();
+    await signIn(swapped,otherEmail,memberPassword);
+    const fresh = await snapshot(swapped);
+    expect(fresh.id).toBe(b.id);
+    expect(fresh.current_session_id).not.toBe(b.current_session_id);
+    const disconnectButton = old.getByRole('button', { name: 'Disconnect', exact: true });
+    await disconnectButton.click();
+    await expect(old.getByText('Your sign-in session changed. Review the current session before continuing.')).toBeVisible();
+    await expect(disconnectButton).toBeEnabled();
+    expect((await snapshot(old)).connections).toEqual(b.connections);
+
+    const session = fresh.current_session_id;
+    expect(session).toMatch(/^[0-9a-f-]{36}$/);
+    const aged = Bun.spawnSync([
+      process.env.PG_BIN + '/psql', process.env.DATABASE_URL, '-XqAt', '-v', 'ON_ERROR_STOP=1', '-c',
+      `UPDATE project_sessions SET authenticated_at = clock_timestamp() - interval '11 minutes' WHERE id = '${session}'`,
+    ]);
+    expect(aged.exitCode, aged.stderr.toString()).toBe(0);
+    const confirmation = old.getByRole('dialog', { name: 'Confirm your identity', exact: true });
+    await disconnectButton.click();
+    await expect(confirmation).toBeVisible();
+    await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(confirmation).toHaveCount(0);
+    await expect(disconnectButton).toBeEnabled();
+    expect((await snapshot(old)).connections).toEqual(b.connections);
+
+    await disconnectButton.click();
+    await confirmation.getByLabel('Current password', { exact: true }).fill(memberPassword);
+    const disconnect = old.waitForResponse(response => response.url().endsWith('/api/project/mcp/connections')
+      && response.request().method() === 'POST' && response.status() === 204, { timeout: 10_000 });
+    await confirmation.getByRole('button', { name: 'Confirm password', exact: true }).click();
     const result=await disconnect;
     expect(result.status(),result.ok()?undefined:await result.text()).toBe(204);
     await expect(old.getByRole('heading',{name:'Authorized connections',exact:true})).toHaveCount(0);

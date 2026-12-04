@@ -3,8 +3,7 @@ import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError, Callout, Icon } from './shared';
 
-export type DeliverySession = { email: string; current_session_id: string };
-export type DeliveryAttempt = { id: number; isCurrent: () => boolean; close: () => void };
+import type { DeliveryAttempt, DeliverySession } from './delivery_state';
 
 function windowIsFocused() {
   return !document.hidden && document.hasFocus();

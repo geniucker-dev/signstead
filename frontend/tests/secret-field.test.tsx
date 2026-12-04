@@ -5,7 +5,7 @@ import messages from '../src/i18n/messages/en';
 import { SecretField } from '../src/secret_rotation';
 import { applySecretChangeToDetails, createSecretFieldState, secretMask, type SecretFieldState } from '../src/secret_field_state';
 import type { Application } from '../src/applications';
-import type { Details } from '../src/project_admin';
+import type { Details } from '../src/project_admin_types';
 
 const reveal = async () => 'fixture-secret';
 const write = async () => {};
@@ -21,7 +21,7 @@ class Display extends EventTarget {
 
 test('renders the initial mask and the legacy note without reveal actions', () => {
   const translator = spyOn(i18n, 'useI18n').mockReturnValue({
-    t: key => messages[key],
+    t: (key: keyof typeof messages) => messages[key],
     formatError: String,
   } as unknown as ReturnType<typeof i18n.useI18n>);
   try {
@@ -72,8 +72,8 @@ test('a successful replacement masks the old value and copies the new revision w
     launch_url: null, redirect_uris: [], token_auth_method: 'client_secret_basic',
     allow_no_pkce: false, consent_mode: 'implicit', resource_grants: [], connections: [],
   };
-  const details: Pick<Details, 'applications' | 'clients' | 'resources'> = {
-    applications: [application], clients: [application], resources: [],
+  const details: Pick<Details, 'applications' | 'resources'> = {
+    applications: [application], resources: [],
   };
   let state: SecretFieldState = {};
   const field = createSecretFieldState(next => { state = next; });

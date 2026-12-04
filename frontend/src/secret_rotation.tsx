@@ -71,7 +71,7 @@ export function SecretRotation({
   kind: SecretKind;
   active: boolean;
 
-  change: (name: string, body: SecretChange) => Promise<void>;
+  change: (body: SecretChange) => Promise<void>;
 }) {
   const { formatDateTime, t } = useI18n();
 
@@ -79,7 +79,7 @@ export function SecretRotation({
   if (!revision) return null;
   const expiry = object.previous_secret_expires_at;
   const perform = (operation: SecretChange['operation']) =>
-    change(object.name, { kind, id: object.id, revision, operation });
+    change({ kind, id: object.id, revision, operation });
 
   if (!expiry && !active) return null;
 

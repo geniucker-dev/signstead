@@ -18,6 +18,13 @@ const scopes = [
 ];
 const opaqueName = 'Sample MCP';
 const jwtName = 'Fast Note Sync MCP';
+const jwtScopes = [...scopes,
+  { scope: 'notes.list', description: 'List synthetic notes' },
+  { scope: 'notes.update', description: 'Update a synthetic note' },
+  { scope: 'notes.export', description: 'Export synthetic notes' },
+];
+const sectionName = 'API resource access tokens';
+const zhSectionName = 'API 资源访问令牌';
 const optIn = 'Allow personal access tokens';
 
 const button = (root, name) => root.getByRole('button', { name, exact: true });
@@ -63,10 +70,10 @@ async function saveEdit(edit) {
   await expect(edit).toHaveCount(0);
 }
 
-async function openCreate(page, name, permitted, resource) {
-  await button(card(page, 'Personal access tokens'), 'Create token').click();
+async function openCreate(page, name, permitted, resource = opaqueName) {
+  await button(card(page, resource), 'Create token').click();
   const create = dialog(page, 'Create personal access token');
-  if (resource) await create.getByLabel('API Resource', { exact: true }).selectOption({ label: resource });
+  await expect(create.locator('.pat-target-card')).toContainText(resource);
   await create.getByLabel('Token name', { exact: true }).fill(name);
   for (const scope of permitted) await checkbox(create, new RegExp(scope.replace('.', '\\.'))).check();
   return create;
@@ -147,6 +154,18 @@ async function fitViewport(page, focus = page.locator('main')) {
   }
 }
 
+async function expectFieldsInDialogViewport(dialog, nameLabel, expirationLabel) {
+  const container = await dialog.boundingBox();
+  for (const field of [
+    dialog.getByLabel(nameLabel, { exact: true }),
+    dialog.getByRole('radiogroup', { name: expirationLabel, exact: true }),
+  ]) {
+    const box = await field.boundingBox();
+    expect(box.y).toBeGreaterThanOrEqual(container.y);
+    expect(box.y + box.height).toBeLessThanOrEqual(container.y + container.height);
+  }
+}
+
 test('personal access tokens for opaque and signed JWT resources', async ({ page, browser }) => {
   test.setTimeout(180_000);
   await page.goto(process.env.SIGNSTEAD_TEST_CLAIM);
@@ -173,13 +192,22 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
     await test.step('disabled PATs add no account or resource UI', async () => {
       await member.reload();
       await expect(member.getByText(email, { exact: true }).first()).toBeVisible();
-      await expect(card(member, 'Personal access tokens')).toHaveCount(0);
+      await expect(card(member, sectionName)).toHaveCount(0);
       await expect(opaqueCard.locator('.meta-inline').getByText(/personal tokens?/i)).toHaveCount(0);
       await ensureCardExpanded(opaqueCard, opaqueName);
       await expect(opaqueCard.getByRole('heading', { name: 'Personal access tokens' })).toHaveCount(0);
       await saveEdit(await editResource(opaqueCard, true));
       await expect(opaqueCard.getByText('Personal tokens', { exact: true })).toBeVisible();
       await expect(opaqueCard.getByText('No active personal access tokens.', { exact: true })).toBeVisible();
+      const shortcut = opaqueCard.getByRole('link', { name: 'Create token for my account →', exact: true });
+      await expect(shortcut).toHaveAttribute('href', '/account?create_token=' + opaque.id + '#personal-tokens');
+      await shortcut.click();
+      const missing = card(owner, sectionName);
+      await expect(missing.getByRole('status')).toContainText('Your account does not have any scopes on this API resource yet.');
+      await expect(owner).toHaveURL(primary + '/account#personal-tokens');
+      await expect(missing.locator('.pat-resource-group')).toHaveCount(0);
+      await owner.goto(primary + '/admin');
+      await openResources(owner);
     });
 
     await test.step('opaque issuance, least privilege, cap, and member and admin revocation', async () => {
@@ -189,11 +217,19 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       });
       expect(config.status).toBe(204);
       await member.reload();
-      await fitViewport(member, card(member, 'Personal access tokens'));
+      const resource = card(member, opaqueName);
+      const trigger = button(resource, opaqueName);
+      await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(resource.getByText('0/5 tokens', { exact: true })).toBeVisible();
+      await expect(resource.getByText('No tokens created for this resource yet.')).toBeHidden();
+      await fitViewport(member, card(member, sectionName));
       await member.setViewportSize({ width: 1440, height: 900 });
       await ageSession(member);
       const create = await openCreate(member, 'Read samples', []);
-      await expect(create.getByLabel('API Resource', { exact: true })).toHaveCount(0);
+      await expect(create.getByText('Target API resource', { exact: true })).toBeVisible();
+      await expect(create.getByRole('combobox')).toHaveCount(0);
+      await fitViewport(member, create);
+      await member.setViewportSize({ width: 1440, height: 900 });
       await expect(create.getByRole('checkbox', { checked: true })).toHaveCount(0);
       await expect(button(create, 'Create token')).toBeDisabled();
       await checkbox(create, /sample\.read/).check();
@@ -204,7 +240,8 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       expect((await issueResponse).headers()['cache-control']).toBe('no-store');
       const issued = await delivery(member, { uri: resourceURI, slug: 'sample-mcp' });
       await issued.done();
-      await expect(row(card(member, 'Personal access tokens'), 'Read samples').getByText('Never used')).toBeVisible();
+      await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      await expect(row(card(member, sectionName), 'Read samples').getByText('Never used')).toBeVisible();
 
       for (const [tab, path] of [[member, projectApi + '/account'], [owner, projectAdminApi + '/workspace']]) {
         expect(JSON.stringify(await ok(tab, path))).not.toContain(issued.token);
@@ -215,17 +252,22 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       expect((await allowed.json()).result.structuredContent.sample_id).toBe('synthetic-1');
       expect((await callTool(issued.token, 'summarize_sample')).status).toBe(403);
       await member.reload();
-      const tokenRow = row(card(member, 'Personal access tokens'), 'Read samples');
+      await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+      await trigger.click();
+      const tokenRow = row(card(member, sectionName), 'Read samples');
       await expect(tokenRow.locator('span').filter({ hasText: /^Last used / }).locator('time')).toHaveAttribute('datetime', /T/);
 
       for (let i = 2; i <= 5; i++) {
         await button(await openCreate(member, 'Sample token ' + i, [read]), 'Create token').click();
         await (await delivery(member, { uri: resourceURI, slug: 'sample-mcp' })).done();
       }
-      const excess = await openCreate(member, 'Excess token', [read]);
-      await button(excess, 'Create token').click();
-      await expect(excess.getByRole('alert')).toContainText('You can keep up to 5 active personal access tokens');
-      await button(excess, 'Cancel').click();
+      await expect(button(resource, 'Create token')).toBeDisabled();
+      await expect(resource.getByText('5/5 active · limit reached', { exact: true })).toBeVisible();
+      await expect(button(resource, 'Create token')).toHaveAttribute('title', /Up to 5 active tokens/);
+      await member.goto(primary + '/account?lang=en&create_token=' + opaque.id + '#personal-tokens');
+      await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      await expect(dialog(member, 'Create personal access token')).toHaveCount(0);
+      await expect(member).toHaveURL(primary + '/account?lang=en#personal-tokens');
 
       await ageSession(member);
       await button(tokenRow, 'Revoke').click();
@@ -240,7 +282,8 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       await button(adminRow, 'Revoke').click();
       await expect(adminRow).toHaveCount(0);
       await member.reload();
-      await expect(row(card(member, 'Personal access tokens'), 'Sample token 2')).toHaveCount(0);
+      await button(resource, opaqueName).click();
+      await expect(row(resource, 'Sample token 2')).toHaveCount(0);
     });
 
     await test.step('same-member session replacement refreshes the dialog and next request', async () => {
@@ -294,8 +337,8 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       await add.getByRole('radio', { name: 'Signed JWT', exact: true }).check();
       await checkbox(add, 'Include member email in JWT access tokens').check();
       await checkbox(add, optIn).check();
-      await button(add, 'Add scope').click();
-      for (const [index, scope] of scopes.entries()) {
+      for (let i = 1; i < jwtScopes.length; i++) await button(add, 'Add scope').click();
+      for (const [index, scope] of jwtScopes.entries()) {
         await add.getByLabel('Scope', { exact: true }).nth(index).fill(scope.scope);
         await add.getByLabel('Description', { exact: true }).nth(index).fill(scope.description);
       }
@@ -304,7 +347,42 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       const jwtCard = card(owner, jwtName);
       const { resources } = await ok(owner, projectAdminApi + '/workspace');
       const jwt = resources.find(resource => resource.name === jwtName);
-      await grant(owner, jwt.id, subject, [read, summary]);
+      await grant(owner, jwt.id, subject, jwtScopes.map(scope => scope.scope));
+
+      await member.goto(primary + '/account?lang=en&create_token=' + jwt.id + '#personal-tokens');
+      const target = card(member, jwtName);
+      const otherResource = card(member, opaqueName);
+      const deepLink = dialog(member, 'Create personal access token');
+      await expect(deepLink.locator('.pat-target-card')).toContainText(jwtName);
+      await expect(deepLink.getByRole('group', { name: 'Scopes for this resource 0/5' })).toBeVisible();
+      await expect(member).toHaveURL(primary + '/account?lang=en#personal-tokens');
+      await member.setViewportSize({ width: 1440, height: 900 });
+      await expectFieldsInDialogViewport(deepLink, 'Token name', 'Expiration');
+      await button(deepLink, 'Cancel').click();
+      await expect(button(target, jwtName)).toHaveAttribute('aria-expanded', 'true');
+      await expect(button(otherResource, opaqueName)).toHaveAttribute('aria-expanded', 'false');
+      await button(target, jwtName).click();
+      await expect(deepLink).toHaveCount(0);
+
+      await member.goto(primary + '/account?lang=zh-CN');
+      const localizedSection = card(member, zhSectionName);
+      await expect(button(target, jwtName)).toHaveAttribute('aria-expanded', 'false');
+      await expect(button(otherResource, opaqueName)).toHaveAttribute('aria-expanded', 'false');
+      await fitViewport(member, localizedSection);
+      await button(target, '为此资源创建令牌').click();
+      const zhCreate = dialog(member, '创建个人访问令牌');
+      await expect(zhCreate.locator('.pat-target-card')).toContainText(jwtName);
+      await expect(zhCreate.getByText('目标 API 资源', { exact: true })).toBeVisible();
+      const scopeHeading = zhCreate.locator('.scope-checklist-header');
+      await expect(scopeHeading.getByText('0/5', { exact: true })).toBeVisible();
+      await button(scopeHeading, '全选').click();
+      await expect(scopeHeading.getByText('5/5', { exact: true })).toBeVisible();
+      await button(scopeHeading, '清空').click();
+      await expect(scopeHeading.getByText('0/5', { exact: true })).toBeVisible();
+      await fitViewport(member, zhCreate);
+      await member.setViewportSize({ width: 1440, height: 900 });
+      await expectFieldsInDialogViewport(zhCreate, '令牌名称', '有效期');
+      await button(zhCreate, '取消').click();
 
       async function issue(name, explicitScope = true) {
         await member.goto(primary + '/account');
@@ -330,15 +408,14 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
 
       const revoked = await issue('Member revoked JWT', false);
       expect(revoked).not.toBe(narrowed);
-      await button(row(card(member, 'Personal access tokens'), 'Member revoked JWT'), 'Revoke').click();
-      await expect(row(card(member, 'Personal access tokens'), 'Member revoked JWT')).toHaveCount(0);
+      await button(row(card(member, sectionName), 'Member revoked JWT'), 'Revoke').click();
+      await expect(row(card(member, sectionName), 'Member revoked JWT')).toHaveCount(0);
       await expectKidRemoved(revoked);
 
       await member.goto(primary + '/account?lang=zh-CN');
-      await fitViewport(member, card(member, '个人访问令牌'));
-      await button(card(member, '个人访问令牌'), '创建令牌').click();
+      await fitViewport(member, card(member, zhSectionName));
+      await button(card(member, jwtName), '为此资源创建令牌').click();
       const localized = dialog(member, '创建个人访问令牌');
-      await localized.getByRole('combobox').selectOption({ label: jwtName });
       await expect(checkbox(localized, /sample\.read/)).toBeChecked();
       await localized.getByLabel('令牌名称', { exact: true }).fill('Localized JWT');
       await button(localized, '创建令牌').click();
@@ -362,7 +439,6 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       await saveEdit(edit);
       await expectKidRemoved(disabled);
       await member.reload();
-      const localizedSection = card(member, '个人访问令牌');
       await expect(localizedSection).toBeVisible();
       await expect(localizedSection.getByText('Localized JWT', { exact: true })).toHaveCount(0);
     });

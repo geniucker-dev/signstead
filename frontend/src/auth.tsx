@@ -1,33 +1,23 @@
 import { I18nProvider, preloadInitialLocale, useI18n } from './i18n/context';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { McpConnections, type McpConnection } from './mcp';
-import {
-  PersonalTokensSection, type IssuedPersonalToken, type MemberPersonalToken, type PersonalTokenResource,
-} from './personal_tokens';
+import type { Account } from './account_portal';
 import type { Consent } from './mcp_consent';
-import type { InitialSecurity, Security } from './account_security';
-import { ConsentTrust, Monogram } from './consent-trust';
-import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import type { Security } from './account_security';
+import { ConsentTrust } from './consent-trust';
+import { hasPasskeySupport, PasskeyLogin } from './passkeys';
 import { preloadPendingAuthorization, usePendingAuthorization } from './pending-authorization';
 import {
   api,
   ApiError,
   Callout,
-  EmptyState,
   Field,
   Form,
   Icon,
   init,
-  MemberIdentityHeader,
-  MemberProfileFields,
-
   PasswordField,
-  ReauthCancelledError,
   Topbar,
-
   useLinkToken,
-  useStepUpReauth,
 } from './shared';
 
 const base = '/api/project';
@@ -36,7 +26,7 @@ const consentPage = location.pathname === '/consent';
 preloadInitialLocale();
 const csrf = init(base + '/csrf');
 void csrf.catch(() => {});
-const workspace = adminPage ? api<import('./project_admin').Details>(base + '/admin/workspace') : undefined;
+const workspace = adminPage ? api<import('./project_admin_types').Details>(base + '/admin/workspace') : undefined;
 void workspace?.catch(() => {});
 const loadAdmin = () => import('./project_admin');
 const loadConsent = () => import('./mcp_consent');
@@ -45,8 +35,8 @@ if (adminPage) void loadAdmin().catch(() => {});
 if (consentPage) void loadConsent().catch(() => {});
 const ProjectAdmin = lazy(loadAdmin);
 const McpConsent = lazy(loadConsent);
-const AccountSecurity = lazy(loadSecurity);
-const StepUpReauthDialog = lazy(() => import('./reauth').then(module => ({ default: module.StepUpReauthDialog })));
+const loadAccountPortal = () => import('./account_portal');
+const AccountPortal = lazy(loadAccountPortal);
 const invite = location.pathname === '/invite';
 const recovery = location.pathname === '/recover';
 const securityPage = location.pathname === '/account/security';
@@ -56,6 +46,7 @@ const initialSecurity = securityPage ? api<Security>(base + '/passkeys') : undef
 void initialAccount?.catch(() => {});
 void initialSecurity?.catch(() => {});
 if (securityPage) void loadSecurity().catch(() => {});
+if (account) void loadAccountPortal().catch(() => {});
 const params = new URLSearchParams(location.search);
 const transaction = params.get('transaction');
 const problem = params.get('problem');
@@ -74,28 +65,6 @@ type Authorization = { email?: string; client: string; project: string } & (
   | { status: 'login' | 'denied' }
   | { status: 'ready' | 'consent_required'; review: string; scopes: string[]; callback: string }
 );
-type Profile = { display_name: string | null; username: string | null; revision: string };
-type Account = {
-  id: string;
-  email: string;
-  role: 'member' | 'admin';
-  project: string;
-  current_session_id: string;
-  profile: Profile;
-  apps: { id: string; name: string; launch_url: string; kind: 'website' | 'resource' }[];
-  connections: McpConnection[];
-  personal_token_resources?: PersonalTokenResource[];
-  personal_tokens?: MemberPersonalToken[];
-};
-
-function safeHost(uri: string): string {
-  try {
-    return new URL(uri).host;
-  } catch {
-    return uri;
-  }
-}
-
 function Auth() {
   const { formatError, formatRich, t } = useI18n();
   const token = useLinkToken();
@@ -112,157 +81,6 @@ function Auth() {
   const ready = authorizationPath ? Boolean(authorization) : pageReady;
   const error = authorizationPath ? pending.error : pageError;
 
-  const [member, setMember] = useState<Account>();
-  const reauth = useStepUpReauth(member?.current_session_id);
-  const memberRef = useRef(member);
-  memberRef.current = member;
-  const [security, setSecurity] = useState<InitialSecurity>();
-  const [accountChanged, setAccountChanged] = useState(false);
-  const [disconnecting, setDisconnecting] = useState(false);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
-  const [signingOut, setSigningOut] = useState(false);
-  const [profileChanged, setProfileChanged] = useState<unknown>();
-  const [profileSaved, setProfileSaved] = useState<{ account: string; revision: string }>();
-  const [profileDisplayName, setProfileDisplayName] = useState('');
-  const [profileUsername, setProfileUsername] = useState('');
-  const memberVersion = useRef(0);
-  const disconnectLock = useRef(false);
-
-  // Keep controlled profile inputs synced when account or server revision updates
-  useEffect(() => {
-    if (!member) return;
-    setProfileDisplayName(member.profile.display_name ?? '');
-    setProfileUsername(member.profile.username ?? '');
-  }, [member?.id, member?.profile.revision]);
-
-  async function readMember(expected?: string, request = api<Account>(base + '/account')) {
-    const version = ++memberVersion.current;
-    try {
-      const snapshot = await request;
-      if (version !== memberVersion.current) return;
-      if (expected && snapshot.id !== expected) setAccountChanged(true);
-      setMember(snapshot);
-    } catch (err) {
-      if (version !== memberVersion.current) return;
-      if (err instanceof ApiError && err.status === 401) {
-        setMember(undefined);
-        location.replace('/login');
-        return;
-      }
-      setError(err);
-    }
-  }
-
-  async function saveProfile(acc: Account) {
-    setProfileChanged(undefined);
-    setProfileSaved(undefined);
-    try {
-      const updated = await api<Profile>(base + '/profile', {
-        display_name: profileDisplayName,
-        username: profileUsername,
-        explicit_profile_fields: true,
-        account_id: acc.id,
-        revision: acc.profile.revision,
-      });
-      setProfileSaved({ account: acc.id, revision: updated.revision });
-    } catch (err) {
-      if (
-        !(err instanceof ApiError) ||
-        !['profile_account_changed', 'profile_changed', 'authentication_required'].includes(err.message)
-      ) {
-        throw err;
-      }
-      setProfileChanged(err);
-    }
-    await readMember();
-  }
-
-  async function disconnectMember(accountId: string, connection: McpConnection) {
-    if (disconnectLock.current) return;
-    disconnectLock.current = true;
-    setDisconnecting(true);
-    setAccountChanged(false);
-    setError(undefined);
-    const version = ++memberVersion.current;
-    try {
-      const endpoint = connection.kind === 'website' ? '/authorization/disconnect' : '/mcp/connections';
-      await api(base + endpoint, { id: connection.id, account_id: accountId });
-      if (version === memberVersion.current) await readMember(accountId);
-    } catch (err) {
-      if (version !== memberVersion.current) return;
-      if (err instanceof ApiError && ['mcp_account_changed', 'authorization_account_changed'].includes(err.message)) {
-        setAccountChanged(true);
-        setMember(undefined);
-        await readMember(accountId);
-      } else if (err instanceof ApiError && err.message === 'recent_login_required') {
-        setConfirmDisconnect(true);
-      } else if (err instanceof ApiError && err.status === 401) {
-        setMember(undefined);
-        location.replace('/login');
-      } else {
-        throw err;
-      }
-    } finally {
-      disconnectLock.current = false;
-      setDisconnecting(false);
-    }
-  }
-
-  async function mutatePersonalToken<T>(acc: Account, endpoint: string, body: object, expectedStatus: number, isStillOpen?: () => boolean) {
-    setAccountChanged(false);
-    const isCurrentAccount = () => memberRef.current?.id === acc.id &&
-      memberRef.current?.current_session_id === acc.current_session_id;
-    try {
-      const result = await reauth.withReauth(async ({ sessionId, isCurrent }) => {
-        const response = await api<T>(base + endpoint, { ...body, account_id: acc.id }, {
-          isCurrent, expectedStatus, deliverySession: sessionId,
-        });
-        if (!isCurrent()) throw new ReauthCancelledError();
-        return response;
-      }, { sessionId: acc.current_session_id, isValid: () => isCurrentAccount() && (isStillOpen?.() ?? true) });
-      void readMember(acc.id);
-      return result;
-    } catch (err) {
-      if (err instanceof ApiError &&
-          ['mcp_account_changed', 'passkey_account_changed', 'authorization_account_changed'].includes(err.message)) {
-        if (isCurrentAccount()) {
-          setAccountChanged(true);
-          setMember(undefined);
-          await readMember(acc.id);
-        }
-        throw new ReauthCancelledError();
-      }
-      if (err instanceof ApiError && err.status === 409 && isCurrentAccount()) {
-        if (err.message === 'security_session_changed') {
-          await readMember(acc.id);
-        } else if (['personal_tokens_disabled', 'personal_token_disclosure_changed'].includes(err.message)) {
-          void readMember(acc.id);
-        }
-      }
-      throw err;
-    }
-  }
-
-  async function revokePersonalToken(acc: Account, id: string) {
-    try {
-      await mutatePersonalToken<void>(acc, '/personal-tokens/revoke', { id }, 204);
-    } catch (err) {
-      if (!(err instanceof ReauthCancelledError)) throw err;
-    }
-  }
-
-  async function handleSignOut() {
-    if (signingOut) return;
-    setSigningOut(true);
-    try {
-      await api(base + '/logout', {});
-      location.assign('/login');
-    } catch (err) {
-      setError(err);
-      setSigningOut(false);
-    }
-  }
-
   useEffect(() => {
     let current = true;
     void csrf.then(name => {
@@ -274,7 +92,7 @@ function Auth() {
   }, []);
 
   useEffect(() => {
-    if (!account && !invite && !recovery) return;
+    if (!invite && !recovery) return;
     let current = true;
     setError(undefined);
     if (invite || recovery) setReady(false);
@@ -302,31 +120,13 @@ function Auth() {
         setEmail(result.email);
         setRevokedPasskeys(result.revoke_passkeys);
       }
-      if (initialAccount) await readMember(undefined, initialAccount);
-      if (initialSecurity) {
-        try {
-          const snapshot = await initialSecurity;
-          if (current) setSecurity({ snapshot });
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 401) throw err;
-          // Preserve the account navigation if the security read fails independently.
-          const account = await api<Account>(base + '/account');
-          if (current) {
-            setMember(account);
-            setSecurity({ error: err });
-          }
-        }
-      }
       if (!current) return;
       setReady(true);
     })().catch(err => {
-      if (!current) return;
-      if (securityPage && err instanceof ApiError && err.status === 401) location.replace('/login');
-      else setError(err);
+      if (current) setError(err);
     });
     return () => {
       current = false;
-      memberVersion.current++;
     };
   }, [token]);
 
@@ -339,182 +139,13 @@ function Auth() {
     } else pending.refresh();
   };
 
-  const projectName = authorization?.project || member?.project || project;
+  const projectName = authorization?.project || project;
   const failed = Boolean(problem) || pending.failed;
   const denied = authorization?.status === 'denied';
 
-  // ======================== MEMBER PORTAL & SECURITY (/account, /account/security) ========================
-  if (account) {
-    const role = security && 'snapshot' in security ? security.snapshot.role : member?.role;
-    const isAdmin = role === 'admin';
-    const fromAdmin = isAdmin && params.get('from') === 'admin';
-    return (
-      <>
-        <Topbar projectName={projectName || undefined} rightSlot={isAdmin && (
-          <a className="btn btn-primary btn-sm" href="/admin">{t('manageProject')}</a>
-        )} />
-        <main className={securityPage ? 'portal-stage' : 'portal-stage portal-account'}>
-          {Boolean(error) && (
-            <Callout tone="danger" role="alert">
-              {formatError(error)}
-            </Callout>
-          )}
-
-          {!ready && !error && (
-            <div className="callout callout-info" role="status">
-              <span className="spinner" aria-hidden="true" />
-              <div className="callout-body">{t('loading')}</div>
-            </div>
-          )}
-
-          {security && securityPage && (
-            <>
-              <div>
-                <a href={fromAdmin ? '/admin' : '/account'} className="btn btn-ghost btn-sm">
-                  ← {t(fromAdmin ? 'manageProject' : 'backToYourAccount')}
-                </a>
-              </div>
-              <Suspense fallback={<Loading />}>
-                <AccountSecurity base={base} initial={security} />
-              </Suspense>
-            </>
-          )}
-
-          {member && !securityPage && (
-            <>
-              {/* 1. Member Identity Header */}
-              <MemberIdentityHeader
-                email={member.email}
-                displayName={member.profile.display_name}
-                username={member.profile.username}
-                securityHref="/account/security"
-                onSignOut={() => void handleSignOut()}
-                signingOut={signingOut}
-              />
-
-              {/* 2. Your Applications */}
-              <section className="card">
-                <div className="card-header">
-                  <div className="card-header-copy">
-                    <h2>{t('yourApplications')}</h2>
-                    <p className="card-description">
-                      {t('launchApplicationsAssignedToYourAccount')}
-                    </p>
-                  </div>
-                </div>
-                <div className="card-body">
-                  {member.apps.length > 0 ? (
-                    <div className="app-grid">
-                      {member.apps.map(app => (
-                        <a className="app-tile" key={app.kind + app.id} href={app.launch_url}>
-                          <Monogram name={app.name} />
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <strong style={{ display: 'block', fontSize: 'var(--text-body)' }}>
-                              {app.name}
-                            </strong>
-                            <span
-                              className="field-help mono truncate"
-                              style={{ display: 'block', fontSize: 'var(--text-sm)' }}
-                            >
-                              {safeHost(app.launch_url)}
-                            </span>
-                          </div>
-                          <Icon name="external" size={16} />
-                        </a>
-                      ))}
-                    </div>
-                  ) : (
-                    <EmptyState
-                      icon="apps"
-                      title={t('noApplicationShortcutsAvailable')}
-                    />
-                  )}
-                </div>
-              </section>
-
-              {/* 3. Optional Profile Card */}
-              <section className="card">
-                <div className="card-header">
-                  <div className="card-header-copy">
-                    <h2>{t('profile')}</h2>
-                    <p className="card-description">
-                      {t('sharedProfileInformation')}
-                    </p>
-                  </div>
-                </div>
-                <div className="card-body">
-                  {Boolean(profileChanged) && (
-                    <Callout tone="danger" role="alert">
-                      {formatError(profileChanged)}
-                    </Callout>
-                  )}
-
-                  {profileSaved?.account === member.id &&
-                    profileSaved.revision === member.profile.revision && (
-                      <Callout tone="success" role="status">
-                        {t('profileSaved')}
-                      </Callout>
-                    )}
-
-                  <Form
-                    key={member.id + '/' + member.profile.revision}
-                    submit={t('saveProfile')}
-                    action={() => saveProfile(member)}
-                  >
-                    <MemberProfileFields
-                      displayName={profileDisplayName}
-                      username={profileUsername}
-                      onDisplayNameChange={setProfileDisplayName}
-                      onUsernameChange={setProfileUsername}
-                    />
-                  </Form>
-                </div>
-              </section>
-
-              {confirmDisconnect && (
-                <section className="surface-inset">
-                  <strong>{t('confirmYourIdentityToDisconnectAnApplication')}</strong>
-                  <Form submit={t('confirmPassword')} action={async fields => {
-                    await api(base + '/reauthenticate', { password: fields.password });
-                    setConfirmDisconnect(false);
-                  }}>
-                    <PasswordField name="password" label={t('currentPassword')} autoComplete="current-password" />
-                  </Form>
-                  {hasPasskeySupport() && <ConfirmPasskey base={base} done={() => setConfirmDisconnect(false)} />}
-                </section>
-              )}
-
-              {accountChanged && (
-                <Callout tone="warning" role="status">
-                  {t('error.authorization_account_changed')}
-                </Callout>
-              )}
-              {member.connections.length > 0 && (
-                <McpConnections
-                  key={member.id}
-                  connections={member.connections}
-                  disabled={disconnecting}
-                  disconnect={connection => disconnectMember(member.id, connection)}
-                />
-              )}
-              {((member.personal_token_resources?.length ?? 0) > 0 || (member.personal_tokens?.length ?? 0) > 0) && (
-                <PersonalTokensSection key={`${member.id}/${member.current_session_id}`} email={member.email}
-                  resources={member.personal_token_resources ?? []} tokens={member.personal_tokens ?? []}
-                  createToken={(request, isStillOpen) =>
-                    mutatePersonalToken<IssuedPersonalToken>(member, '/personal-tokens', request, 200, isStillOpen)}
-                  revokeToken={id => revokePersonalToken(member, id)} />
-              )}
-            </>
-          )}
-          {!securityPage && reauth.open && <Suspense fallback={null}>
-            <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
-              canSubmit={() => reauth.isActive(reauth.generation)}
-              onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />
-          </Suspense>}
-        </main>
-      </>
-    );
-  }
+  if (account) return <Suspense fallback={<Loading />}>
+    <AccountPortal project={project} initialAccount={initialAccount} initialSecurity={initialSecurity} />
+  </Suspense>;
 
   // ======================== AUTH STAGE (/login, /invite, /recover) ========================
   const authHeading = failed

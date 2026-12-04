@@ -168,7 +168,8 @@ export async function exerciseGroupAccess({
   await update('/groups/'+reviewers+'/delete',{});
   const afterDelete = await details(page);
   expect(afterDelete.groups.some(g => g.id === reviewers)).toBe(false);
-  expect(afterDelete.events.map(event => event.action)).toEqual(expect.arrayContaining([
+  const audit = await checkedRequest(page, projectAdminApi + '/audit');
+  expect(audit.events.map(event => event.action)).toEqual(expect.arrayContaining([
     'group.invite_membership_added','group.member_removed','website.group_unassigned','member.invite_cancelled_by_group',
   ]));
   const cancelled = await browser.newPage();

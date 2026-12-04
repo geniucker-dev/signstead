@@ -1,13 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { DeliveryAttempt, DeliverySession } from './console_delivery';
+import { useReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './delivery_state';
 import type { DomainProject, DomainRecord } from './console_domains';
 import type { ClientType } from './applications';
-import { I18nProvider, useI18n } from './i18n/context';
+import { I18nProvider, preloadInitialLocale, useI18n } from './i18n/context';
 import { hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
   api, ApiError, Callout, CopyValueField, EmptyState, Field, Form, Icon, init,
-  PasswordField, ReauthCancelledError, shouldRefreshAfterWrite, SingleLoginDomainField, StatusBadge, Topbar, useLinkToken, useStepUpReauth, type WithReauth,
+  PasswordField, ReauthCancelledError, shouldRefreshAfterWrite, StatusBadge, Topbar, useLinkToken, useStepUpReauth, type WithReauth,
 } from './shared';
 
 type Project = DomainProject & { active_admin_count: number; needs_admin_bootstrap: boolean };
@@ -29,6 +29,7 @@ type Details = {
 type Delivery = { attempt: DeliveryAttempt; session: DeliverySession; project: string; name: string; link?: AdminLink };
 type Page = 'projects' | 'administrators' | 'events' | 'security';
 
+preloadInitialLocale();
 const base = '/api/console';
 const entry = location.pathname;
 const claimPage = entry === '/console/claim';
@@ -37,7 +38,9 @@ const AuditPanel = lazy(() => import('./audit').then(module => ({ default: modul
 const AdministratorLink = lazy(() => import('./console_administrators').then(module => ({ default: module.AdministratorLink })));
 const Administrators = lazy(() => import('./console_administrators').then(module => ({ default: module.Administrators })));
 const ReviewedDelivery = lazy(() => import('./console_delivery').then(module => ({ default: module.ReviewedDelivery })));
-const DomainPanel = lazy(() => import('./console_domains').then(module => ({ default: module.DomainPanel })));
+const loadDomains = () => import('./console_domains');
+const DomainPanel = lazy(() => loadDomains().then(module => ({ default: module.DomainPanel })));
+const SingleLoginDomainField = lazy(() => loadDomains().then(module => ({ default: module.SingleLoginDomainField })));
 const ModalDialog = lazy(() => import('./dialog').then(module => ({ default: module.ModalDialog })));
 const StepUpReauthDialog = lazy(() => import('./reauth').then(module => ({ default: module.StepUpReauthDialog })));
 const AccountSecurity = lazy(() => import('./account_security'));
@@ -86,10 +89,7 @@ function Console() {
   const [initialEmail, setInitialEmail] = useState('');
   const previousEmail = useRef<string | undefined>(undefined);
   const reauth = useStepUpReauth(listing?.current_session_id);
-  const [delivery, setDelivery] = useState<Delivery>();
-  const attemptRef = useRef<number | undefined>(undefined);
-  const attemptCounter = useRef(0);
-  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const { delivery, setDelivery, deliveryBusy, beginDelivery, closeDelivery, isDeliveryBusy } = useReviewedDelivery<Delivery>();
   const createRequest = useRef<{ fingerprint: string; id: string } | undefined>(undefined);
   const inviteRequest = useRef<{ fingerprint: string; id: string } | undefined>(undefined);
   const sessionId = useRef<string | undefined>(undefined);
@@ -153,21 +153,6 @@ function Console() {
         setError(err);
       }
     }
-  }
-
-  function closeDelivery() {
-    attemptRef.current = undefined;
-    setDelivery(undefined);
-    setDeliveryBusy(false);
-  }
-
-  function beginDelivery(): DeliveryAttempt | undefined {
-    if (attemptRef.current !== undefined) return;
-    const id = ++attemptCounter.current;
-    attemptRef.current = id;
-    setDeliveryBusy(true);
-    const isCurrent = () => attemptRef.current === id;
-    return { id, isCurrent, close: () => { if (isCurrent()) closeDelivery(); } };
   }
 
   useEffect(() => {
@@ -360,7 +345,7 @@ function Console() {
       if (selected) draftInitialAdmin.current.set(selected, { email, enabled: initialEnabled });
     }} />;
 
-  const createForm = <Form submit={t('createProject')} disabled={deliveryBusy}
+  const createForm = <Suspense fallback={<Loading />}><Form submit={t('createProject')} disabled={deliveryBusy}
     extraActions={<button type="submit" name="operation" value="draft" className="btn btn-secondary" disabled={deliveryBusy}>
       {t('saveAsDraftForDNSVerification')}
     </button>}
@@ -391,10 +376,10 @@ function Console() {
       <span>{t('confirmOperatorBinding')}</span>
     </label>
     {initialFields}
-  </Form>;
+  </Form></Suspense>;
 
   function navigate(next: Page) {
-    if (attemptRef.current !== undefined) return;
+    if (isDeliveryBusy()) return;
     writeScope.current++;
     reauth.cancel();
     selectProject('');

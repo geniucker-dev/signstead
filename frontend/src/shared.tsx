@@ -230,7 +230,9 @@ export function useLinkToken() {
   const [token, setToken] = useState(readLinkToken);
   useEffect(() => {
     const clearHash = () => {
-      if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+      if (new URLSearchParams(location.hash.slice(1)).has('token')) {
+        history.replaceState(history.state, '', location.pathname + location.search);
+      }
     };
     const update = () => {
       setToken(readLinkToken());
@@ -510,10 +512,6 @@ export function BrandMark({ projectName, href }: { projectName?: string; href?: 
       )}
     </div>
   );
-}
-
-export function Brand() {
-  return <BrandMark />;
 }
 
 export function initialsFromDisplayName(displayName?: string | null): string | null {
@@ -1086,205 +1084,6 @@ export function CopyValueField({
         </p>
       )}
       {help && <p className="field-help">{help}</p>}
-    </div>
-  );
-}
-
-export const CopyCredential = CopyValueField;
-
-/* ==========================================================================
-   5. Unified Single Login Domain Input
-   ========================================================================== */
-export function SingleLoginDomainField({
-  id = 'project-login-host',
-  name = 'host',
-  value,
-  onChange,
-  preconfiguredHosts,
-
-  optional = true,
-  readOnly = false,
-  help,
-}: {
-  id?: string;
-  name?: string;
-  value: string;
-  onChange: (host: string) => void;
-  preconfiguredHosts: string[];
-
-  optional?: boolean;
-  readOnly?: boolean;
-  help?: string;
-}) {
-  const { t } = useI18n();
-
-  return (
-    <div className="field field-full">
-      <div className="field-label-row">
-        <Label.Root className="field-label" htmlFor={id}>
-          {t('loginDomain')}
-        </Label.Root>
-        {optional && <span className="field-optional">{t('optionalForDraft')}</span>}
-      </div>
-      <input
-        id={id}
-        name={name}
-        className="input mono"
-        placeholder="id.example.org"
-        autoComplete="off"
-        spellCheck={false}
-        readOnly={readOnly}
-        value={value}
-        onChange={e => onChange(e.target.value)}
-      />
-      {!readOnly && preconfiguredHosts.length > 0 && (
-        <div className="chip-row" aria-label={t('preConfiguredHosts')}>
-          <span className="field-help">{t('preConfiguredSuggestions')}</span>
-          {preconfiguredHosts.map(host => (
-            <button
-              key={host}
-              type="button"
-              className={`chip-btn${value.trim().toLowerCase() === host.toLowerCase() ? ' is-active' : ''}`}
-              onClick={() => onChange(host)}
-            >
-              <Icon name="globe" size={13} />
-              {host}
-            </button>
-          ))}
-        </div>
-      )}
-      <p className="field-help">
-        {help ??
-          t('ensureDNSAndYourHTTPSIngressEGCaddyRoute')}
-      </p>
-    </div>
-  );
-}
-
-/* ==========================================================================
-   6. Member Identity Header & Optional Profile Editor (Unset / Partial / Set)
-   ========================================================================== */
-export function MemberIdentityHeader({
-  email,
-  displayName,
-  username,
-
-  securityHref,
-  onSignOut,
-  signingOut = false,
-}: {
-  email: string;
-  displayName?: string | null;
-  username?: string | null;
-
-  securityHref: string;
-  onSignOut: () => void;
-  signingOut?: boolean;
-}) {
-  const { t } = useI18n();
-
-  const cleanName = displayName?.trim() || null;
-  const cleanUser = username?.trim() || null;
-  const domainStart = Math.max(0, email.lastIndexOf('@'));
-
-  return (
-    <section className="card portal-identity">
-      <div
-        className="card-body"
-        style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', minWidth: 0 }}>
-          <AccountAvatar displayName={cleanName} large />
-          <div style={{ minWidth: 0 }}>
-            <h1 style={{ overflowWrap: 'anywhere' }}>
-              {cleanName ?? <>{email.slice(0, domainStart)}<wbr />{email.slice(domainStart)}</>}
-            </h1>
-            <div className="item-row-meta" style={{ marginTop: '0.2rem' }}>
-              {cleanName ? <span>{email}</span> : <span>{t('displayNameNotSet')}</span>}
-              <span>·</span>
-              {cleanUser ? <code>@{cleanUser}</code> : <span>{t('usernameNotSet')}</span>}
-            </div>
-          </div>
-        </div>
-        <div className="btn-group">
-          <a className="btn btn-secondary" href={securityHref}>
-            <Icon name="shield" size={16} />
-            {t('accountSecurity')}
-          </a>
-          <button type="button" className="btn btn-ghost" disabled={signingOut} onClick={onSignOut}>
-            <Icon name="logout" size={16} />
-            {signingOut ? t('working') : t('signOut2')}
-          </button>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-export function MemberProfileFields({
-  displayName,
-  username,
-
-  onDisplayNameChange,
-  onUsernameChange,
-}: {
-  displayName: string;
-  username: string;
-
-  onDisplayNameChange: (val: string) => void;
-  onUsernameChange: (val: string) => void;
-}) {
-  const { t } = useI18n();
-
-  const dnUnset = !displayName.trim();
-  const unUnset = !username.trim();
-  return (
-    <div className="form-grid-2">
-      <div className="field field-full">
-        <div className="field-label-row">
-          <Label.Root className="field-label" htmlFor="profile-display-name">
-            {t('displayName')}
-          </Label.Root>
-          <span className="field-optional">
-            {dnUnset ? t('optionalNotSet') : t('optional2')}
-          </span>
-        </div>
-        <input
-          id="profile-display-name"
-          name="display_name"
-          className="input"
-          maxLength={100}
-          value={displayName}
-          placeholder={t('leaveBlankIfNotNeeded')}
-          onChange={e => onDisplayNameChange(e.target.value)}
-        />
-        <p className="field-help">
-          {t('upTo100CharactersClearAndSaveToUnset')}
-        </p>
-      </div>
-
-      <div className="field field-full">
-        <div className="field-label-row">
-          <Label.Root className="field-label" htmlFor="profile-username">
-            {t('username')}
-          </Label.Root>
-          <span className="field-optional">
-            {unUnset ? t('optionalNotSet') : t('optional2')}
-          </span>
-        </div>
-        <input
-          id="profile-username"
-          name="username"
-          className="input mono"
-          maxLength={48}
-          value={username}
-          placeholder={t('leaveBlankIfNotNeeded')}
-          onChange={e => onUsernameChange(e.target.value)}
-        />
-        <p className="field-help">
-          {t('whenSet348LettersNumbersPeriodsUnderscoresOrHyphens')}
-        </p>
-      </div>
     </div>
   );
 }

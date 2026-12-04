@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type RefObject } from 'react';
+import { retainCards, toggleCard } from './card_navigation';
 import { Delivery, ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
 import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl, SelectField } from './shared';
@@ -41,12 +42,12 @@ export type PersonalTokenRequest = {
 type CreateToken = (request: PersonalTokenRequest, isStillOpen: () => boolean) => Promise<IssuedPersonalToken>;
 
 type TokenDelivery = IssuedPersonalToken & { resource_name: string };
-type TokenDialog = { kind: 'creating'; openId: number } | { kind: 'issued'; issued: TokenDelivery } | null;
-type TokenDialogAction = { type: 'open'; openId: number } | { type: 'issued'; openId: number; issued: TokenDelivery } | { type: 'close' };
+type TokenDialog = { kind: 'creating'; openId: number; resourceId: string } | { kind: 'issued'; issued: TokenDelivery } | null;
+type TokenDialogAction = { type: 'open'; openId: number; resourceId: string } | { type: 'issued'; openId: number; issued: TokenDelivery } | { type: 'close' };
 
 export function updateTokenDialog(state: TokenDialog, action: TokenDialogAction): TokenDialog {
   switch (action.type) {
-    case 'open': return { kind: 'creating', openId: action.openId };
+    case 'open': return { kind: 'creating', openId: action.openId, resourceId: action.resourceId };
     case 'issued': return state?.kind === 'creating' && state.openId === action.openId
       ? { kind: 'issued', issued: action.issued } : state;
     case 'close': return null;
@@ -58,29 +59,153 @@ function FormatBadge({ format }: { format: TokenFormat }) {
   return <span className="tag">{t(format === 'jwt' ? 'jwtTokenBadge' : 'opaqueTokenBadge')}</span>;
 }
 
-export function PersonalTokensSection({ resources, tokens, email, createToken, revokeToken }: {
+export const MAX_PERSONAL_TOKENS_PER_RESOURCE = 5;
+
+export type PersonalTokenResourceGroup = Pick<PersonalTokenResource, 'id' | 'name' | 'uri' | 'access_token_format'> & {
+  resource?: PersonalTokenResource;
+  tokens: MemberPersonalToken[];
+};
+
+export function groupPersonalTokensByResource(resources: PersonalTokenResource[], tokens: MemberPersonalToken[]): PersonalTokenResourceGroup[] {
+  const groups = new Map<string, PersonalTokenResourceGroup>(resources.map(resource => [resource.id, {
+    id: resource.id, name: resource.name, uri: resource.uri,
+    access_token_format: resource.access_token_format, resource, tokens: [],
+  }]));
+  const orphans = new Map<string, PersonalTokenResourceGroup>();
+  for (const token of tokens) {
+    const group = groups.get(token.resource_id) ?? orphans.get(token.resource_id);
+    if (group) group.tokens.push(token);
+    else orphans.set(token.resource_id, {
+      id: token.resource_id, name: token.resource_name, uri: token.resource_uri,
+      access_token_format: token.access_token_format, tokens: [token],
+    });
+  }
+  return [...groups.values(), ...Array.from(orphans.values()).sort((a, b) => a.name.localeCompare(b.name))];
+}
+
+export function compactResourceUri(uri: string) {
+  return uri.replace(/^[a-z][a-z\d+.-]*:\/\//i, '').replace(/^([^/?#]+)\/$/, '$1');
+}
+
+function PersonalTokenResourceRow({ group, expanded, toggle, open, revokeToken }: {
+  group: PersonalTokenResourceGroup;
+  expanded: boolean;
+  toggle: () => void;
+  open: (resourceId: string) => void;
+  revokeToken: (id: string) => Promise<void>;
+}) {
+  const { t, formatDateTime, formatRich } = useI18n();
+  const panelId = useId();
+  const count = group.tokens.length;
+  const limit = MAX_PERSONAL_TOKENS_PER_RESOURCE;
+  const atLimit = count >= limit;
+  const quotaText = t(atLimit ? 'personalTokenResourceQuotaFull'
+    : count ? 'personalTokenResourceQuotaActive' : 'personalTokenResourceQuotaEmpty', { count, limit });
+  const limitHint = atLimit ? t('personalTokenResourceLimitReachedHint', { limit }) : undefined;
+  const resource = group.resource;
+
+  function time(date: string) {
+    return <time dateTime={date}>{formatDateTime(date)}</time>;
+  }
+
+  return <section id={'pat-resource-' + group.id} aria-label={group.name}
+    className={'pat-resource-group' + (expanded ? ' is-expanded' : '')}>
+    <div className="pat-resource-header card-header-collapsible">
+      <div className="pat-resource-summary-col">
+        <div className="item-row-title">
+          <h3 className="card-collapse-heading">
+            <button type="button" className="card-collapse-trigger pat-resource-trigger"
+              aria-expanded={expanded} aria-controls={panelId} onClick={toggle}>
+              <Icon name="chevron-right" size={16} /><span>{group.name}</span>
+            </button>
+          </h3>
+          <FormatBadge format={group.access_token_format} />
+        </div>
+        <div className="meta-inline card-collapse-meta pat-resource-meta">
+          <span className={atLimit ? 'meta-warning' : undefined}>{quotaText}</span>
+          <code className="pat-resource-uri-compact" title={group.uri}>{compactResourceUri(group.uri)}</code>
+        </div>
+      </div>
+      {resource && <div className="card-header-actions pat-resource-actions" onClick={event => event.stopPropagation()}>
+        <button type="button" className="btn btn-secondary btn-sm" disabled={atLimit} title={limitHint}
+          onClick={() => open(resource.id)}>
+          <Icon name="plus" size={15} />{t('createTokenForResource')}
+        </button>
+      </div>}
+    </div>
+    <div id={panelId} className="pat-resource-body" hidden={!expanded}>
+      <CopyValueField label={t('resourceURI')} value={group.uri} />
+      {count === 0 ? <p className="field-help pat-resource-empty">{t('noPersonalTokensForResource')}</p>
+        : <ul className="item-list pat-token-list">
+          {group.tokens.map(token => <li key={token.id} className="item-row item-row-compact pat-token-row">
+            <div className="item-row-main">
+              <div className="item-row-title">{token.name}</div>
+              <div className="tag-list">{token.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
+              <div className="item-row-meta">
+                <span>{formatRich('personalTokenCreatedAt', { date: time(token.created_at) })}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatRich('personalTokenExpiresAt', { date: time(token.expires_at) })}</span>
+                {(token.access_token_format === 'opaque' || token.last_used_at) && <>
+                  <span aria-hidden="true">·</span>
+                  <span>{token.last_used_at ? formatRich('personalTokenLastUsedAt', { date: time(token.last_used_at) })
+                    : t('personalTokenNeverUsed')}</span>
+                </>}
+              </div>
+            </div>
+            <Form variant="ghost-danger" size="sm" className="form-inline-action"
+              submit={t('revoke')} action={() => revokeToken(token.id)} />
+          </li>)}
+        </ul>}
+      {limitHint && <p className="field-help">{limitHint}</p>}
+    </div>
+  </section>;
+}
+
+export function PersonalTokensSection({
+  resources, tokens, email, createToken, revokeToken, initialCreateResourceId, createLinkHandled,
+}: {
   resources: PersonalTokenResource[];
   tokens: MemberPersonalToken[];
   email: string;
   createToken: CreateToken;
   revokeToken: (id: string) => Promise<void>;
+  initialCreateResourceId?: string;
+  createLinkHandled: RefObject<boolean>;
 }) {
-  const { t, formatDateTime, formatRich } = useI18n();
+  const { t } = useI18n();
   const headingId = useId();
+  const groups = useMemo(() => groupPersonalTokensByResource(resources, tokens), [resources, tokens]);
+  const [expandedIds, setExpandedIds] = useState(() => new Set<string>());
   const [dialog, dispatch] = useReducer(updateTokenDialog, null);
   const mounted = useRef(false);
   const generation = useRef(0);
   const currentOpenId = useRef<number | undefined>(undefined);
+  const target = groups.find(group => group.id === initialCreateResourceId && group.resource);
+  const createResource = dialog?.kind === 'creating' ? resources.find(resource => resource.id === dialog.resourceId) : undefined;
 
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
-  function open() {
+  useLayoutEffect(() => {
+    setExpandedIds(ids => retainCards(ids, groups));
+  }, [groups]);
+
+  useLayoutEffect(() => {
+    if (initialCreateResourceId === undefined || createLinkHandled.current) return;
+    createLinkHandled.current = true;
+    if (!target) return;
+    const id = target.id;
+    setExpandedIds(ids => new Set(ids).add(id));
+    document.getElementById('pat-resource-' + id)?.scrollIntoView({ block: 'start' });
+    if (target.tokens.length < MAX_PERSONAL_TOKENS_PER_RESOURCE) openForResource(id);
+  }, [createLinkHandled, initialCreateResourceId, target]);
+
+  function openForResource(resourceId: string) {
     const openId = ++generation.current;
     currentOpenId.current = openId;
-    dispatch({ type: 'open', openId });
+    dispatch({ type: 'open', openId, resourceId });
   }
 
   function close() {
@@ -88,48 +213,27 @@ export function PersonalTokensSection({ resources, tokens, email, createToken, r
     dispatch({ type: 'close' });
   }
 
-  function time(date: string) {
-    return <time dateTime={date}>{formatDateTime(date)}</time>;
-  }
-
-  return <section className="card" aria-labelledby={headingId}>
+  return <section className="card" id="personal-tokens" aria-labelledby={headingId}>
     <div className="card-header">
       <div className="card-header-copy">
-        <h2 id={headingId}>{t('personalAccessTokens')}</h2>
+        <h2 id={headingId}>{t('apiResourceAccessTokens')}</h2>
         <p className="card-description">{t('personalAccessTokensDescription')}</p>
       </div>
-      {resources.length > 0 && <button type="button" className="btn btn-secondary btn-sm" onClick={open}>
-        <Icon name="plus" size={15} />{t('createPersonalToken')}
-      </button>}
     </div>
-    {tokens.length === 0 ? <div className="card-body">
-      <p className="field-help">{t('noPersonalAccessTokensMember')}</p>
-    </div> : <ul className="item-list">
-      {tokens.map(token => <li key={token.id} className="item-row">
-        <div className="item-row-main">
-          <div className="item-row-title"><span>{token.name}</span><FormatBadge format={token.access_token_format} /></div>
-          <div className="item-row-meta"><span>{token.resource_name}</span><code>{token.resource_uri}</code></div>
-          <div className="tag-list">{token.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
-          <div className="item-row-meta">
-            <span>{formatRich('personalTokenCreatedAt', { date: time(token.created_at) })}</span>
-            <span aria-hidden="true">·</span>
-            <span>{formatRich('personalTokenExpiresAt', { date: time(token.expires_at) })}</span>
-            {(token.access_token_format === 'opaque' || token.last_used_at) && <>
-              <span aria-hidden="true">·</span>
-              <span>{token.last_used_at ? formatRich('personalTokenLastUsedAt', { date: time(token.last_used_at) })
-                : t('personalTokenNeverUsed')}</span>
-            </>}
-          </div>
-        </div>
-        <Form variant="ghost-danger" size="sm" className="form-inline-action"
-          submit={t('revoke')} action={() => revokeToken(token.id)} />
-      </li>)}
-    </ul>}
-    {dialog?.kind === 'creating' && <CreatePersonalTokenDialog resources={resources} email={email}
+    {initialCreateResourceId !== undefined && !target && <div className="card-body">
+      <Callout tone="warning" role="status">{t('personalTokenMissingAccessNotice')}</Callout>
+    </div>}
+    {groups.length > 0 && <div className="pat-resource-groups">
+      {groups.map(group => <PersonalTokenResourceRow key={group.id} group={group}
+        expanded={expandedIds.has(group.id)} toggle={() => setExpandedIds(ids => toggleCard(ids, group.id))}
+        open={openForResource} revokeToken={revokeToken} />)}
+    </div>}
+    {dialog?.kind === 'creating' && createResource && <CreatePersonalTokenDialog resources={[createResource]} email={email}
       onClose={close} createToken={async (request, resourceName) => {
         const { openId } = dialog;
         const isStillOpen = () => mounted.current && currentOpenId.current === openId;
         const token = await createToken(request, isStillOpen);
+        if (mounted.current) setExpandedIds(ids => new Set(ids).add(request.resource_id));
         if (isStillOpen()) {
           dispatch({ type: 'issued', openId, issued: { ...token, resource_name: resourceName } });
         }
@@ -163,6 +267,7 @@ function CreatePersonalTokenDialog(props: CreatePersonalTokenProps) {
 
 export function CreatePersonalTokenForm({ resources, email, onClose, createToken }: CreatePersonalTokenProps) {
   const { t } = useI18n();
+  const scopeHeadingId = useId();
   const [selection, setSelection] = useState<{ resourceId: string; scopes: string[] }>();
   const [name, setName] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<'7' | '30' | '90'>('7');
@@ -194,24 +299,28 @@ export function CreatePersonalTokenForm({ resources, email, onClose, createToken
         expires_in_days: Number(expiresInDays) as PersonalTokenRequest['expires_in_days'],
       }, selectedResource.name);
     }}>
-    {resources.length === 1 && selectedResource && <div className="surface-inset pat-resource-summary">
-      <div className="item-row-title"><span>{selectedResource.name}</span><FormatBadge format={selectedResource.access_token_format} /></div>
-      <code>{selectedResource.uri}</code>
-    </div>}
-    {resources.length > 1 && <SelectField name="resource_id" label={t('apiResource')} value={resourceId} required onChange={selectResource}>
+    {resources.length > 1 && <SelectField name="resource_id" label={t('targetApiResourceLabel')} value={resourceId} required onChange={selectResource}>
       <option value="" disabled>{t('chooseAnApiResource')}</option>
       {resources.map(resource => <option key={resource.id} value={resource.id}>{resource.name}</option>)}
     </SelectField>}
-    {selectedResource && <fieldset className="application-fields scope-checklist">
-      <legend className="field-label">{t('scopes')} <span className="tab-count">{selectedScopes.length}/{scopes.length}</span></legend>
-      {scopes.length > 1 && <div className="scope-checklist-header">
-        <div className="scope-checklist-bulk">
+    {selectedResource && <div className="field field-full">
+      {resources.length === 1 && <span className="field-label">{t('targetApiResourceLabel')}</span>}
+      <div className="pat-target-card">
+        <div className="item-row-title"><strong>{selectedResource.name}</strong><FormatBadge format={selectedResource.access_token_format} /></div>
+        <code className="pat-target-uri mono">{selectedResource.uri}</code>
+      </div>
+      <p className="field-help">{t('targetApiResourceHelp')}</p>
+    </div>}
+    {selectedResource && <div className="application-fields scope-checklist pat-scope-checklist" role="group" aria-labelledby={scopeHeadingId}>
+      <div className="scope-checklist-header">
+        <span className="field-label" id={scopeHeadingId}>{t('scopesForThisResource')} <span className="tab-count">{selectedScopes.length}/{scopes.length}</span></span>
+        {scopes.length > 1 && <div className="scope-checklist-bulk">
           <button type="button" className="btn btn-ghost btn-sm" disabled={selectedScopes.length === scopes.length}
             onClick={() => selectScopes(scopes.map(scope => scope.name))}>{t('selectAll')}</button>
           <button type="button" className="btn btn-ghost btn-sm" disabled={selectedScopes.length === 0}
             onClick={() => selectScopes([])}>{t('clear')}</button>
-        </div>
-      </div>}
+        </div>}
+      </div>
       <div className={'scope-checklist-list' + (scopes.length >= 6 ? ' is-scrollable' : '')}>
         {scopes.map(scope => <label className="check-row scope-check-row" key={scope.name}>
           <input type="checkbox" checked={selectedScopes.includes(scope.name)} onChange={event =>
@@ -220,7 +329,7 @@ export function CreatePersonalTokenForm({ resources, email, onClose, createToken
         </label>)}
       </div>
       {selectedScopes.length === 0 && <p className="field-help" role="status">{t('selectAtLeastOneScope')}</p>}
-    </fieldset>}
+    </div>}
     <Field name="name" label={t('tokenName')} value={name} onChange={setName} maxLength={100}
       placeholder={t('tokenNamePlaceholder')} help={t('tokenNameHelp')} />
     <SegmentedControl label={t('expiration')} value={expiresInDays} onChange={setExpiresInDays}

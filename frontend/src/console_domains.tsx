@@ -10,7 +10,6 @@ import {
   Form,
   Icon,
 
-  SingleLoginDomainField,
   StatusBadge,
 } from './shared';
 
@@ -652,5 +651,71 @@ export function DomainPanel({
         )}
       </div>
     </section>
+  );
+}
+
+export function SingleLoginDomainField({
+  id = 'project-login-host',
+  name = 'host',
+  value,
+  onChange,
+  preconfiguredHosts,
+
+  optional = true,
+  readOnly = false,
+  help,
+}: {
+  id?: string;
+  name?: string;
+  value: string;
+  onChange: (host: string) => void;
+  preconfiguredHosts: string[];
+
+  optional?: boolean;
+  readOnly?: boolean;
+  help?: string;
+}) {
+  const { t } = useI18n();
+
+  return (
+    <div className="field field-full">
+      <div className="field-label-row">
+        <Label.Root className="field-label" htmlFor={id}>
+          {t('loginDomain')}
+        </Label.Root>
+        {optional && <span className="field-optional">{t('optionalForDraft')}</span>}
+      </div>
+      <input
+        id={id}
+        name={name}
+        className="input mono"
+        placeholder="id.example.org"
+        autoComplete="off"
+        spellCheck={false}
+        readOnly={readOnly}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+      />
+      {!readOnly && preconfiguredHosts.length > 0 && (
+        <div className="chip-row" aria-label={t('preConfiguredHosts')}>
+          <span className="field-help">{t('preConfiguredSuggestions')}</span>
+          {preconfiguredHosts.map(host => (
+            <button
+              key={host}
+              type="button"
+              className={`chip-btn${value.trim().toLowerCase() === host.toLowerCase() ? ' is-active' : ''}`}
+              onClick={() => onChange(host)}
+            >
+              <Icon name="globe" size={13} />
+              {host}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="field-help">
+        {help ??
+          t('ensureDNSAndYourHTTPSIngressEGCaddyRoute')}
+      </p>
+    </div>
   );
 }

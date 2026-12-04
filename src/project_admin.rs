@@ -196,7 +196,6 @@ async fn workspace(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    let events = audit_log::recent(&mut tx, Some(id)).await?;
     let mut mcp = mcp::admin::configuration(&mut tx, id, None).await?;
     let applications = applications::configuration(
         &mut tx,
@@ -207,16 +206,12 @@ async fn workspace(
     )
     .await?;
     let resources = mcp["resources"].take();
-    let clients: Vec<_> = applications
-        .iter()
-        .filter(|client| client["oidc_enabled"] == true)
-        .collect();
     let invites = member_management::invitations(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(json!({
         "current_account_id":actor.user,"email":actor.email,"current_session_id":actor.id,
-        "project":project,"members":members,"invites":invites,"clients":clients,"grants":grants,
-        "groups":groups,"group_grants":group_grants,"access":access,"events":events,
+        "project":project,"members":members,"invites":invites,"grants":grants,
+        "groups":groups,"group_grants":group_grants,"access":access,
         "applications":applications,"resources":resources,
     })))
 }

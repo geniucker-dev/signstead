@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useI18n } from './i18n/context';
 import { Form, StatusBadge } from './shared';
 import type { ClientType } from './applications';
@@ -14,18 +15,22 @@ export type McpConnection = {
   offline_status?: 'pending' | 'active' | 'ended' | null;
 };
 
-export function McpConnections({
+const VISIBLE_CONNECTIONS_LIMIT = 3;
 
+export function McpConnections({
   connections,
   disabled,
   disconnect,
 }: {
-
   connections: McpConnection[];
   disabled: boolean;
   disconnect: (connection: McpConnection) => Promise<void>;
 }) {
   const { formatDateTime, formatRich, t } = useI18n();
+
+  const [showAll, setShowAll] = useState(false);
+  const hiddenCount = connections.length - VISIBLE_CONNECTIONS_LIMIT;
+  const visible = showAll ? connections : connections.slice(0, VISIBLE_CONNECTIONS_LIMIT);
 
   if (connections.length === 0) return null;
 
@@ -33,15 +38,18 @@ export function McpConnections({
     <section className="card">
       <div className="card-header">
         <div className="card-header-copy">
-          <h2>{t('authorizedConnections')}</h2>
+          <div className="item-row-title">
+            <h2>{t('authorizedConnections')}</h2>
+            <span className="tab-count">{connections.length}</span>
+          </div>
           <p className="card-description">
             {t('reviewOrDisconnectApplicationsYouHaveAuthorized')}
           </p>
         </div>
       </div>
       <ul className="item-list">
-        {connections.map(connection => (
-          <li className="item-row" key={connection.kind + connection.id}>
+        {visible.map(connection => (
+          <li className="item-row item-row-compact" key={connection.kind + connection.id}>
             <div className="item-row-main">
               <div className="item-row-title">
                 <span>{connection.client}</span>
@@ -63,7 +71,7 @@ export function McpConnections({
               </div>
               <div className="item-row-meta">
                 {connection.kind === 'website' ? <span>{t(connection.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}</span> : (
-                  <><span>{connection.resource}</span><code>{connection.uri}</code></>
+                  <><span>{connection.resource}</span><code className="pat-resource-uri-compact" title={connection.uri}>{connection.uri}</code></>
                 )}
                 <span>·</span>
                 <span>{connection.scopes.join(' · ')}</span>
@@ -95,6 +103,12 @@ export function McpConnections({
           </li>
         ))}
       </ul>
+      {hiddenCount > 0 && <div className="connections-overflow-bar">
+        <button type="button" className="btn btn-ghost btn-sm" aria-expanded={showAll} onClick={() => setShowAll(all => !all)}>
+          {showAll ? t('showFewerConnections')
+            : t(hiddenCount === 1 ? 'showMoreConnectionsOne' : 'showMoreConnectionsOther', { count: hiddenCount })}
+        </button>
+      </div>}
     </section>
   );
 }

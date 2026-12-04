@@ -592,13 +592,14 @@ async fn disconnect_member(
     Json(input): Json<DisconnectMember>,
 ) -> Result<StatusCode> {
     let mut tx = project::changing_session(&app, &project).await?;
-    let (user, _) = project::session(&mut tx, &headers, project.id)
-        .await?
-        .ok_or_else(Error::unauthorized)?;
-    if user != input.account_id {
-        return Err(Error::conflict("authorization_account_changed"));
-    }
-    project::require_recent(&mut tx, &headers, project.id).await?;
+    let user = project::require_recent_delivery_session(
+        &mut tx,
+        &headers,
+        project.id,
+        input.account_id,
+        "authorization_account_changed",
+    )
+    .await?;
     if !website_access::disconnect(&mut tx, project.id, input.id, Some(user)).await? {
         return Err(Error::missing());
     }

@@ -134,7 +134,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
     expect((await jwks(primary)).map(key=>key.kid)).toEqual([next]);
     expect(signedBy(old,cached).claims.sub).toBe(account.id);
     expect(await jwks(secondary)).toEqual(unaffected);
-    const auditState=await checked(projectAdmin,path);
+    const auditState=await checked(projectAdmin,projectAdminApi+'/audit');
     const audit=auditState.events.filter(event=>event.action.startsWith('signing_key.'));
     expect(audit.map(event=>event.action).sort()).toEqual(['signing_key.activated','signing_key.published','signing_key.retired']);
     expect(audit.every(event=>[oldKey.kid,next].includes(event.target))).toBe(true);

@@ -78,8 +78,8 @@ Use personal access tokens for MCP hosts, CLI tools, and CI or automation script
 
 Personal access tokens are disabled by default. To use them:
 
-1. In `/admin`, edit the API resource and enable **Allow personal access tokens**.
-2. A member who holds at least one scope on that resource opens `/account`, confirms their identity with a password or passkey, selects the needed scopes and a 7-, 30-, or 90-day expiration, and creates the token (up to 5 active tokens per member per resource).
+1. In `/admin`, edit the API resource and enable **Allow personal access tokens**. From the resource card’s **Personal access tokens** section, project administrators can also use **Create token for my account →** to jump directly to `/account` for that resource (after assigning their own account at least one scope under **Member & group permissions**).
+2. A member who holds at least one scope on that resource opens `/account` → **API resource access tokens**, clicks **Create token** on the resource, confirms their identity with a password or passkey, and selects the needed scopes and a 7-, 30-, or 90-day expiration (up to 5 active tokens per member per resource). Expand a resource row at any time to inspect or revoke existing tokens.
 3. Signstead shows the token once along with a ready-to-paste `Authorization` header and `mcp_config.json` `headers` example:
 
 ```json

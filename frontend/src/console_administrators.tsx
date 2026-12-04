@@ -1,6 +1,7 @@
 import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState } from 'react';
-import { ReviewedDelivery, type DeliveryAttempt, type DeliverySession } from './console_delivery';
+import { ReviewedDelivery } from './console_delivery';
+import type { DeliveryAttempt, DeliverySession } from './delivery_state';
 import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
   api, ApiError, Callout, CopyValueField, Field, Form, Icon, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,

@@ -1,4 +1,4 @@
-import type { Details } from './project_admin';
+import type { Details } from './project_admin_types';
 import type { SecretChange, SecretState } from './secret_rotation';
 
 export const secretMask = '••••••••••••••••';
@@ -9,7 +9,7 @@ export type SecretChangeResult = Pick<SecretState, 'id' | 'previous_secret_expir
 };
 
 export function applySecretChangeToDetails(
-  details: Pick<Details, 'applications' | 'clients' | 'resources'>,
+  details: Pick<Details, 'applications' | 'resources'>,
   change: SecretChange,
   result: SecretChangeResult | undefined,
 ) {
@@ -30,7 +30,6 @@ export function applySecretChangeToDetails(
   }
   return {
     applications: updateApplications(details.applications),
-    clients: updateApplications(details.clients),
     resources: details.resources.map(resource => ({
       ...resource,
       clients: resource.clients.map(client => matches(client) ? { ...client, ...patch } : client),

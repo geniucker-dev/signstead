@@ -1,5 +1,5 @@
 import { useI18n } from './i18n/context';
-import { useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { SecretField, SecretRotation, type RevealSecret, type SecretChange } from './secret_rotation';
 import { CopyValueField, Form, Icon, SelectField, StatusBadge } from './shared';
 import { ApplicationHeader, CardSection, type ApplicationScope, type ApplicationWrite, type Resource, type ResourceSource } from './applications';
@@ -99,43 +99,47 @@ function ResourceEndpoints({ resource, issuer, secretSlot }: { resource: Resourc
   );
 }
 
-export function ResourceCard({
-  resource, issuer, memberById, groupById, active, actions, lifecycle, expanded, onToggle, addClient, editClient, toggleClient, deleteClient, change, changeSecret, reveal, sessionKey, revokePersonalToken,
+export const ResourceCard = memo(function ResourceCard({
+  resource, issuer, memberById, groupById, active, editResource, deleteResource, expanded, onToggle, addClient, editClient, toggleClient, deleteClient, change, changeSecret, reveal, sessionKey, revokePersonalToken,
 }: {
   resource: Resource;
   issuer: string;
   memberById: ReadonlyMap<string, PermissionMember>;
   groupById: ReadonlyMap<string, PermissionGroup>;
   active: boolean;
-  actions: ReactNode;
-  lifecycle: ReactNode;
+  editResource: (resource: Resource) => void;
+  deleteResource: (resource: Resource) => void;
   expanded: boolean;
-  onToggle: () => void;
+  onToggle: (id: string) => void;
   toggleClient: (id: string) => Promise<void>;
   deleteClient: (id: string) => void;
   revokePersonalToken: (id: string) => Promise<void>;
   reveal: RevealSecret;
   sessionKey: string;
-  addClient: () => void;
+  addClient: (resourceId: string) => void;
   editClient: (id: string) => void;
   change: ApplicationWrite;
-  changeSecret: (name: string, body: SecretChange) => Promise<void>;
+  changeSecret: (body: SecretChange) => Promise<void>;
 }) {
   const { t, formatPlural, formatRich, formatDateTime } = useI18n();
   const { clients, sources, connections } = resource;
   const personalTokens = resource.personal_tokens ?? [];
   const [editor, setEditor] = useState<PermissionEditor | null>(null);
-  const groupedSources = groupPermissionSources(sources, resource.scopes, memberById, groupById);
-  const assigned = new Set(groupedSources.map(entry => entry.key));
-  const unassignedGroups = [...groupById.values()].filter(group => !assigned.has('group:' + group.id))
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-  const unassignedMembers = [...memberById.values()].filter(member => !assigned.has('member:' + member.id))
-    .sort((a, b) => a.email.localeCompare(b.email, undefined, { sensitivity: 'base' }));
-  const unassignedSubjects = new Set([
-    ...unassignedGroups.map(group => 'group:' + group.id),
-    ...unassignedMembers.map(member => 'member:' + member.id),
-  ]);
-  const addSubject = editor?.kind === 'add' && unassignedSubjects.has(editor.subject) ? editor.subject : '';
+  const { groupedSources, unassignedGroups, unassignedMembers } = useMemo(() => {
+    if (!expanded) return { groupedSources: [], unassignedGroups: [], unassignedMembers: [] };
+    const groupedSources = groupPermissionSources(sources, resource.scopes, memberById, groupById);
+    const assigned = new Set(groupedSources.map(entry => entry.key));
+    const unassignedGroups = [...groupById.values()].filter(group => !assigned.has('group:' + group.id))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    const unassignedMembers = [...memberById.values()].filter(member => !assigned.has('member:' + member.id))
+      .sort((a, b) => a.email.localeCompare(b.email, undefined, { sensitivity: 'base' }));
+    return { groupedSources, unassignedGroups, unassignedMembers };
+  }, [expanded, sources, resource.scopes, memberById, groupById]);
+  const connectedMemberCount = useMemo(() => new Set(connections.map(connection => connection.user_id)).size, [connections]);
+  const addSubject = editor?.kind === 'add' && (
+    unassignedGroups.some(group => 'group:' + group.id === editor.subject) ||
+    unassignedMembers.some(member => 'member:' + member.id === editor.subject)
+  ) ? editor.subject : '';
   const unassignedCount = unassignedGroups.length + unassignedMembers.length;
   const validScopes = resource.scopes.map(({ scope }) => scope).filter(scope => editor?.scopes.includes(scope));
   const cancel = <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditor(null)}>{t('cancel')}</button>;
@@ -150,7 +154,9 @@ export function ResourceCard({
   return (
     <section className={`card card-collapsible${expanded ? ' is-expanded' : ''}`} id={cardId} tabIndex={-1} aria-label={resource.name}>
       <ApplicationHeader name={resource.name} enabled={resource.enabled} cardId={cardId} expanded={expanded}
-        onToggle={() => { setEditor(null); onToggle(); }} copyLabel={t('copyURI')} copyValue={resource.uri} actions={actions}
+        onToggle={() => { setEditor(null); onToggle(resource.id); }} copyLabel={t('copyURI')} copyValue={resource.uri} actions={active && <button type="button" className="btn btn-secondary btn-sm" onClick={() => editResource(resource)}>
+          {t('edit')}
+        </button>}
         meta={<>
           <span>{t(resource.access_token_format === 'jwt' ? 'jwtTokenBadge' : 'opaqueTokenBadge')}</span>
           {resource.allow_dynamic_registration && <span>{t('dynamicRegistrationBadge')}</span>}
@@ -161,7 +167,7 @@ export function ResourceCard({
           {resource.jwt_include_email && <span>{t('jwtEmailClaimBadge')}</span>}
           <span>{formatPlural(resource.scopes.length, { one: 'summaryScopesOne', other: 'summaryScopesOther' })}</span>
           <span>{formatPlural(clients.length, { one: 'summaryClientsOne', other: 'summaryClientsOther' })}</span>
-          <span>{formatPlural(new Set(connections.map(connection => connection.user_id)).size,
+          <span>{formatPlural(connectedMemberCount,
             { one: 'summaryConnectedMembersOne', other: 'summaryConnectedMembersOther' })}</span>
           {resource.previous_secret_expires_at && <span className="meta-warning">{t('rotationActiveSummary')}</span>}
         </>} />
@@ -318,7 +324,12 @@ export function ResourceCard({
           <h3>{t('personalAccessTokens')}
             {personalTokens.length > 0 && <span className="tab-count">{personalTokens.length}</span>}
           </h3>
+          {active && resource.allow_personal_tokens &&
+            <a className="btn btn-secondary btn-sm" href={'/account?create_token=' + encodeURIComponent(resource.id) + '#personal-tokens'}>
+              {t('createMyOwnTokenLink')}
+            </a>}
         </div>
+        <p className="field-help">{t('adminPersonalTokensResourceNote')}</p>
         {personalTokens.length === 0 ? <p className="field-help">{t('noPersonalAccessTokens')}</p> :
           <ul className="item-list item-list-bordered">
             {personalTokens.map(token => <li className="item-row item-row-compact" key={token.id}>
@@ -348,7 +359,7 @@ export function ResourceCard({
         </CardSection>
         <CardSection title={t('authorizedClientsAndConnectors')} caption={t('authorizedClientsAndConnectorsCaption')}>
           <div>
-            {active && <button type="button" className="btn btn-secondary btn-sm" onClick={addClient}>
+            {active && <button type="button" className="btn btn-secondary btn-sm" onClick={() => addClient(resource.id)}>
               <Icon name="plus" size={15} /> {t('addClientForResource')}
             </button>}
           </div>
@@ -386,7 +397,14 @@ export function ResourceCard({
         </CardSection>
         </>}
       </div>
-      {expanded && lifecycle}
+      {expanded && active && <div className="card-footer card-lifecycle-footer">
+        <Form size="sm" variant={resource.enabled ? 'ghost-danger' : 'secondary'} className="form-inline-action"
+          submit={t(resource.enabled ? 'disable' : 'enable')}
+          action={() => change(endpoint, { revision: resource.revision, enabled: !resource.enabled }, 'PATCH')} />
+        <button type="button" className="btn btn-ghost-danger btn-sm" onClick={() => deleteResource(resource)}>
+          {t('deleteApiResource')}
+        </button>
+      </div>}
     </section>
   );
-}
+});

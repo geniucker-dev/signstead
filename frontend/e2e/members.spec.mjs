@@ -307,8 +307,8 @@ test('batch invitations and member offboarding preserve account identity and iso
     await expect(member).toHaveURL(primary+'/account');
     expect((await checked(member,'/api/project/account')).id).toBe(identity);
     await expect(member.getByRole('link',{name:/^Private test website(?: |$)/})).toBeVisible();
-    const state=await checked(page,a+'/workspace');
-    expect(state.events.map(event=>event.action)).toEqual(expect.arrayContaining(['member.enabled','member.disabled','member.invite_resent','member.invite_revoked']));
+    const audit=await checked(page,a+'/audit');
+    expect(audit.events.map(event=>event.action)).toEqual(expect.arrayContaining(['member.enabled','member.disabled','member.invite_resent','member.invite_revoked']));
   } finally {
     await member.context().close();
     await other.context().close();

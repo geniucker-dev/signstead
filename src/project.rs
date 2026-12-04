@@ -569,6 +569,34 @@ pub(crate) async fn require_recent(
     Ok(())
 }
 
+pub(crate) async fn require_recent_delivery_session(
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    project: Uuid,
+    account: Uuid,
+    account_changed: &'static str,
+) -> Result<Uuid> {
+    let (user, proof) = session(tx, headers, project)
+        .await?
+        .ok_or_else(Error::unauthorized)?;
+    if user != account {
+        return Err(Error::conflict(account_changed));
+    }
+    let (session_id, recent): (Uuid, bool) = sqlx::query_as(
+        "SELECT id,authenticated_at>clock_timestamp()-interval '10 minutes'
+         FROM project_sessions WHERE project_id=$1 AND digest=$2",
+    )
+    .bind(project)
+    .bind(proof)
+    .fetch_one(&mut **tx)
+    .await?;
+    security::require_delivery_session(headers, session_id)?;
+    if !recent {
+        return Err(Error::bad("recent_login_required"));
+    }
+    Ok(user)
+}
+
 async fn account(
     State(app): State<App>,
     Extension(project): Extension<Project>,

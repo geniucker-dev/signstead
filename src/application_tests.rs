@@ -1063,7 +1063,7 @@ async fn upgrade_and_application_protocol() {
         csrf: security::token(),
         delivery_session: None,
     };
-    let browser = Browser {
+    let mut browser = Browser {
         router: project::router()
             .merge(project_admin::router())
             .merge(project_recovery::router())
@@ -1086,6 +1086,18 @@ async fn upgrade_and_application_protocol() {
         csrf: security::token(),
         delivery_session: None,
     };
+    let account = json(
+        browser.get("/api/project/account", "").await,
+        StatusCode::OK,
+    )
+    .await;
+    browser.delivery_session = Some(
+        account["current_session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
     let console_project = format!("/api/console/projects/{project}");
     let listing = json(
         instance.get("/api/console/projects", "").await,
@@ -1117,7 +1129,14 @@ async fn upgrade_and_application_protocol() {
     )
     .await;
     assert_eq!(details["applications"], listed["applications"]);
-    assert_eq!(details["clients"][0]["id"], legacy_client.to_string());
+    assert!(
+        details["applications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|application| application["oidc_enabled"] == true
+                && application["id"] == legacy_client.to_string())
+    );
     let legacy = listed["applications"].as_array().unwrap();
     assert_eq!(legacy.len(), 2);
     let mcp = legacy
@@ -2181,6 +2200,103 @@ fn oauth_test_browser(
     }
 }
 
+#[tokio::test]
+async fn member_disconnects_require_the_current_delivery_session() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, member) = oauth_test_project(&db).await;
+    let (website, resource) = create_revealable_pair(&browser).await;
+    let website: Uuid = website["id"].as_str().unwrap().parse().unwrap();
+    let resource: Uuid = resource["id"].as_str().unwrap().parse().unwrap();
+    let client = post_json(
+        &browser,
+        "/api/project/admin/applications",
+        json!({
+            "name":"Resource client", "oidc_enabled":false, "redirect_uris":[WEBSITE_URI],
+            "resource_grants":[{"resource_id":resource,"scopes":["data.read"],"allow_offline":false}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let client: Uuid = client["id"].as_str().unwrap().parse().unwrap();
+    let grant: Uuid = sqlx::query_scalar(
+        "INSERT INTO mcp_grants (project_id,id,user_id,client_id,resource_id,scopes)
+         VALUES ($1,gen_random_uuid(),$2,$3,$4,ARRAY['data.read']) RETURNING id",
+    )
+    .bind(project)
+    .bind(member)
+    .bind(client)
+    .bind(resource)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO website_consents (project_id,client_id,user_id,scopes)
+         VALUES ($1,$2,$3,ARRAY['openid'])",
+    )
+    .bind(project)
+    .bind(website)
+    .bind(member)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let proof = security::token();
+    let mut fresh = browser.clone();
+    fresh.session = format!("{}={proof}", project::COOKIE);
+    fresh.delivery_session = Some(
+        sqlx::query_scalar(
+            "INSERT INTO project_sessions (project_id,user_id,digest)
+             VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(project)
+        .bind(member)
+        .bind(security::digest(&proof))
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+    );
+    assert_ne!(fresh.delivery_session, browser.delivery_session);
+    let mut stale = fresh.clone();
+    stale.delivery_session = browser.delivery_session;
+    let endpoints = [
+        ("/api/project/mcp/connections", grant),
+        ("/api/project/authorization/disconnect", website),
+    ];
+    for (endpoint, id) in endpoints {
+        let payload = json!({"id":id,"account_id":member});
+        assert_eq!(
+            post_json(&stale, endpoint, payload, StatusCode::CONFLICT).await["error"],
+            "security_session_changed"
+        );
+    }
+
+    let account = json(fresh.get("/api/project/account", "").await, StatusCode::OK).await;
+    let connections = account["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 2);
+    for (endpoint, id) in endpoints {
+        assert!(
+            connections
+                .iter()
+                .any(|connection| connection["id"] == id.to_string())
+        );
+        status(
+            &fresh
+                .json(
+                    Method::POST,
+                    endpoint,
+                    json!({"id":id,"account_id":member}),
+                    "",
+                )
+                .await,
+            StatusCode::NO_CONTENT,
+        );
+    }
+    drop_test_schema(control, db, schema).await;
+}
+
 fn unattested_registration(options: &Value, id: Uuid, aaguid: Uuid, transports: &[&str]) -> Value {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_cbor_2::Value as Cbor;
@@ -3039,8 +3155,9 @@ async fn dual_use_client_keeps_oidc_and_resource_credentials_isolated() {
     )
     .await;
     assert!(workspace.get("mcp").is_none());
-    assert!(workspace["events"].is_array());
-    assert!(workspace["clients"].is_array());
+    assert!(workspace.get("events").is_none());
+    assert!(workspace.get("clients").is_none());
+    assert!(workspace["applications"].is_array());
 
     let inspect = async |resource: &Value, tokens: &Value| {
         json(

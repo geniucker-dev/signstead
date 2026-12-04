@@ -82,7 +82,7 @@ export type Resource = Omit<SecretState, 'secret_revision'> & (
   connections: ApplicationConnection[];
 };
 export type ApplicationWrite = (endpoint: string, body: unknown, method?: 'PATCH' | 'DELETE') => Promise<void>;
-export type ApplicationRegister = (name: string, endpoint: '/applications' | '/resources', body: Record<string, unknown>) => Promise<void>;
+export type ApplicationRegister = (endpoint: '/applications' | '/resources', body: Record<string, unknown>) => Promise<void>;
 
 type RedirectIssue = 'invalid' | 'duplicate' | 'localhost';
 function redirectIssue(uri: string, native: boolean): RedirectIssue | undefined {
@@ -324,7 +324,7 @@ export function ApplicationEditor({ application, resources, resourceId, createRe
               } : {}),
             };
             if (application) await save('/applications/' + application.id, { ...body, revision: application.revision }, 'PATCH');
-            else await register(fields.name.trim(), '/applications', {
+            else await register('/applications', {
               ...body, oidc_enabled: oidc, client_type: native ? 'native_public' : 'confidential_web',
             });
             close();
@@ -452,7 +452,7 @@ export function ResourceEditor({ resource, close, save, register }: {
             ...(scopes !== resource.scopes ? { scopes } : {}),
             ...(resource.launch_url ? { launch_url: fields.launch_url || null } : {}),
           }, 'PATCH');
-          else await register(fields.name.trim(), '/resources', { ...body, scopes, uri: fields.uri, access_token_format: format });
+          else await register('/resources', { ...body, scopes, uri: fields.uri, access_token_format: format });
           close();
         }}>
         <Field name="name" label={t('resourceName')} initial={resource?.name} maxLength={100} />

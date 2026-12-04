@@ -91,7 +91,7 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
     expect(snapshot()).toEqual(before);
     const details=()=>ok(page,base+'/workspace');
     const initial=await details();
-    expect(initial.clients.find(row=>row.id===main.id)).toMatchObject({secret_revision:main.secret_revision,previous_secret_expires_at:null});
+    expect(initial.applications.find(row=>row.id===main.id)).toMatchObject({secret_revision:main.secret_revision,previous_secret_expires_at:null});
     const site=async(credential,method)=>{
       expect((await fixture('/fixture/config',{issuer:primary,client:credential.id,secret:credential.secret,method})).status).toBe(200);
       await member.goto(websiteLogin);
@@ -172,13 +172,13 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
     const freshMain={id:main.id,secret:await revealCardSecret(websiteRow,'Client secret')};
     const deadline=await websiteRow.locator('time').getAttribute('datetime');
     expect(Date.parse(deadline)-Date.now()).toBeGreaterThan(23.9*3600_000);
-    const previousMain=request('website',initial.clients.find(row=>row.id===main.id));
+    const previousMain=request('website',initial.applications.find(row=>row.id===main.id));
     expect((await api(page,base+'/secrets',previousMain)).status).toBe(409);
     expect((await api(secondaryAdmin,base+'/secrets',previousMain)).status).toBe(404);
     await site(main);
     await site(freshMain);
 
-    const previousPost=request('website',initial.clients.find(row=>row.id===post.id));
+    const previousPost=request('website',initial.applications.find(row=>row.id===post.id));
     const races=await Promise.all([api(page,base+'/secrets',previousPost),api(page,base+'/secrets',previousPost)]);
     expect(races.map(item=>item.status).sort()).toEqual([200,409]);
     const postRotation=races.find(item=>item.status===200);
@@ -226,7 +226,7 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
     expect(await refresh()).toBe(200);
 
     const active=await details();
-    const replace=request('website',active.clients.find(row=>row.id===main.id),'replace_new');
+    const replace=request('website',active.applications.find(row=>row.id===main.id),'replace_new');
     const replacement=await withSecret('website',await ok(page,base+'/secrets',replace));
     expect(replacement.previous_secret_expires_at).toBe(deadline);
     expect(await unsupported(primary,freshMain)).toEqual(invalidClient);
@@ -257,9 +257,10 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
     await tool();
     const state=await details();
     expect(state.resources.find(row=>row.id===resource.id).previous_secret_expires_at).toBeNull();
-    expect(state.events.filter(event=>['secret.rotated','secret.new_replaced','secret.previous_revoked'].includes(event.action)).map(event=>event.action).sort())
+    const audit=await ok(page,base+'/audit');
+    expect(audit.events.filter(event=>['secret.rotated','secret.new_replaced','secret.previous_revoked'].includes(event.action)).map(event=>event.action).sort())
       .toEqual(['secret.new_replaced','secret.previous_revoked',...Array(4).fill('secret.rotated')].sort());
-    const visible=JSON.stringify(state);
+    const visible=JSON.stringify({workspace:state,audit});
     for(const cred of [main,post,client,resource,replacement,freshMain,freshPost,freshClient,freshResource]){
       expect(visible.includes(cred.secret)).toBe(false);
       expect(visible.includes(createHash('sha256').update(cred.secret).digest('hex'))).toBe(false);
@@ -319,7 +320,7 @@ async function verifyRotationConfirmation({page,browser,base,main,client,resourc
     const row={id,secret_revision:revision()};
     return {id,revision:row.secret_revision,secret:await revealSecret(current,kind,row)};
   }
-  const auditCount=async(kind,id)=>(await ok(page,base+'/workspace')).events.filter(event=>
+  const auditCount=async(kind,id)=>(await ok(page,base+'/audit')).events.filter(event=>
     ['secret.rotated','secret.new_replaced','secret.previous_revoked'].includes(event.action)&&event.target===kind+'/'+id).length;
 
   let confirmedResource;

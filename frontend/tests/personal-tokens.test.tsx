@@ -3,8 +3,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import * as i18n from '../src/i18n/context';
 import messages from '../src/i18n/messages/en';
 import {
-  CreatePersonalTokenForm, defaultPersonalTokenScopes, personalTokenMcpConfig, personalTokenResourceId,
-  updateTokenDialog, type PersonalTokenResource,
+  compactResourceUri, CreatePersonalTokenForm, defaultPersonalTokenScopes, groupPersonalTokensByResource,
+  MAX_PERSONAL_TOKENS_PER_RESOURCE, personalTokenMcpConfig, personalTokenResourceId,
+  updateTokenDialog, type MemberPersonalToken, type PersonalTokenResource,
 } from '../src/personal_tokens';
 
 const email = 'member@example.test';
@@ -40,6 +41,9 @@ test('one resource is selected automatically and its only scope starts checked',
   expect(defaultPersonalTokenScopes(opaque)).toEqual(['sample.read']);
   const markup = render([opaque]);
   expect(markup).toContain(opaque.uri);
+  expect(markup).toContain(messages.targetApiResourceLabel);
+  expect(markup).toContain('pat-target-card');
+  expect(markup).toContain(messages.targetApiResourceHelp);
   expect(markup).not.toContain('<select');
   expect(markup).toMatch(/<input[^>]*type="checkbox"[^>]*checked/);
   expect(markup).toMatch(/aria-checked="true"[^>]*>7 days/);
@@ -85,24 +89,48 @@ test('one-time delivery generates MCP JSON with the resource URL and authorizati
 });
 
 test('closing one-time delivery clears the token before reopening', () => {
-  const create = updateTokenDialog(null, { type: 'open', openId: 1 });
+  const create = updateTokenDialog(null, { type: 'open', openId: 1, resourceId: opaque.id });
   const delivery = updateTokenDialog(create, { type: 'issued', openId: 1, issued });
   expect(delivery).toEqual({ kind: 'issued', issued });
   const closed = updateTokenDialog(delivery, { type: 'close' });
   expect(closed).toBeNull();
-  expect(updateTokenDialog(closed, { type: 'open', openId: 2 })).toEqual({ kind: 'creating', openId: 2 });
+  expect(updateTokenDialog(closed, { type: 'open', openId: 2, resourceId: opaque.id })).toEqual({ kind: 'creating', openId: 2, resourceId: opaque.id });
 });
 
 test('closing while issuance is pending discards the late token', () => {
-  const create = updateTokenDialog(null, { type: 'open', openId: 1 });
+  const create = updateTokenDialog(null, { type: 'open', openId: 1, resourceId: opaque.id });
   const closed = updateTokenDialog(create, { type: 'close' });
   expect(updateTokenDialog(closed, { type: 'issued', openId: 1, issued })).toBeNull();
 });
 
 test('reopening discards the first response and accepts the second', () => {
-  const first = updateTokenDialog(null, { type: 'open', openId: 1 });
+  const first = updateTokenDialog(null, { type: 'open', openId: 1, resourceId: opaque.id });
   const closed = updateTokenDialog(first, { type: 'close' });
-  const second = updateTokenDialog(closed, { type: 'open', openId: 2 });
+  const second = updateTokenDialog(closed, { type: 'open', openId: 2, resourceId: opaque.id });
   expect(updateTokenDialog(second, { type: 'issued', openId: 1, issued })).toBe(second);
   expect(updateTokenDialog(second, { type: 'issued', openId: 2, issued })).toEqual({ kind: 'issued', issued });
+});
+
+test('PAT groups retain eligible resources and sort unavailable resources by name', () => {
+  function token(id: string, resourceId: string, name: string): MemberPersonalToken {
+    return {
+      id, name: 'Token ' + id, resource_id: resourceId, resource_name: name, resource_uri: opaque.uri,
+      access_token_format: 'opaque', scopes: ['sample.read'], created_at: issued.expires_at,
+      expires_at: issued.expires_at, last_used_at: null,
+    };
+  }
+  const known = token('1', opaque.id, 'Stale resource name');
+  const unavailable = token('2', 'removed', 'Removed API');
+  const another = token('3', 'hidden', 'Archived API');
+  const groups = groupPersonalTokensByResource([jwt, opaque], [known, unavailable, another]);
+  expect(groups.map(group => group.name)).toEqual([jwt.name, opaque.name, 'Archived API', 'Removed API']);
+  expect(groups.map(group => group.tokens)).toEqual([[], [known], [another], [unavailable]]);
+  expect(groups.map(group => group.resource)).toEqual([jwt, opaque, undefined, undefined]);
+  expect(MAX_PERSONAL_TOKENS_PER_RESOURCE).toBe(5);
+});
+
+test('compact PAT resource URIs keep ports, paths, and query strings', () => {
+  expect(compactResourceUri('https://example.test:8443/')).toBe('example.test:8443');
+  expect(compactResourceUri('http://example.test:8443/api/')).toBe('example.test:8443/api/');
+  expect(compactResourceUri('https://example.test/?env=test')).toBe('example.test/?env=test');
 });
