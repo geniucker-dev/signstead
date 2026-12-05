@@ -619,8 +619,14 @@ async fn upgrade_and_application_protocol() {
         ("mcp_refresh_families", "expires_at"),
     ] {
         let indexes: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
-             AND tablename=$1 AND indexdef LIKE $2",
+            "WITH target_indexes AS MATERIALIZED (
+                 SELECT indexrelid
+                 FROM pg_catalog.pg_index
+                 WHERE indrelid = pg_catalog.to_regclass($1)
+             )
+             SELECT count(*)
+             FROM target_indexes
+             WHERE pg_catalog.pg_get_indexdef(indexrelid) LIKE $2",
         )
         .bind(table)
         .bind(format!("% USING btree ({columns})"))

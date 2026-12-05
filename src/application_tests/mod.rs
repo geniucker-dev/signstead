@@ -304,18 +304,35 @@ async fn test_database() -> Option<(PgPool, PgPool, String)> {
         eprintln!("PostgreSQL integration skipped: SIGNSTEAD_TEST_DATABASE_URL is unset or blank");
         return None;
     }
-    let control = PgPoolOptions::new().connect(&url).await.unwrap();
     let schema = format!("applications_{}", Uuid::new_v4().simple());
+    let control = PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect({
+            let statement = format!("SET application_name TO {schema}");
+            move |conn, _| {
+                let statement = statement.clone();
+                Box::pin(async move { sqlx::query(&statement).execute(conn).await.map(|_| ()) })
+            }
+        })
+        .connect(&url)
+        .await
+        .unwrap();
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
         .execute(&control)
         .await
         .unwrap();
     let db = PgPoolOptions::new()
         .after_connect({
-            let statement = format!("SET search_path TO {schema}");
+            let search_path = format!("SET search_path TO {schema}");
+            let application_name = format!("SET application_name TO {schema}");
             move |conn, _| {
-                let statement = statement.clone();
-                Box::pin(async move { sqlx::query(&statement).execute(conn).await.map(|_| ()) })
+                let search_path = search_path.clone();
+                let application_name = application_name.clone();
+                Box::pin(async move {
+                    sqlx::query(&search_path).execute(&mut *conn).await?;
+                    sqlx::query(&application_name).execute(conn).await?;
+                    Ok(())
+                })
             }
         })
         .connect(&url)
@@ -330,6 +347,7 @@ async fn drop_test_schema(control: PgPool, db: PgPool, schema: String) {
         .execute(&control)
         .await
         .unwrap();
+    control.close().await;
 }
 
 async fn migrate_through(db: &PgPool, version: usize) {
@@ -490,7 +508,9 @@ async fn blocked_backend(db: &PgPool, blocker: i32) -> (i32, String, String) {
         loop {
             let waiting = sqlx::query_as(
                 "SELECT pid,wait_event,query FROM pg_stat_activity
-                WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))",
+                WHERE datname=current_database()
+                  AND application_name=current_setting('application_name')
+                  AND $1=ANY(pg_blocking_pids(pid))",
             )
             .bind(blocker)
             .fetch_optional(db)

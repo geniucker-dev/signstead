@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::Connection;
 
 #[tokio::test]
 async fn migration_0030_repairs_secret_revisions_and_legacy_secrets_can_be_rotated() {
@@ -395,17 +396,19 @@ async fn kek_initialize_during_scope_removal(bootstrap: bool) {
     }
 
     // Pause the scope edit at the resource update, before it updates the affected client.
-    sqlx::raw_sql(
+    let lock_key = (Uuid::new_v4().as_u128() as i64 & i64::MAX) | (1_i64 << 62);
+    sqlx::raw_sql(&format!(
         "CREATE FUNCTION pause_resource_update() RETURNS trigger LANGUAGE plpgsql AS $$
-           BEGIN PERFORM pg_advisory_xact_lock(701030); RETURN NEW; END $$;
+           BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN NEW; END $$;
          CREATE TRIGGER pause_resource_update BEFORE UPDATE ON api_resources
            FOR EACH ROW EXECUTE FUNCTION pause_resource_update();",
-    )
+    ))
     .execute(&db)
     .await
     .unwrap();
     let mut gate = control.acquire().await.unwrap().detach();
-    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_lock(701030)")
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_lock($1)")
+        .bind(lock_key)
         .fetch_one(&mut gate)
         .await
         .unwrap();
@@ -426,10 +429,12 @@ async fn kek_initialize_during_scope_removal(bootstrap: bool) {
         });
         let (_, _, waiting_query) = blocked_backend(&db, writer_pid).await;
         assert!(waiting_query.contains("FROM projects"), "{waiting_query}");
-        sqlx::query("SELECT pg_advisory_unlock(701030)")
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock_key)
             .execute(&mut gate)
             .await
             .unwrap();
+        gate.close().await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), initialize)
             .await
             .expect("initialization should finish after the resource update resumes")
@@ -447,10 +452,12 @@ async fn kek_initialize_during_scope_removal(bootstrap: bool) {
         assert_eq!(report["oauth_client_secret_envelopes"], 1);
         assert_eq!(report["api_resource_secret_envelopes"], 1);
         assert!(!update.is_finished());
-        sqlx::query("SELECT pg_advisory_unlock(701030)")
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock_key)
             .execute(&mut gate)
             .await
             .unwrap();
+        gate.close().await.unwrap();
     }
     let updated = tokio::time::timeout(Duration::from_secs(10), update)
         .await
