@@ -53,6 +53,11 @@ async function ageSession(page) {
 
 async function stepUp(page) {
   const confirmation = dialog(page, 'Confirm your identity');
+  await expect(button(confirmation, 'Confirm with a passkey')).toHaveCount(0);
+  await expect(button(confirmation, 'Confirm password')).toHaveClass(/btn-primary/);
+  if (process.env.SIGNSTEAD_PASSKEY_SHOTS) {
+    await page.screenshot({ path: process.env.SIGNSTEAD_PASSKEY_SHOTS + '/password-only-step-up.png', animations: 'disabled' });
+  }
   await confirmation.getByLabel('Current password', { exact: true }).fill(password);
   await button(confirmation, 'Confirm password').click();
   await expect(confirmation).toHaveCount(0);
@@ -269,9 +274,23 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
       await expect(dialog(member, 'Create personal access token')).toHaveCount(0);
       await expect(member).toHaveURL(primary + '/account?lang=en#personal-tokens');
 
+      const cdp = await member.context().newCDPSession(member);
+      await cdp.send('WebAuthn.enable');
+      await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+        protocol: 'ctap2', transport: 'internal', hasResidentKey: true,
+        hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+      } });
+      await member.goto(primary + '/account/security');
+      await member.getByLabel('New passkey name').fill('Member security key');
+      await button(member, 'Add passkey').click();
+      await expect(member.getByText('Member security key', { exact: true })).toBeVisible();
+      await member.goto(primary + '/account#personal-tokens');
+      if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
       await ageSession(member);
+      const asserted = member.waitForResponse(response => response.url().endsWith('/passkeys/assert/finish') && response.status() === 204);
       await button(tokenRow, 'Revoke').click();
-      await stepUp(member);
+      await asserted;
+      await expect(dialog(member, 'Confirm your identity')).toHaveCount(0);
       await expect(tokenRow).toHaveCount(0);
       expect(await introspect(opaque, issued.token)).toEqual({ active: false });
       await owner.reload();

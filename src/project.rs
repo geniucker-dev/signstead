@@ -602,6 +602,7 @@ async fn account(
     Extension(project): Extension<Project>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
+    let rp = project.host.as_deref().ok_or_else(Error::missing)?;
     let mut tx = active(&app, &project).await?;
     let (id, session) = session(&mut tx, &headers, project.id)
         .await?
@@ -639,9 +640,10 @@ async fn account(
     let personal_token_resources =
         mcp::personal_tokens::member_resources(&mut tx, project.id, id).await?;
     let personal_tokens = mcp::personal_tokens::member_tokens(&mut tx, project.id, id).await?;
+    let has_passkeys = passkeys::has_keys(&mut tx, Some(project.id), rp, id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"id":id,"email":email,"role":role,"project":project.name,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections,
+        json!({"id":id,"has_passkeys":has_passkeys,"email":email,"role":role,"project":project.name,"current_session_id":session_id,"profile":profile,"apps":apps,"connections":connections,
             "personal_token_resources":personal_token_resources,"personal_tokens":personal_tokens}),
     ))
 }

@@ -71,6 +71,22 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
   const context=await browser.newContext();
   try {
     const page=await context.newPage();
+    await page.addInitScript(() => {
+      if (!window.PublicKeyCredential) return;
+      const get=navigator.credentials.get.bind(navigator.credentials);
+      PublicKeyCredential.isConditionalMediationAvailable=async()=>true;
+      navigator.credentials.get=options=>{
+        if (options.mediation!=='conditional') {
+          if (window.conditionalPasskey) {
+            sessionStorage.setItem('modalAfterConditionalAbort',String(window.conditionalPasskey.aborted));
+          }
+          return get(options);
+        }
+        if (sessionStorage.getItem('allowNativeConditional')==='1') return get(options);
+        window.conditionalPasskey=options.signal;
+        return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
+      };
+    });
     const cdp=await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
     const addDevice=async client=>(await client.send('WebAuthn.addVirtualAuthenticator',{options:deviceOptions})).authenticatorId;
@@ -101,8 +117,6 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await portable.getByRole('button',{name:'Rename',exact:true}).click();
     await portable.getByLabel('Passkey name').fill('Primary spare');
     await portable.getByRole('button',{name:'Rename passkey'}).click();
-    await expect(page.getByRole('heading',{name:'Confirm your identity'})).toBeVisible();
-    await page.getByRole('button',{name:'Confirm with a passkey',exact:true}).click();
     await expect(page.getByText('Identity confirmed. Retry the change.')).toBeVisible();
     await portable.getByRole('button',{name:'Rename passkey'}).click();
     const spare=page.getByRole('listitem').filter({has:page.getByText('Primary spare',{exact:true})});
@@ -117,8 +131,18 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await add(page,'Secondary device');
     await page.goto(secondary+'/account');
     await page.getByRole('button',{name:'Sign out',exact:true}).click();
-    await page.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
+    await expect(page.getByLabel('Email',{exact:true})).toHaveAttribute('autocomplete','username webauthn');
+    await expect.poll(()=>page.evaluate(()=>Boolean(window.conditionalPasskey))).toBe(true);
+    const passkeyButton=page.getByRole('button',{name:'Sign in with a passkey',exact:true});
+    await expect(passkeyButton).toHaveClass(/btn-primary/);
+    await expect(page.getByRole('button',{name:'Sign in',exact:true})).toHaveClass(/btn-secondary/);
+    expect(await page.evaluate(()=>localStorage.getItem('signstead.passkey_preferred'))).toBe('1');
+    if (process.env.SIGNSTEAD_PASSKEY_SHOTS) {
+      await page.screenshot({path:process.env.SIGNSTEAD_PASSKEY_SHOTS+'/preferred-passkey-login.png',animations:'disabled'});
+    }
+    await passkeyButton.click();
     await expect(page).toHaveURL(secondary+'/account');
+    expect(await page.evaluate(()=>sessionStorage.getItem('modalAfterConditionalAbort'))).toBe('true');
 
     await signInPassword(page,admin,email,consolePassword);
     await instanceNavigation(page).getByRole('button',{name:'Account security',exact:true}).click();
@@ -128,9 +152,12 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     expect(new Set(credentials.map(key=>key.rpId))).toEqual(
       new Set([primary,secondary,admin].map(origin=>new URL(origin).hostname)));
     expect(new Set(credentials.map(key=>key.userHandle)).size).toBe(3);
+    await page.evaluate(()=>sessionStorage.setItem('allowNativeConditional','1'));
+    const conditionalSignIn=page.waitForResponse(response=>response.url().endsWith('/api/console/passkeys/assert/finish') && response.ok());
     await page.getByRole('button',{name:'Sign out',exact:true}).click();
-    await page.getByRole('button',{name:'Sign in with a passkey',exact:true}).click();
+    await conditionalSignIn;
     await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
+    await page.evaluate(()=>sessionStorage.removeItem('allowNativeConditional'));
 
     await register(projectAdmin,primary,rp+'/auth/login',{name:'Passkey test website'});
     const app=projectAdmin.locator('section.card').filter({has:projectAdmin.getByRole('heading',{name:'Passkey test website',exact:true})});
@@ -211,6 +238,11 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
     await page.goto(secondary+'/account/security');
     await expect(page.getByText('Secondary device',{exact:true})).toBeVisible();
+    await page.getByRole('button',{name:'Remove',exact:true}).click();
+    await page.getByLabel('Confirm removal').check();
+    await page.getByRole('button',{name:'Remove passkey',exact:true}).click();
+    await expect(page.getByText('No passkeys registered yet (up to 8 per host).')).toBeVisible();
+    expect(await page.evaluate(()=>localStorage.getItem('signstead.passkey_preferred'))).toBeNull();
     await signInPassword(operator,admin,email,'console recovered again for passkey test');
   } finally {
     await context.close();

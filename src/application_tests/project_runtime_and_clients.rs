@@ -1070,7 +1070,7 @@ async fn session_activity_is_throttled_and_prune_preserves_live_sessions() {
         return;
     };
     MIGRATOR.run(&db).await.unwrap();
-    let (browser, project, _) = oauth_test_project(&db).await;
+    let (browser, project, member) = oauth_test_project(&db).await;
     let console_user = Uuid::new_v4();
     let console_proof = security::token();
     let console_id: Uuid = sqlx::query_scalar(
@@ -1102,6 +1102,87 @@ async fn session_activity_is_throttled_and_prune_preserves_live_sessions() {
         csrf: security::token(),
         delivery_session: Some(console_session),
     };
+
+    let snapshots = async || {
+        let mut states = Vec::new();
+        for (browser, route) in [
+            (&browser, "/api/project/account"),
+            (&browser, "/api/project/admin/workspace"),
+            (&instance, "/api/console/projects"),
+        ] {
+            let snapshot = json(browser.get(route, "").await, StatusCode::OK).await;
+            states.push(snapshot["has_passkeys"].as_bool().unwrap());
+        }
+        states
+    };
+    let other_project = Uuid::new_v4();
+    let other_user = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO projects (id,name,host,state,issuer,probe,activated_at)
+         VALUES ($1,'Other project','other.example.org','active','https://other.example.org','',clock_timestamp())",
+    )
+    .bind(other_project)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO project_users (project_id,id,email,password_hash,role)
+         VALUES ($1,$2,'other@example.org','unused','admin'),
+                ($3,$4,'same@example.org','unused','admin'),
+                ($1,$5,'console-owner@example.org','unused','admin')",
+    )
+    .bind(project)
+    .bind(other_user)
+    .bind(other_project)
+    .bind(member)
+    .bind(console_user)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO console_users (id,email,password_hash)
+         VALUES ($1,'other@example.org','unused')",
+    )
+    .bind(other_user)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let add_key = async |scope: Option<Uuid>, rp: &str, user| {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO passkeys (id,project_id,user_id,rp,credential_id,credential,name)
+             VALUES ($1,$2,$3,$4,$5,'{}','Test key')",
+        )
+        .bind(id)
+        .bind(scope)
+        .bind(user)
+        .bind(rp)
+        .bind(id.as_bytes().as_slice())
+        .execute(&db)
+        .await
+        .unwrap();
+        id
+    };
+    assert_eq!(snapshots().await, [false, false, false]);
+    add_key(Some(project), LOGIN, other_user).await;
+    add_key(Some(other_project), LOGIN, member).await;
+    add_key(Some(project), ADMIN, member).await;
+    add_key(Some(project), ADMIN, console_user).await;
+    add_key(None, ADMIN, other_user).await;
+    add_key(None, LOGIN, console_user).await;
+    assert_eq!(snapshots().await, [false, false, false]);
+    let project_key = add_key(Some(project), LOGIN, member).await;
+    assert_eq!(snapshots().await, [true, true, false]);
+    let console_key = add_key(None, ADMIN, console_user).await;
+    assert_eq!(snapshots().await, [true, true, true]);
+    sqlx::query("DELETE FROM passkeys WHERE id IN ($1,$2)")
+        .bind(project_key)
+        .bind(console_key)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(snapshots().await, [false, false, false]);
 
     for (browser, route, table, idle) in [
         (

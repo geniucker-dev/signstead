@@ -107,6 +107,7 @@ SQL
 }
 
 async function enroll(page,name) {
+  await page.addInitScript(()=>{ PublicKeyCredential.isConditionalMediationAvailable=async()=>false; });
   const cdp=await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',

@@ -29,6 +29,7 @@ async function signIn(page,origin,recipient,password) {
 }
 
 async function enroll(page,name) {
+  await page.addInitScript(()=>{ PublicKeyCredential.isConditionalMediationAvailable=async()=>false; });
   const cdp=await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
@@ -265,8 +266,6 @@ test('personal session management and password changes preserve account and proj
     sql(`UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${mainProof.current_session_id}'`);
     await fillNew(member,projectPassword);
     await member.getByRole('button',{name:'Change password',exact:true}).click();
-    await expect(member.getByRole('heading',{name:'Confirm your identity',exact:true})).toBeVisible();
-    await member.getByRole('button',{name:'Confirm with a passkey',exact:true}).click();
     await expect(member.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
     await expect(member.getByRole('alert').filter({hasText:'Confirm your password, then retry'})).toHaveCount(0);
     await member.getByRole('button',{name:'Change password',exact:true}).click();
@@ -290,6 +289,34 @@ test('personal session management and password changes preserve account and proj
     expect((await ok(swap,projectApi+'/account')).id).toBe(other.id);
     await remote.goto(rp+'/');
     expect((await ok(remote,rp+'/')).id).toBe(site.id);
+
+    // Keep the security card's passkey list stale while another tab removes the last key.
+    await member.goto(primary+'/account/security');
+    await expect(member.getByText('Project security key',{exact:true})).toBeVisible();
+    const removalTab=await member.context().newPage();
+    try {
+      await removalTab.goto(primary+'/account/security');
+      const snapshot=await ok(removalTab,projectApi+'/passkeys');
+      expect(snapshot.keys).toHaveLength(1);
+      await ok(removalTab,projectApi+'/passkeys/change',{id:snapshot.keys[0].id,...proof(snapshot)});
+      sql(`UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'
+        WHERE id='${proof(snapshot).current_session_id}'`);
+    } finally {
+      await removalTab.close();
+    }
+    await expect(member.getByText('Project security key',{exact:true})).toBeVisible();
+    await fillNew(member,'synthetic stale passkey replacement password');
+    const missing=member.waitForResponse(response=>
+      new URL(response.url()).pathname===projectApi+'/passkeys/assert/start' && response.status()===400);
+    await member.getByRole('button',{name:'Change password',exact:true}).click();
+    expect(await (await missing).json()).toMatchObject({error:'passkey_missing'});
+    await expect(member.getByRole('heading',{name:'Confirm your identity',exact:true})).toBeVisible();
+    await expect(member.getByText('No passkeys registered yet',{exact:false})).toBeVisible();
+    await expect(member.getByRole('button',{name:/confirm with a passkey|waiting for passkey/i})).toHaveCount(0);
+    await expect(member.getByRole('alert')).toHaveCount(0);
+    await member.getByLabel('Current password',{exact:true}).fill(projectPassword);
+    await member.getByRole('button',{name:'Confirm password',exact:true}).click();
+    await expect(member.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
 
     await signIn(remote,admin,email,oldPassword);
     await page.reload();

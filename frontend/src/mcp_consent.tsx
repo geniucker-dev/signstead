@@ -11,7 +11,7 @@ import {
   PasswordField,
   Topbar,
 } from './shared';
-import { hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { hasPasskeySupport, isPasskeyPreferred, PasskeyLogin, useConditionalPasskeyLogin } from './passkeys';
 import { usePendingAuthorization, type PendingAuthorizationPreload } from './pending-authorization';
 import type { ApplicationScope } from './applications';
 
@@ -89,6 +89,13 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
     void projectName.then(name => { if (current) setProject(name); }).catch(() => {});
     return () => { current = false; };
   }, [projectName]);
+
+  const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
+  const [conditionalError, setConditionalError] = useState<unknown>();
+  const conditional = useConditionalPasskeyLogin({
+    base: projectApi, enabled: Boolean(request && !failed && request.status === 'login' && !blocked),
+    canSubmit: pending.canSubmit, done: refresh, onError: error => setConditionalError(() => error),
+  });
 
   async function act(action: () => Promise<void>) {
     if (!pending.canSubmit()) return;
@@ -183,6 +190,10 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                     {t('signInToReviewThisConnectionRequest')}
                   </Callout>
                   <PasskeyLogin
+                    preferred={passkeyPreferred}
+                    beforeAssert={conditional.abort}
+                    error={conditionalError}
+                    onClearError={() => setConditionalError(undefined)}
                     base={projectApi}
                     disabled={blocked}
                     canSubmit={pending.canSubmit}
@@ -194,10 +205,13 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                     </div>
                   )}
                   <Form
+                    variant={passkeyPreferred ? 'secondary' : 'primary'}
                     fullWidth
                     disabled={blocked}
                     submit={t('signIn')}
                     action={async fields => {
+                      setConditionalError(undefined);
+                      await conditional.abort();
                       if (!pending.canSubmit()) return;
                       await api(projectApi + '/login', fields, { isCurrent: pending.canSubmit });
                       refresh();
@@ -207,7 +221,8 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                       name="email"
                       type="email"
                       label={t('email')}
-                      autocomplete="username"
+                      autocomplete="username webauthn"
+                      onFocus={conditional.rearmOnFocus}
                     />
                     <PasswordField
                       name="password"

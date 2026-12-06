@@ -384,7 +384,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
         </main>
       </div>
       <ProjectAdminDeliveryModal details={details} delivery={delivery} loseDelivery={loseDelivery} />
-      <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+      <StepUpReauthDialog key={reauth.generation} open={reauth.open} hasPasskeys={details.has_passkeys} base={base} sessionId={reauth.sessionId}
         canSubmit={() => reauth.isActive(reauth.generation)}
         onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />
     </>

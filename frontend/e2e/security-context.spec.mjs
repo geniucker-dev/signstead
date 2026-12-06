@@ -25,11 +25,12 @@ async function signIn(page,origin,recipient,password) {
 async function enroll(page,name) {
   const cdp=await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
-  await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
+  const {authenticatorId}=await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
     transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}});
   await page.getByLabel('New passkey name').fill(name);
   await page.getByRole('button',{name:'Add passkey',exact:true}).click();
   await expect(page.getByText(name,{exact:true})).toBeVisible();
+  return {cdp,authenticatorId};
 }
 
 async function accept(operator,target,recipient) {
@@ -60,6 +61,7 @@ test('stale account security forms cannot modify a replacement session or its pa
   otherTab.setDefaultTimeout(12_000);
   await accept(projectAdmin,target,email);
 
+  let authenticator;
   for(const [origin,base,security,table] of [
     [primary,projectApi,'/account/security','project_sessions'],
     [admin,consoleApi,'/console/security','console_sessions'],
@@ -85,7 +87,7 @@ test('stale account security forms cannot modify a replacement session or its pa
 
     await target.goto(pageUrl);
     if (origin===primary) {
-      await enroll(target,keyName);
+      authenticator=await enroll(target,keyName);
     } else {
       await target.getByLabel('New passkey name').fill(keyName);
       await target.getByRole('button',{name:'Add passkey',exact:true}).click();
@@ -93,9 +95,12 @@ test('stale account security forms cannot modify a replacement session or its pa
     }
     const old=await context();
     sql(`UPDATE ${table} SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${old.current_session_id}'`);
+    const {cdp,authenticatorId}=authenticator;
+    const setPresence=enabled=>cdp.send('WebAuthn.setAutomaticPresenceSimulation',{authenticatorId,enabled});
+    await setPresence(false);
     await target.getByRole('button',{name:'Rename',exact:true}).click();
     await rename();
-    await expect(target.getByRole('heading',{name:'Confirm your identity',exact:true})).toBeVisible();
+    await expect(target.getByRole('button',{name:/waiting for.*passkey/i})).toBeVisible();
     await swap();
     const replacement=proof(await ok(otherTab,base+'/passkeys'));
     expect(replacement.current_session_id).not.toBe(old.current_session_id);
@@ -109,6 +114,7 @@ test('stale account security forms cannot modify a replacement session or its pa
     await confirm();
     await expect(target.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
     expect(timestamp()).not.toBe(before);
+    await setPresence(true);
 
     await target.reload();
     await expect(target.getByText(keyName,{exact:true})).toBeVisible();

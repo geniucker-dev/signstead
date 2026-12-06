@@ -4,14 +4,14 @@ import { useReviewedDelivery, type DeliveryAttempt, type DeliverySession } from 
 import type { DomainProject, DomainRecord } from './console_domains';
 import type { ClientType } from './applications';
 import { I18nProvider, preloadInitialLocale, useI18n } from './i18n/context';
-import { hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { hasPasskeySupport, isPasskeyPreferred, PasskeyLogin, useConditionalPasskeyLogin } from './passkeys';
 import {
   api, ApiError, Callout, CopyValueField, EmptyState, Field, Form, Icon, init,
   PasswordField, ReauthCancelledError, shouldRefreshAfterWrite, StatusBadge, Topbar, useLinkToken, useStepUpReauth, type WithReauth,
 } from './shared';
 
 type Project = DomainProject & { active_admin_count: number; needs_admin_bootstrap: boolean };
-type Listing = DeliverySession & { projects: Project[]; hosts: string[] };
+type Listing = DeliverySession & { projects: Project[]; hosts: string[]; has_passkeys?: boolean };
 type ProjectAdmin = { id: string; email: string; disabled: boolean };
 type AdminInvite = { id: string; email: string; role: 'admin'; expires_at: string; purpose: 'bootstrap' | 'emergency' };
 type AdminLink = { url: string; email?: string; expires_at?: string; recovery?: boolean; revoke_passkeys?: boolean };
@@ -390,6 +390,13 @@ function Console() {
   }
 
   const consoleHome = claimPage ? '/console' : entry;
+  const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
+  const [conditionalError, setConditionalError] = useState<unknown>();
+  const completeLogin = () => location.assign(consoleHome);
+  const conditional = useConditionalPasskeyLogin({
+    base, enabled: ready && !listing && !claimPage, done: completeLogin,
+    onError: error => setConditionalError(() => error),
+  });
 
   return <>
     <Topbar auth={!listing} homeHref="/console" email={listing?.email} onToggleMobileMenu={listing ? () => setMenuOpen(!menuOpen) : undefined}
@@ -423,7 +430,9 @@ function Console() {
 
             {!claimPage && (
               <>
-                <PasskeyLogin base={base} done={() => location.assign(consoleHome)} />
+                <PasskeyLogin base={base} done={completeLogin} preferred={passkeyPreferred}
+                  beforeAssert={conditional.abort} error={conditionalError}
+                  onClearError={() => setConditionalError(undefined)} />
                 {hasPasskeySupport() && (
                   <div className="or-divider">
                     <span>{t('orSignInWithPassword')}</span>
@@ -433,6 +442,7 @@ function Console() {
             )}
 
             <Form
+              variant={!claimPage && passkeyPreferred ? 'secondary' : 'primary'}
               fullWidth
               submit={
                 claimPage
@@ -450,6 +460,8 @@ function Console() {
                     token: claimToken,
                   });
                 } else {
+                  setConditionalError(undefined);
+                  await conditional.abort();
                   await api(base + '/login', fields);
                 }
                 location.assign(consoleHome);
@@ -459,7 +471,8 @@ function Console() {
                 name="email"
                 type="email"
                 label={claimPage ? t('administratorEmail') : t('email')}
-                autocomplete="username"
+                autocomplete={claimPage ? 'username' : 'username webauthn'}
+                onFocus={claimPage ? undefined : conditional.rearmOnFocus}
                 placeholder="admin@example.org"
               />
               <PasswordField
@@ -509,7 +522,7 @@ function Console() {
         {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
         {page === 'administrators' && <Suspense fallback={<Loading />}><Administrators session={listing} beginDelivery={beginDelivery} withReauth={withReauth} /></Suspense>}
         {page === 'events' && <><h1>{t('instanceEvents')}</h1><Suspense fallback={<Loading />}><AuditPanel path={base + '/audit'} /></Suspense></>}
-        {page === 'security' && <Suspense fallback={<Loading />}><AccountSecurity base={base} /></Suspense>}
+        {page === 'security' && <Suspense fallback={<Loading />}><AccountSecurity base={base} onPasskeysChange={has_passkeys => setListing(current => current ? { ...current, has_passkeys } : current)} /></Suspense>}
         {page === 'projects' && !selected && <>
           <header className="page-header">
             <div className="page-header-copy"><h1>{t('projects')}</h1></div>
@@ -739,7 +752,7 @@ function Console() {
     </ReviewedDelivery>}
     </Suspense>
     <Suspense fallback={null}>
-    {reauth.open && <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+    {reauth.open && <StepUpReauthDialog key={reauth.generation} open={reauth.open} hasPasskeys={listing?.has_passkeys} base={base} sessionId={reauth.sessionId}
       canSubmit={() => reauth.isActive(reauth.generation)}
       onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />}
     </Suspense>

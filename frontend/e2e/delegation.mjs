@@ -34,35 +34,53 @@ async function stepUp(page,ageRecords,method,shot) {
   await projectNavigation(page).getByRole('button',{name:'Applications',exact:true}).click();
   await button(page.locator('.page-header, .empty-state'),'Add application').click();
   const editor=dialog(page,'Add application');
-  const name=method==='passkey'?'Research Library':'Northstar Library';
+  const name={passkey:'Research Library',password:'Northstar Library',retry:'Archive Library'}[method];
+  if (method==='retry') await page.evaluate(()=>{
+    const get=navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get=options=>{
+      navigator.credentials.get=get;
+      window.stepUpDismissed=true;
+      return Promise.reject(new DOMException('Dismissed','NotAllowedError'));
+    };
+  });
   await editor.getByLabel('Application name',{exact:true}).fill(name);
   await editor.getByLabel('Redirect URI 1',{exact:true}).fill(rp+'/auth/'+method+'/callback');
   await editor.getByLabel('Launch URL (optional)',{exact:true}).fill(rp+'/auth/login');
   const refused=page.waitForResponse(response=>response.url()===secondary+projectAdminApi+'/applications' &&
     response.request().method()==='POST' && !response.ok());
-  await button(editor,'Add application').click();
-  expect(await (await refused).json()).toMatchObject({error:'recent_login_required'});
-  const reauth=dialog(page,'Confirm your identity');
-  await expect(reauth).toBeVisible();
-  if (method==='password') await page.keyboard.press('Escape');
-  else await button(reauth,'Cancel').click();
-  await expect(reauth).toHaveCount(0);
-  await expect(editor).toBeVisible();
-  await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
-  await expect(editor.getByLabel('Redirect URI 1',{exact:true})).toHaveValue(rp+'/auth/'+method+'/callback');
-  await expect(editor.getByLabel('Launch URL (optional)',{exact:true})).toHaveValue(rp+'/auth/login');
-  await expect(editor.getByRole('alert')).toHaveCount(0);
-  await button(editor,'Add application').click();
-  await expect(reauth).toBeVisible();
-  if (shot && method==='password') await shot(page,'project-step-up');
   const confirmed=page.waitForResponse(response=>response.url().startsWith(secondary+'/api/project/') &&
     (response.url().endsWith('/reauthenticate') || response.url().endsWith('/passkeys/assert/finish')) &&
     response.request().method()==='POST');
+  await button(editor,'Add application').click();
+  expect(await (await refused).json()).toMatchObject({error:'recent_login_required'});
+  const reauth=dialog(page,'Confirm your identity');
   if (method==='password') {
+    await expect(reauth.getByRole('button',{name:/waiting for.*passkey/i})).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(reauth).toHaveCount(0);
+    await expect(editor.getByLabel('Application name',{exact:true})).toHaveValue(name);
+    await expect(editor.getByLabel('Redirect URI 1',{exact:true})).toHaveValue(rp+'/auth/'+method+'/callback');
+    await expect(editor.getByLabel('Launch URL (optional)',{exact:true})).toHaveValue(rp+'/auth/login');
+    await expect(editor.getByRole('alert')).toHaveCount(0);
+  }
+  if (method==='password') {
+    await button(editor,'Add application').click();
+    await expect(reauth.getByRole('button',{name:/waiting for.*passkey/i})).toBeVisible();
+    await shot?.(page,'project-step-up');
+    if (process.env.SIGNSTEAD_PASSKEY_SHOTS) {
+      await page.screenshot({path:process.env.SIGNSTEAD_PASSKEY_SHOTS+'/passkey-step-up.png',animations:'disabled'});
+    }
     await reauth.getByLabel('Current password',{exact:true}).fill(projectPassword);
     await button(reauth,'Confirm password').click();
-  } else {
-    await button(reauth,'Confirm with a passkey').click();
+  } else if (method==='retry') {
+    await expect.poll(()=>page.evaluate(()=>window.stepUpDismissed)).toBe(true);
+    await expect(reauth.getByRole('alert')).toHaveCount(0);
+    const retry=button(reauth,'Confirm with a passkey');
+    await expect(retry).toBeEnabled();
+    if (process.env.SIGNSTEAD_PASSKEY_SHOTS) {
+      await page.screenshot({path:process.env.SIGNSTEAD_PASSKEY_SHOTS+'/passkey-step-up-retry.png',animations:'disabled'});
+    }
+    await retry.click();
   }
   expect((await confirmed).ok()).toBe(true);
   await expect(reauth).toHaveCount(0);
@@ -191,7 +209,7 @@ export async function exerciseDelegation({operator,browser,operatorEmail,console
     await owner.getByRole('link',{name:'Account security',exact:true}).click();
     const cdp=await owner.context().newCDPSession(owner);
     await cdp.send('WebAuthn.enable');
-    await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{
+    const {authenticatorId}=await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{
       protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,
       hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true,
     }});
@@ -199,8 +217,12 @@ export async function exerciseDelegation({operator,browser,operatorEmail,console
     await button(owner,'Add passkey').click();
     await expect(owner.getByText('Northstar security key',{exact:true})).toBeVisible();
     await owner.goto(secondary+'/admin');
+    await cdp.send('WebAuthn.setAutomaticPresenceSimulation',{authenticatorId,enabled:false});
     await stepUp(owner,ageRecords,'password',shot);
+    await cdp.send('WebAuthn.setAutomaticPresenceSimulation',{authenticatorId,enabled:true});
     await stepUp(owner,ageRecords,'passkey');
+    await stepUp(owner,ageRecords,'retry');
+    await owner.addInitScript(()=>{ PublicKeyCredential.isConditionalMediationAvailable=async()=>false; });
     await owner.locator('.language-menu-trigger').click();
     await shot?.(owner,'project-language-menu');
     await owner.keyboard.press('Escape');
@@ -235,13 +257,27 @@ export async function exerciseDelegation({operator,browser,operatorEmail,console
     await expect(owner).toHaveURL(secondary+'/account');
     await expect(owner.getByRole('link',{name:'Manage project',exact:true})).toHaveCount(0);
 
+    await instanceNavigation(operator).getByRole('button',{name:'Account security',exact:true}).click();
+    const consoleDevice=await operator.context().newCDPSession(operator);
+    await consoleDevice.send('WebAuthn.enable');
+    await consoleDevice.send('WebAuthn.addVirtualAuthenticator',{options:{
+      protocol:'ctap2',transport:'internal',hasResidentKey:true,
+      hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true,
+    }});
+    await operator.getByLabel('New passkey name',{exact:true}).fill('Console security key');
+    await button(operator,'Add passkey').click();
+    await expect(operator.getByText('Console security key',{exact:true})).toBeVisible();
+    const {current_session_id:consoleSession}=await checkedRequest(operator,instanceProjects);
+    ageRecords("UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='"+consoleSession+"'");
     await instanceNavigation(operator).getByRole('button',{name:'Administrators',exact:true}).click();
     await expect(operator.getByRole('heading',{name:'Administrators',exact:true})).toBeVisible();
     await expect(operator.getByText(firstAdmin,{exact:true})).toHaveCount(0);
     await expect(operator.getByText(extraAdmin,{exact:true})).toHaveCount(0);
     await expect(operator.getByRole('checkbox')).toHaveCount(0);
     await operator.getByLabel('Administrator email',{exact:true}).fill(instancePeer);
+    const consoleConfirmed=operator.waitForResponse(response=>response.url().endsWith('/passkeys/assert/finish') && response.status()===204);
     await button(operator,'Generate invitation links').click();
+    await consoleConfirmed;
     const instanceInvite=dialog(operator,'Administrator invitation');
     const peerLink=await instanceInvite.getByLabel('Invitation link',{exact:true}).inputValue();
     await button(instanceInvite,'Done').click();

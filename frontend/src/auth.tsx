@@ -5,7 +5,7 @@ import type { Account } from './account_portal';
 import type { Consent } from './mcp_consent';
 import type { Security } from './account_security';
 import { ConsentTrust } from './consent-trust';
-import { hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { clearPasskeyPreferred, hasPasskeySupport, isPasskeyPreferred, PasskeyLogin, useConditionalPasskeyLogin } from './passkeys';
 import { preloadPendingAuthorization, usePendingAuthorization } from './pending-authorization';
 import {
   api,
@@ -142,6 +142,16 @@ function Auth() {
   const projectName = authorization?.project || project;
   const failed = Boolean(problem) || pending.failed;
   const denied = authorization?.status === 'denied';
+
+  const loginView = !account && ready && !invite && !recovery && !failed &&
+    (!authorization || authorization.status === 'login');
+  const websiteTransaction = authorizationPath ? transaction ?? undefined : undefined;
+  const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
+  const [conditionalError, setConditionalError] = useState<unknown>();
+  const conditional = useConditionalPasskeyLogin({
+    base, enabled: loginView && !pending.blocked, canSubmit: pending.canSubmit,
+    websiteTransaction, done: complete, onError: error => setConditionalError(() => error),
+  });
 
   if (account) return <Suspense fallback={<Loading />}>
     <AccountPortal project={project} initialAccount={initialAccount} initialSecurity={initialSecurity} />
@@ -331,6 +341,7 @@ function Auth() {
                     throw new ApiError(400, 'password_mismatch');
                   }
                   await api(base + '/recover/finish', { token, password: fields.password });
+                  if (revokedPasskeys) clearPasskeyPreferred();
                   location.assign('/account');
                 }}
               >
@@ -352,18 +363,18 @@ function Auth() {
           )}
 
           {/* ---------- MEMBER SIGN-IN (STANDALONE OR OIDC LOGIN) ---------- */}
-          {ready &&
-            !invite &&
-            !recovery &&
-            !failed &&
-            (!authorization || authorization.status === 'login') && (
+          {loginView && (
               <>
                 <PasskeyLogin
+                  preferred={passkeyPreferred}
+                  beforeAssert={conditional.abort}
+                  error={conditionalError}
+                  onClearError={() => setConditionalError(undefined)}
                   base={base}
                   disabled={pending.blocked}
                   canSubmit={pending.canSubmit}
                   done={complete}
-                  websiteTransaction={authorizationPath ? (transaction ?? undefined) : undefined}
+                  websiteTransaction={websiteTransaction}
                 />
                 {hasPasskeySupport() && (
                   <div className="or-divider">
@@ -371,10 +382,13 @@ function Auth() {
                   </div>
                 )}
                 <Form
+                  variant={passkeyPreferred ? 'secondary' : 'primary'}
                   fullWidth
                   disabled={pending.blocked}
                   submit={t('signIn')}
                   action={async fields => {
+                    setConditionalError(undefined);
+                    await conditional.abort();
                     if (!pending.canSubmit()) return;
                     const result = await api<{ review?: string; location?: string } | undefined>(
                       base + '/login',
@@ -388,7 +402,8 @@ function Auth() {
                     name="email"
                     type="email"
                     label={t('email')}
-                    autocomplete="username"
+                    autocomplete="username webauthn"
+                    onFocus={conditional.rearmOnFocus}
                     placeholder="alex@example.org"
                   />
                   <PasswordField

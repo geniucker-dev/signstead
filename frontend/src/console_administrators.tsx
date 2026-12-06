@@ -2,7 +2,7 @@ import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState } from 'react';
 import { ReviewedDelivery } from './console_delivery';
 import type { DeliveryAttempt, DeliverySession } from './delivery_state';
-import { ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { clearPasskeyPreferred, ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
 import {
   api, ApiError, Callout, CopyValueField, Field, Form, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,
 } from './shared';
@@ -138,13 +138,17 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
   const [revokePasskeys, setRevokePasskeys] = useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState<string>();
   const [account, setAccount] = useState<string>();
+  const [hasPasskeys, setHasPasskeys] = useState(false);
+  const showPasskey = hasPasskeys && hasPasskeySupport();
   const [confirmed, setConfirmed] = useState(false);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
 
   async function loadAccount() {
     try {
-      setAccount((await api<{ email: string }>(base + '/projects')).email);
+      const listing = await api<{ email: string; has_passkeys?: boolean }>(base + '/projects');
+      setAccount(listing.email);
+      setHasPasskeys(Boolean(listing.has_passkeys));
     } catch (err) {
       if (!(err instanceof ApiError) || err.status !== 401) throw err;
       setAccount(undefined);
@@ -269,6 +273,7 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                   token,
                   password: fields.password,
                 });
+                if (recovery && revokePasskeys) clearPasskeyPreferred();
                 location.assign('/console');
               }}
             >
@@ -342,7 +347,12 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                   <Callout tone="info">
                     {t('youAreSignedInAsAccountConfirmYourIdentityTo', { account })}
                   </Callout>
+                  {showPasskey && <>
+                    <ConfirmPasskey base={base} variant="primary" fullWidth done={() => setConfirmed(true)} />
+                    <div className="or-divider"><span>{t('orConfirmWithPassword')}</span></div>
+                  </>}
                   <Form
+                    variant={showPasskey ? 'secondary' : 'primary'}
                     fullWidth
                     submit={t('confirmPassword')}
                     action={fields =>
@@ -358,7 +368,6 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                       autoComplete="current-password"
                     />
                   </Form>
-                  <ConfirmPasskey base={base} fullWidth done={() => setConfirmed(true)} />
                 </>
               )}
               <Form

@@ -149,6 +149,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
 async function exerciseKek({page,projectAdmin,browserMember,project,path,account,website,resource,issue,otherKeys,fixtureHeaders}) {
   expect(cli(['kek-status'])).toMatchObject({version:1,revision:0,registered_versions:[1]});
   await browserMember.goto(primary+'/account/security');
+  await browserMember.addInitScript(()=>{ PublicKeyCredential.isConditionalMediationAvailable=async()=>false; });
   const cdp=await browserMember.context().newCDPSession(browserMember);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',

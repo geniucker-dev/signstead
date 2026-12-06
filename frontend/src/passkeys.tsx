@@ -1,11 +1,13 @@
 import { useI18n } from './i18n/context';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   api,
   ApiError,
+  Callout,
   Field,
   Form,
   Icon,
+  raceAbort,
 } from './shared';
 
 export type Challenge<T> = { id: string; publicKey: T };
@@ -13,7 +15,7 @@ export type SessionContext = { account_id: string; current_session_id: string };
 
 export function hasPasskeySupport() {
   return (
-    window.isSecureContext &&
+    typeof window !== 'undefined' && window.isSecureContext &&
     typeof PublicKeyCredential !== 'undefined' &&
     typeof PublicKeyCredential.prototype.toJSON === 'function' &&
     typeof PublicKeyCredential.parseCreationOptionsFromJSON === 'function' &&
@@ -21,11 +23,53 @@ export function hasPasskeySupport() {
   );
 }
 
-export async function credential(action: () => Promise<Credential | null>) {
+export class PasskeyAbortedError extends Error {
+  constructor() {
+    super('passkey_aborted');
+    this.name = 'PasskeyAbortedError';
+  }
+}
+
+const PASSKEY_PREFERENCE_KEY = 'signstead.passkey_preferred';
+
+export function isPasskeyPreferred(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(PASSKEY_PREFERENCE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markPasskeyPreferred(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(PASSKEY_PREFERENCE_KEY, '1');
+  } catch {}
+}
+
+export function clearPasskeyPreferred(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(PASSKEY_PREFERENCE_KEY);
+  } catch {}
+}
+
+export async function hasConditionalPasskeySupport(): Promise<boolean> {
+  return hasPasskeySupport() &&
+    typeof PublicKeyCredential.isConditionalMediationAvailable === 'function' &&
+    await PublicKeyCredential.isConditionalMediationAvailable();
+}
+
+function checkAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new PasskeyAbortedError();
+}
+
+export async function credential(action: () => Promise<Credential | null>, signal?: AbortSignal) {
+  checkAborted(signal);
   try {
     const result = await action();
+    checkAborted(signal);
     if (result instanceof PublicKeyCredential) return result.toJSON();
   } catch (error) {
+    checkAborted(signal);
     if (!(error instanceof DOMException)) throw error;
     if (error.name === 'InvalidStateError') throw new ApiError(400, 'passkey_duplicate');
   }
@@ -41,6 +85,11 @@ export async function assertKey(
     before,
     websiteTransaction,
     canSubmit,
+    signal,
+    mediation,
+    refreshCsrf,
+    onStartStatus,
+    onCredentialObtained,
   }: {
     email?: string;
     reauthenticate?: boolean;
@@ -48,22 +97,165 @@ export async function assertKey(
     before?: () => Promise<unknown>;
     websiteTransaction?: string;
     canSubmit?: () => boolean;
+    signal?: AbortSignal;
+    mediation?: CredentialMediationRequirement;
+    refreshCsrf?: boolean;
+    onStartStatus?: (status: number) => void;
+    onCredentialObtained?: () => void;
   } = {},
 ) {
-  const request = await api<Challenge<PublicKeyCredentialRequestOptionsJSON>>(
-    base + '/passkeys/assert/start',
-    { email, reauthenticate, ...context },
-    canSubmit ? { isCurrent: canSubmit } : undefined,
-  );
-  await before?.();
-  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(request.publicKey);
-  const assertion = await credential(() => navigator.credentials.get({ publicKey }));
-  return api<{ review: string } | undefined>(base + '/passkeys/assert/finish', {
-    id: request.id,
-    credential: assertion,
-    ...context,
-    website_transaction: websiteTransaction,
-  }, reauthenticate ? { ...(canSubmit ? { isCurrent: canSubmit } : {}), expectedStatus: 204 } : undefined);
+  const options = { isCurrent: canSubmit, signal, refreshCsrf };
+  try {
+    checkAborted(signal);
+    const request = await api<Challenge<PublicKeyCredentialRequestOptionsJSON>>(
+      base + '/passkeys/assert/start',
+      { email, reauthenticate, ...context },
+      { ...options, onStatus: onStartStatus },
+    );
+    checkAborted(signal);
+    await before?.();
+    checkAborted(signal);
+    const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(request.publicKey);
+    const assertion = await credential(() => navigator.credentials.get({
+      publicKey,
+      ...(mediation ? { mediation } : {}),
+      ...(signal ? { signal } : {}),
+    }), signal);
+    checkAborted(signal);
+    onCredentialObtained?.();
+    checkAborted(signal);
+    const result = await api<{ review: string } | undefined>(base + '/passkeys/assert/finish', {
+      id: request.id,
+      credential: assertion,
+      ...context,
+      website_transaction: websiteTransaction,
+    }, { ...options, expectedStatus: reauthenticate ? 204 : undefined });
+    markPasskeyPreferred();
+    return result;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') checkAborted(signal);
+    throw error;
+  }
+}
+
+export const CONDITIONAL_CEREMONY_TTL_MS = 285_000;
+
+type LoginCallbacks = {
+  canSubmit?: () => boolean;
+  done: (result?: { review: string }) => void | Promise<void>;
+  onError?: (error: unknown) => void;
+  ttlMs?: number;
+};
+
+export function startConditionalPasskeyLogin(
+  base: string,
+  websiteTransaction: string | undefined,
+  callbacks: () => LoginCallbacks,
+  rateLimit?: { isLimited: () => boolean; markLimited: () => void },
+) {
+  let phase: 'waiting_visible' | 'active' | 'expired' | 'rate_limited' | 'aborted' | 'finished' = 'waiting_visible';
+  let controller: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending = Promise.resolve();
+  const arm = () => {
+    if (rateLimit?.isLimited() || document.hidden || (phase !== 'waiting_visible' && phase !== 'expired')) return;
+    document.removeEventListener('visibilitychange', arm);
+    phase = 'active';
+    const attempt = new AbortController();
+    const { signal } = attempt;
+    controller = attempt;
+    const previous = pending;
+    pending = Promise.resolve().then(async () => {
+      await previous;
+      if (signal.aborted) return;
+      let obtained = false;
+      try {
+        if (!await raceAbort(hasConditionalPasskeySupport(), signal) || signal.aborted) return;
+        timer = setTimeout(() => {
+          phase = 'expired';
+          attempt.abort();
+        }, callbacks().ttlMs ?? CONDITIONAL_CEREMONY_TTL_MS);
+        const result = await assertKey(base, {
+          websiteTransaction,
+          canSubmit: () => callbacks().canSubmit?.() !== false,
+          signal,
+          mediation: 'conditional',
+          refreshCsrf: false,
+          onStartStatus: status => {
+            if (status === 429) {
+              phase = 'rate_limited';
+              rateLimit?.markLimited();
+            }
+          },
+          onCredentialObtained: () => {
+            obtained = true;
+            clearTimeout(timer);
+          },
+        });
+        if (!signal.aborted && callbacks().canSubmit?.() !== false) await callbacks().done(result);
+      } catch (error) {
+        if (!obtained && error instanceof ApiError && error.status === 429) {
+          phase = 'rate_limited';
+          rateLimit?.markLimited();
+          return;
+        }
+        if (signal.aborted || error instanceof PasskeyAbortedError || (error instanceof DOMException && error.name === 'AbortError')) return;
+        if (obtained) callbacks().onError?.(error);
+      } finally {
+        clearTimeout(timer);
+        if (phase === 'active' && controller === attempt) phase = 'finished';
+      }
+    });
+  };
+  const abort = async () => {
+    phase = 'aborted';
+    document.removeEventListener('visibilitychange', arm);
+    clearTimeout(timer);
+    controller?.abort();
+    await pending.catch(() => {});
+  };
+  document.addEventListener('visibilitychange', arm);
+  arm();
+  return { abort, rearmOnFocus: arm };
+}
+
+export function createConditionalPasskeyLogin(callbacks: () => LoginCallbacks) {
+  let rateLimitedView: string | null = null;
+  let controls: ReturnType<typeof startConditionalPasskeyLogin> | null = null;
+
+  const sync = (base: string, enabled: boolean, websiteTransaction?: string) => {
+    if (!enabled) return () => {};
+    const viewKey = base + '\0' + (websiteTransaction ?? '');
+    const login = startConditionalPasskeyLogin(base, websiteTransaction, callbacks, {
+      isLimited: () => rateLimitedView === viewKey,
+      markLimited: () => { rateLimitedView = viewKey; },
+    });
+    controls = login;
+    return () => {
+      if (controls === login) controls = null;
+      void login.abort();
+    };
+  };
+
+  return {
+    sync,
+    abort: () => controls?.abort() ?? Promise.resolve(),
+    rearmOnFocus: () => controls?.rearmOnFocus(),
+  };
+}
+
+export function useConditionalPasskeyLogin({
+  base, enabled, websiteTransaction, ...loginCallbacks
+}: LoginCallbacks & {
+  base: string;
+  enabled: boolean;
+  websiteTransaction?: string;
+}) {
+  const callbacks = useRef(loginCallbacks);
+  callbacks.current = loginCallbacks;
+  const [login] = useState(() => createConditionalPasskeyLogin(() => callbacks.current));
+  useEffect(() => login.sync(base, enabled, websiteTransaction), [login, base, enabled, websiteTransaction]);
+  return login;
 }
 
 export function PasskeyLogin({
@@ -73,6 +265,10 @@ export function PasskeyLogin({
   disabled = false,
   canSubmit,
   websiteTransaction,
+  preferred = false,
+  beforeAssert,
+  error,
+  onClearError,
 }: {
   base: string;
 
@@ -80,8 +276,12 @@ export function PasskeyLogin({
   disabled?: boolean;
   canSubmit?: () => boolean;
   websiteTransaction?: string;
+  preferred?: boolean;
+  beforeAssert?: () => void | Promise<void>;
+  error?: unknown;
+  onClearError?: () => void;
 }) {
-  const { t } = useI18n();
+  const { formatError, t } = useI18n();
 
   const [withEmail, setWithEmail] = useState(false);
 
@@ -89,13 +289,16 @@ export function PasskeyLogin({
 
   return (
     <div className="btn-stack">
+      {Boolean(error) && <Callout tone="danger" role="alert">{formatError(error)}</Callout>}
       <Form
-        variant="secondary"
+        variant={preferred ? 'primary' : 'secondary'}
         fullWidth
         submitIcon="passkey"
         disabled={disabled}
         submit={t('signInWithAPasskey')}
         action={async () => {
+          onClearError?.();
+          await beforeAssert?.();
           if (canSubmit && !canSubmit()) return;
           await done(await assertKey(base, { websiteTransaction, canSubmit }));
         }}
@@ -124,6 +327,8 @@ export function PasskeyLogin({
             disabled={disabled}
             submit={t('continueWithPasskey')}
             action={async fields => {
+              onClearError?.();
+              await beforeAssert?.();
               if (canSubmit && !canSubmit()) return;
               await done(
                 await assertKey(base, {
@@ -156,6 +361,7 @@ export function ConfirmPasskey({
   done,
   fullWidth = false,
   size = 'md',
+  variant = 'secondary',
 }: {
   base: string;
   sessionId?: string;
@@ -164,12 +370,13 @@ export function ConfirmPasskey({
   done: () => void | Promise<void>;
   fullWidth?: boolean;
   size?: 'md' | 'sm';
+  variant?: 'primary' | 'secondary';
 }) {
   const { t } = useI18n();
   if (!hasPasskeySupport()) return null;
   return (
     <Form
-      variant="secondary"
+      variant={variant}
       size={size}
       fullWidth={fullWidth}
       submitIcon="passkey"

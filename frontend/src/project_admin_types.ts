@@ -12,6 +12,7 @@ export type Group = { id: string; name: string; member_ids: string[] };
 export type GroupGrant = { client_id: string; group_id: string };
 export type AccessSource = Grant & { group_id: string | null };
 export type Details = DeliverySession & {
+  has_passkeys?: boolean;
   current_account_id: string;
   applications: Application[];
   resources: Resource[];

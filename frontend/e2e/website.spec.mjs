@@ -470,8 +470,9 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   }
   const tabs = await browser.newContext();
   const contextRead = '/api/project/authorization';
-  async function openPending(state, prompt, delay=false, unfocused=false) {
+  async function openPending(state, prompt, delay=false, unfocused=false, prepareTab) {
     const tab = await tabs.newPage();
+    await prepareTab?.(tab);
     const held = delay ? await holdAuthorizationRead(tab,contextRead) : undefined;
     if (unfocused) await mountWithoutFocus(tab,'/login');
     let reads=0;
@@ -511,15 +512,32 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
     expect((await tokenExchange(primary,first,result.get('code'),verifier)).status).toBe(200);
   }
 
-  const forced = await openPending('fresh-tab','login');
+  let backgrounding = false;
+  const preBlurPosts = [];
+  const blockedPosts = [];
+  const assertionStart = '/api/project/passkeys/assert/start';
+  let rateLimitedStart;
+  const forced = await openPending('fresh-tab','login',false,false,async tab => {
+    await tab.addInitScript(() => {
+      PublicKeyCredential.isConditionalMediationAvailable = async () => true;
+    });
+    await tab.route(url=>url.pathname===assertionStart, route=>route.fulfill({
+      status:429,json:{error:'try_again_later'},
+    }));
+    rateLimitedStart = tab.waitForResponse(response=>new URL(response.url()).pathname===assertionStart && response.status()===429);
+    tab.on('request', request => {
+      if (request.method()==='POST') (backgrounding ? blockedPosts : preBlurPosts).push(new URL(request.url()).pathname);
+    });
+  });
   const forcedTab = forced.tab;
   const oldForm = forcedTab.getByRole('button',{name:'Sign in',exact:true});
-  let writes = 0;
-  forcedTab.on('request', request => {if (request.method()==='POST') writes++;});
+  expect(await (await rateLimitedStart).json()).toEqual({error:'try_again_later'});
   await forcedTab.getByLabel('Email',{exact:true}).fill(email);
   await forcedTab.getByLabel('Password',{exact:true}).fill(memberPassword);
   const focusRead = await holdAuthorizationRead(forcedTab,contextRead);
+  backgrounding = true;
   await backgroundAuthorization(forcedTab,secondTab);
+  expect(preBlurPosts).toEqual([assertionStart]);
   const beforeVisible=forced.reads();
   await restoreVisibilityWithoutFocus(forcedTab);
   await expect(oldForm).toBeDisabled();
@@ -532,11 +550,13 @@ test('claim, activate two projects, invite, assign, sign in and preserve RP data
   await focusRead.release({status:503,json:{error:'server_error'}});
   await expect(forcedTab.getByRole('button',{name:'Retry sign-in check'})).toBeVisible();
   await expect(oldForm).toBeDisabled();
-  expect(writes).toBe(0);
+  expect(blockedPosts).toEqual([]);
   await expect(forcedTab.getByLabel('Password',{exact:true})).toHaveValue(memberPassword);
   await forcedTab.getByRole('button',{name:'Retry sign-in check'}).click();
   await expect(oldForm).toBeEnabled();
   await expect(forcedTab.getByRole('button',{name:'Continue to application'})).toHaveCount(0);
+  await forcedTab.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  expect(blockedPosts.filter(path=>path===assertionStart)).toEqual([]);
   await oldForm.click();
   await expect(forcedTab).toHaveURL(url=>url.origin+url.pathname===callback);
   expect((await tokenExchange(primary,first,new URL(forcedTab.url()).searchParams.get('code'),forced.verifier)).status).toBe(200);

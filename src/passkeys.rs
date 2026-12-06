@@ -175,6 +175,23 @@ impl Scope {
     }
 }
 
+pub(crate) async fn has_keys(
+    tx: &mut Tx<'_>,
+    project: Option<Uuid>,
+    rp: &str,
+    user: Uuid,
+) -> Result<bool> {
+    let scope = project.unwrap_or_else(Uuid::nil);
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3)",
+    )
+    .bind(scope)
+    .bind(rp)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn keys(tx: &mut Tx<'_>, scope: Uuid, rp: &str, user: Uuid) -> Result<Vec<Vec<u8>>> {
     Ok(sqlx::query_scalar(
         "SELECT credential_id FROM passkeys WHERE scope=$1 AND rp=$2 AND user_id=$3 ORDER BY id",

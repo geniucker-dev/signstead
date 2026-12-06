@@ -179,6 +179,7 @@ test('batch invitations and member offboarding preserve account identity and iso
     await accept(other,await oneInvite(projectB,b,alice));
     const alternate=(await checked(other,'/api/project/account')).id;
     expect(alternate).not.toBe(identity);
+    await member.addInitScript(()=>{ PublicKeyCredential.isConditionalMediationAvailable=async()=>false; });
     const cdp=await member.context().newCDPSession(member);
     await cdp.send('WebAuthn.enable');
     await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',

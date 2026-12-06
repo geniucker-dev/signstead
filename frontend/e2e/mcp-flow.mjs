@@ -398,9 +398,19 @@ const offlineConsent='Allow this client to use the listed permissions after I le
 const bothScopes='sample.read sample.summary';
 
 async function signInForConsent(page,email) {
+  await foregroundAuthorization(page);
   await page.getByLabel('Email',{exact:true}).fill(email);
   await page.getByLabel('Password',{exact:true}).fill('member recovered password for passkey test again');
-  await page.getByRole('button',{name:'Sign in',exact:true}).click();
+  let response;
+  // The full workflow repeatedly signs in the same member across isolated browser contexts.
+  await expect.poll(async()=>{
+    const signedIn=page.waitForResponse(response=>response.url()===primary+'/api/project/login' &&
+      response.request().method()==='POST',{timeout:10_000});
+    await page.getByRole('button',{name:'Sign in',exact:true}).click();
+    response=await signedIn;
+    return response.status();
+  },{intervals:[5_000],timeout:65_000}).not.toBe(429);
+  expect(response.ok(), 'Password sign-in returned HTTP '+response.status()).toBe(true);
 }
 
 async function approveOffline(page,client,operations=scope) {

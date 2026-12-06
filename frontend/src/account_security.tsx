@@ -1,6 +1,6 @@
 import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState } from 'react';
-import { assertKey, credential, hasPasskeySupport, type Challenge, type SessionContext } from './passkeys';
+import { assertKey, clearPasskeyPreferred, credential, hasPasskeySupport, markPasskeyPreferred, PasskeyAbortedError, type Challenge, type SessionContext } from './passkeys';
 import { api, ApiError, Callout, Field, Form, Icon, PasswordField, StatusBadge } from './shared';
 
 type Key = { id: string; name: string };
@@ -33,28 +33,36 @@ async function addKey(base: string, name: string, context: SessionContext) {
     credential: registration,
     ...context,
   });
+  markPasskeyPreferred();
 }
 
 export type InitialSecurity = { snapshot: Security } | { error: unknown };
 
-export default function AccountSecurity({ base, initial }: { base: string; initial?: InitialSecurity }) {
+export default function AccountSecurity({ base, initial, onPasskeysChange }: {
+  base: string; initial?: InitialSecurity; onPasskeysChange?: (hasPasskeys: boolean) => void;
+}) {
   const { formatDateTime, formatError, t } = useI18n();
 
   const initialSnapshot = initial && 'snapshot' in initial ? initial.snapshot : undefined;
   const [snapshot, setSnapshot] = useState(initialSnapshot);
   const [error, setError] = useState(initial && 'error' in initial ? initial.error : undefined);
   const [confirm, setConfirm] = useState(false);
+  const [autoConfirm, setAutoConfirm] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<unknown>();
+  const attempt = useRef<{ controller: AbortController; pending: Promise<void> } | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [version, setVersion] = useState(0);
   const [keyAction, setKeyAction] = useState<{ id: string; kind: 'rename' | 'remove' } | null>(null);
   const current = useRef(initialSnapshot);
   const generation = useRef(0);
-  const read = () => api<Security>(base + '/passkeys');
+  const read = (signal?: AbortSignal) => api<Security>(base + '/passkeys', undefined, { signal });
   const signInPath = base === '/api/console' ? '/console' : '/login';
 
   function publish(value: Security) {
     current.current = value;
     setSnapshot(value);
+    onPasskeysChange?.(value.keys.length > 0);
   }
 
   useEffect(() => {
@@ -78,15 +86,15 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
     };
   }, [base, initial]);
 
-  async function act(action: (before: () => Promise<Security>) => Promise<void>, signOut = false) {
+  async function act(action: (before: () => Promise<Security>) => Promise<void>, signOut = false, signal?: AbortSignal) {
     const initial = current.current;
-    if (!initial) return false;
+    if (!initial || signal?.aborted) return false;
     const started = ++generation.current;
     let checked: Security | undefined;
     const check = async () => {
-      const value = await read();
+      const value = await read(signal);
       const change = contextChange(initial, value);
-      if (generation.current !== started || change) {
+      if (signal?.aborted || generation.current !== started || change) {
         checked = value;
         throw new ApiError(409, change ?? 'security_session_changed');
       }
@@ -99,40 +107,48 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
         return true;
       }
       const value = await check();
+      if (signal?.aborted) return false;
       publish(value);
       setError(undefined);
       return true;
     } catch (err) {
-      if (generation.current !== started) return false;
+      if (signal?.aborted || generation.current !== started) return false;
       if (err instanceof ApiError && err.message === 'authentication_required') {
         location.replace(signInPath);
         return false;
       }
       if (err instanceof ApiError && err.message === 'recent_login_required') {
+        setAutoConfirm(true);
         setConfirm(true);
         setConfirmed(false);
         return false;
       }
       if (err instanceof ApiError && [409, 400].includes(err.status) && err.message !== 'passkey_cancelled') {
-        const value = checked ?? await read();
-        if (generation.current !== started) return false;
+        const value = checked ?? await read(signal);
+        if (signal?.aborted || generation.current !== started) return false;
         const change = contextChange(initial, value);
         if (change) {
           generation.current++;
           publish(value);
+          setAutoConfirm(false);
           setConfirm(true);
           setConfirmed(false);
           setVersion(v => v + 1);
           setError(new ApiError(409, change));
           return false;
         }
+        if (err.message === 'passkey_missing') {
+          publish(value);
+          if (value.keys.length === 0) clearPasskeyPreferred();
+        }
       }
       throw err;
     }
   }
 
-  async function confirmIdentity(action: (before: () => Promise<Security>) => Promise<void>) {
-    if (await act(action)) {
+  async function confirmIdentity(action: (before: () => Promise<Security>) => Promise<void>, signal?: AbortSignal) {
+    if (await act(action, false, signal)) {
+      setAutoConfirm(false);
       setConfirm(false);
       setConfirmed(true);
     }
@@ -146,6 +162,59 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
   const sessionId = snapshot && currentSession(snapshot);
   const context =
     snapshot && sessionId ? { account_id: snapshot.account.id, current_session_id: sessionId } : undefined;
+  const hasPasskeys = Boolean(snapshot?.keys.length) && hasPasskeySupport();
+  const accountId = context?.account_id;
+
+  async function abortPasskey() {
+    const previous = attempt.current;
+    previous?.controller.abort();
+    await previous?.pending;
+  }
+
+  function confirmWithPasskey(auto: boolean) {
+    if (!context) return;
+    const previous = attempt.current;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const pending = Promise.resolve().then(async () => {
+      await previous?.pending;
+      if (signal.aborted) return;
+      setPasskeyBusy(true);
+      setPasskeyError(undefined);
+      let obtained = false;
+      try {
+        await confirmIdentity(async before => {
+          await assertKey(base, {
+            reauthenticate: true, context, before, signal,
+            onCredentialObtained: () => { obtained = true; },
+          });
+        }, signal);
+      } catch (error) {
+        if (signal.aborted || error instanceof PasskeyAbortedError) return;
+        if (auto && !obtained && error instanceof ApiError &&
+          (error.message === 'passkey_cancelled' || error.message === 'passkey_missing' || error.status === 429)) return;
+        setPasskeyError(error);
+      } finally {
+        if (attempt.current?.controller === controller) setPasskeyBusy(false);
+      }
+    });
+    attempt.current = { controller, pending };
+  }
+
+  useEffect(() => {
+    setPasskeyError(undefined);
+  }, [base, accountId, sessionId, confirm, autoConfirm]);
+
+  useEffect(() => {
+    setPasskeyBusy(false);
+    if (confirm && autoConfirm && hasPasskeys) confirmWithPasskey(true);
+    return () => {
+      attempt.current?.controller.abort();
+      attempt.current = null;
+    };
+  }, [base, accountId, sessionId, confirm, autoConfirm, hasPasskeys]);
+
   const consoleAccount = base === '/api/console';
 
   return (
@@ -186,22 +255,33 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
                 <div className="card-header-copy">
                   <h2>{t('confirmYourIdentity2')}</h2>
                   <p className="card-description">
-                    {t('thisSecurityChangeRequiresARecentLoginConfirmWithYour')}
+                    {t(hasPasskeys ? 'thisSecurityChangeRequiresARecentLoginConfirmWithYour' : 'securityChangePasswordOnlyDescription')}
                   </p>
                 </div>
               </div>
-              <div className="card-body">
+              <div className="card-body form-stack">
+                {Boolean(passkeyError) && <Callout tone="danger" role="alert">{formatError(passkeyError)}</Callout>}
+                {hasPasskeys && (
+                  <>
+                    <button type="button" className="btn btn-primary" disabled={passkeyBusy}
+                      onClick={() => confirmWithPasskey(false)}>
+                      {passkeyBusy ? <span className="spinner" aria-hidden="true" /> : <Icon name="passkey" size={16} />}
+                      {t(passkeyBusy ? 'waitingForPasskey' : 'confirmWithAPasskey')}
+                    </button>
+                    <div className="or-divider"><span>{t('orConfirmWithPassword')}</span></div>
+                  </>
+                )}
                 <Form
-                  variant="primary"
+                  variant={hasPasskeys ? 'secondary' : 'primary'}
                   submit={t('confirmPassword')}
-                  action={fields =>
-                    confirmIdentity(() =>
-                      api(base + '/reauthenticate', {
-                        password: fields['security-password'],
-                        ...context,
-                      }),
-                    )
-                  }
+                  action={async fields => {
+                    setPasskeyError(undefined);
+                    await abortPasskey();
+                    await confirmIdentity(() => api(base + '/reauthenticate', {
+                      password: fields['security-password'],
+                      ...context,
+                    }));
+                  }}
                 >
                   <PasswordField
                     name="security-password"
@@ -209,23 +289,6 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
                     autoComplete="current-password"
                   />
                 </Form>
-                {Boolean(snapshot.keys.length) && hasPasskeySupport() && (
-                  <>
-                    <div className="or-divider">
-                      <span>{t('orConfirmWithPasskey')}</span>
-                    </div>
-                    <Form
-                      variant="secondary"
-                      submitIcon="passkey"
-                      submit={t('confirmWithAPasskey')}
-                      action={() =>
-                        confirmIdentity(async before => {
-                          await assertKey(base, { reauthenticate: true, context, before });
-                        })
-                      }
-                    />
-                  </>
-                )}
               </div>
             </section>
           )}
@@ -383,6 +446,7 @@ export default function AccountSecurity({ base, initial }: { base: string; initi
                                   }),
                                 )
                               ) {
+                                if (current.current?.keys.length === 0) clearPasskeyPreferred();
                                 setConfirmed(false);
                                 setKeyAction(null);
                               }

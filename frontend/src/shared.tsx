@@ -15,7 +15,10 @@ type RequestOptions = {
   expectedStatus?: number;
   isCurrent?: () => boolean;
   method?: 'PATCH' | 'DELETE';
+  onStatus?: (status: number) => void;
   returnRepresentation?: boolean;
+  signal?: AbortSignal;
+  refreshCsrf?: boolean;
 };
 
 export async function api<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T> {
@@ -23,18 +26,41 @@ export async function api<T>(path: string, body?: unknown, options?: RequestOpti
   return send<T>(path, serialized, true, options);
 }
 
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function send<T>(path: string, body: string | undefined, refresh: boolean, options?: RequestOptions): Promise<T> {
   if (options?.isCurrent?.() === false) throw new ApiError(409, 'security_session_changed');
   const isConsole = path.startsWith('/api/console/');
   const isProject = path.startsWith('/api/project/');
   const csrfPath = isConsole ? '/api/console/csrf' : '/api/project/csrf';
+  const waiterCheck = () => !options?.signal?.aborted && (options?.isCurrent?.() ?? true);
   if (body !== undefined && (isConsole || isProject)) {
     if (csrfRequests.has(csrfPath) || !csrfTokens.has(csrfPath)) {
-      await init(csrfPath, options?.isCurrent);
+      if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      await raceAbort(init(csrfPath, waiterCheck), options?.signal);
     }
   }
   if (options?.isCurrent?.() === false) throw new ApiError(409, 'security_session_changed');
-  const response = await fetch(path, body === undefined ? {} : {
+  if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const response = await fetch(path, body === undefined ? { signal: options?.signal } : {
+    signal: options?.signal,
     method: options?.method ?? 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -44,12 +70,14 @@ async function send<T>(path: string, body: string | undefined, refresh: boolean,
     },
     body,
   });
+  options?.onStatus?.(response.status);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';
     if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
-    if (body !== undefined && refresh && code === 'csrf_expired' && (isConsole || isProject)) {
-      await init(csrfPath, options?.isCurrent);
+    if (body !== undefined && refresh && options?.refreshCsrf !== false && code === 'csrf_expired' && (isConsole || isProject)) {
+      if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      await raceAbort(init(csrfPath, waiterCheck), options?.signal);
       if (options?.isCurrent?.() === false) throw new ApiError(response.status, code);
       if (
         path === '/api/console/login' ||
@@ -680,6 +708,7 @@ export function Field({
   initial,
   value,
   onChange,
+  onFocus,
   required = true,
   placeholder,
   help,
@@ -698,6 +727,7 @@ export function Field({
   initial?: string;
   value?: string;
   onChange?: (value: string) => void;
+  onFocus?: () => void;
   required?: boolean;
   placeholder?: string;
   help?: string;
@@ -725,6 +755,7 @@ export function Field({
         defaultValue={initial}
         value={value}
         onChange={onChange && (event => onChange(event.target.value))}
+        onFocus={onFocus}
         placeholder={placeholder}
         readOnly={readOnly}
         aria-describedby={help ? `${fieldId}-help` : undefined}

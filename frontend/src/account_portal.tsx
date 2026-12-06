@@ -15,6 +15,7 @@ const AccountSecurity = lazy(() => import('./account_security'));
 
 type Profile = { display_name: string | null; username: string | null; revision: string };
 export type Account = {
+  has_passkeys?: boolean;
   id: string;
   email: string;
   role: 'member' | 'admin';
@@ -394,7 +395,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
           </>
         )}
         {!securityPage && reauth.open &&
-          <StepUpReauthDialog key={reauth.generation} open={reauth.open} base={base} sessionId={reauth.sessionId}
+          <StepUpReauthDialog key={reauth.generation} open={reauth.open} hasPasskeys={member?.has_passkeys} base={base} sessionId={reauth.sessionId}
             canSubmit={() => reauth.isActive(reauth.generation)}
             onDone={() => reauth.complete(reauth.generation)} onCancel={() => reauth.cancel(reauth.generation)} />}
       </main>

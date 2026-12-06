@@ -153,6 +153,7 @@ async fn workspace(
     Extension(project): Extension<Project>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
+    let rp = project.host.as_deref().ok_or_else(Error::missing)?;
     let (mut tx, actor) = read(&app, &headers, &project).await?;
     let id = project.id;
     let project: Value = sqlx::query_scalar(
@@ -207,9 +208,10 @@ async fn workspace(
     .await?;
     let resources = mcp["resources"].take();
     let invites = member_management::invitations(&mut tx, id).await?;
+    let has_passkeys = crate::passkeys::has_keys(&mut tx, Some(id), rp, actor.user).await?;
     tx.commit().await?;
     Ok(Json(json!({
-        "current_account_id":actor.user,"email":actor.email,"current_session_id":actor.id,
+        "current_account_id":actor.user,"has_passkeys":has_passkeys,"email":actor.email,"current_session_id":actor.id,
         "project":project,"members":members,"invites":invites,"grants":grants,
         "groups":groups,"group_grants":group_grants,"access":access,
         "applications":applications,"resources":resources,

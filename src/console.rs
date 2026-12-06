@@ -292,7 +292,7 @@ pub(crate) async fn locked_project(tx: &mut Tx<'_>, id: Uuid) -> Result<Project>
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let mut tx = app.0.db.begin().await?;
-    let (_, email, session) = actor_session(&mut tx, &headers, false).await?;
+    let (user, email, session) = actor_session(&mut tx, &headers, false).await?;
     let projects: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT (to_jsonb(p) - 'probe') || jsonb_build_object('active_admin_count', n.count,
             'needs_admin_bootstrap', p.state='active' AND n.count=0)
@@ -301,11 +301,12 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>>
     ))
     .fetch_all(&mut *tx)
     .await?;
+    let has_passkeys = crate::passkeys::has_keys(&mut tx, None, &app.0.admin, user).await?;
     tx.commit().await?;
     let mut hosts: Vec<_> = app.0.reserved.iter().collect();
     hosts.sort();
     Ok(Json(
-        json!({"projects":projects,"hosts":hosts,"email":email,"current_session_id":session}),
+        json!({"projects":projects,"has_passkeys":has_passkeys,"hosts":hosts,"email":email,"current_session_id":session}),
     ))
 }
 
