@@ -27,13 +27,13 @@ For an externally owned domain, set `SIGNSTEAD_DOMAIN_DNS` in `.env` to the `IP:
 
 ## Pause, resume, or retire a project
 
-Pause the project from its overview to block sign-in immediately. Signstead revokes the project’s sessions, pending invitations, authorization codes, opaque access tokens, and MCP connections, including refresh tokens. Previously issued signed OIDC ID tokens and JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance. Websites control any local sessions they have already established.
+Pause the project from its overview to block sign-in immediately. Signstead revokes the project’s sessions, pending invitations, authorization codes, opaque access tokens, MCP connections (including refresh tokens), and active personal access tokens. Opaque personal access tokens stop working immediately, and revoked JWT personal access tokens lose their JWKS keys immediately (subject to resource JWKS caching). Previously issued signed OIDC ID tokens and OAuth JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance. Websites control any local sessions they have already established.
 
 - To resume a self-managed domain, confirm control and HTTPS configuration again in the instance console.
 - To resume a domain verified by its external owner, repeat TXT verification and the HTTPS probe.
 - To close a project permanently, retire it. Its login hostname stays reserved to prevent reassignment.
 
-Resuming uses the same issuer, directory, assignments, and signing keys. Members sign in again and reconnect their MCP clients.
+Resuming uses the same issuer, directory, assignments, and signing keys. Members sign in again, reconnect their MCP clients, and recreate any needed personal access tokens.
 
 ## Administrators and project handoff
 
@@ -59,18 +59,18 @@ For instance console lockout, see [Reset a console administrator](operations.md#
 
 Display name and username (`preferred_username`) are optional. OIDC returns populated profile fields when the relevant scope is granted. An empty display name stays absent from the response.
 
-Disable an account to end its Signstead sessions, cancel pending invites and recovery links, and revoke website authorization credentials and MCP connections. Re-enabling the account restores sign-in and its saved assignments. Websites manage their own local sessions.
+Disable an account to end its Signstead sessions, cancel pending invites and recovery links, and revoke website authorization credentials, MCP connections, and active personal access tokens. Re-enabling the account restores sign-in and its saved assignments. Websites manage their own local sessions.
 
 ## Applications and API resources
 
 | Manage in | What it represents | What you configure |
 | --- | --- | --- |
 | **Applications** | A web app, native or CLI app, or MCP/API client | `client_id`, callbacks, token authentication, website assignments, and the scopes the client can request for each API resource. |
-| **API Resources** | A protected API or MCP endpoint | Resource URI, scope definitions, introspection secret, and the scopes granted to each member or group. |
+| **API Resources** | A protected API or MCP endpoint | Resource URI, scope definitions, access token format (opaque introspection with a KEK-encrypted revealable secret, or signed RS256 `at+jwt` with optional email claim), Dynamic Client Registration (RFC 7591 and dynamic offline access), personal access tokens, and the scopes granted to each member or group. |
 
 For a website, assign the application to members or groups. An enabled application with a Launch URL appears in their portal. For an API, authorize the client for the resource and give its members or groups the scopes they need. The operation must be within both grants.
 
-Disabling or deleting a client revokes its Signstead access across its resources. Disabling or deleting a resource revokes access to that resource. Its clients can still use their other resources. Audit history survives deletion.
+Disabling or deleting a client revokes its Signstead access across its resources. Disabling or deleting a resource revokes active connections and active personal access tokens for that resource (removing JWT personal token keys from JWKS immediately, subject to resource JWKS caching). Its clients can still use their other resources. Audit history survives deletion.
 
 ## Passkeys and account recovery
 
@@ -78,12 +78,12 @@ Disabling or deleting a client revokes its Signstead access across its resources
 
 Open **Account security** from the member portal or instance console. Choose **Add passkey**. Leave the name blank to use a name based on your authenticator or device. You can rename it later. The passkey’s RP ID is the login hostname.
 
-In the same screen, review active sessions and sign them out individually. Ending a project session also invalidates its website codes and access tokens. Changing your password ends all your Signstead sessions, cancels pending password recovery, and disconnects project MCP clients, including offline access. Enrolled passkeys remain usable.
+In the same screen, review active sessions and sign them out individually. Ending a project session also invalidates its website codes and access tokens. Changing your password ends all your Signstead sessions, cancels pending password recovery, disconnects project MCP clients (including offline access), and revokes your active personal access tokens. Enrolled passkeys remain usable.
 
 ### Member account recovery
 
 1. Verify the member’s identity, then select **Recover account** in **Members & invites**. Send the single-use link privately. It expires in 30 minutes.
-2. For a routine reset, keep the member’s passkeys. For a lost or compromised authenticator, select **Revoke existing passkeys and sessions now** before issuing the link.
+2. For a routine reset, keep the member’s passkeys; existing sessions, connected apps, and active personal access tokens are revoked when the member finishes resetting their password. For a lost or compromised authenticator, select **Revoke existing passkeys and sessions now** before issuing the link to revoke sessions, passkeys, connected apps, and active personal access tokens immediately.
 3. Have the member set a new password. If you revoked their passkeys, have them enroll a new one after recovery.
 
 An outstanding recovery link expires immediately if the issuing administrator is disabled or loses the role.

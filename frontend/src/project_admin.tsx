@@ -25,6 +25,22 @@ const base = '/api/project';
 const path = base + '/admin';
 const FOCUS_REFRESH_COOLDOWN_MS = 1_000;
 
+const sectionStorageKey = 'signstead.project_admin.section';
+const sections = new Set<Section>(['overview', 'applications', 'resources', 'members', 'groups', 'audit']);
+
+function readStoredSection(sessionId: string): Section {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(sectionStorageKey) ?? 'null');
+    if (stored?.sessionId === sessionId && sections.has(stored.section)) return stored.section;
+    sessionStorage.removeItem(sectionStorageKey);
+  } catch {}
+  return 'overview';
+}
+
+function clearStoredSection() {
+  try { sessionStorage.removeItem(sectionStorageKey); } catch {}
+}
+
 export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: Promise<Details> }) {
   const { t, formatError, formatPlural } = useI18n();
   const [details, setDetails] = useState<Details>();
@@ -32,6 +48,14 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   const [accessLost, setAccessLost] = useState(false);
   const [section, setSection] = useState<Section>('overview');
   const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) setMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
   const reauth = useStepUpReauth(details?.current_session_id);
   const reauthOpenRef = useRef(reauth.open);
   const pumpRef = useRef<(() => void) | undefined>(undefined);
@@ -91,6 +115,12 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
 
   const project = details?.project;
   const sessionId = details?.current_session_id;
+  useEffect(() => {
+    if (!sessionId) return;
+    try {
+      sessionStorage.setItem(sectionStorageKey, JSON.stringify({ sessionId, section }));
+    } catch {}
+  }, [sessionId, section]);
   const email = details?.email;
   const accountId = details?.current_account_id;
   const { cancel: cancelReauth, withReauth } = reauth;
@@ -131,6 +161,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   const index = useMemo(() => buildWorkspaceIndex(details), [details]);
 
   const loseAccess = useCallback(() => {
+    clearStoredSection();
     workspaceVersion.current++;
     cancelReauth();
     loadedSession.current = undefined;
@@ -150,6 +181,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
         loseAccess();
         return;
       }
+      if (!loadedSession.current) setSection(cardFromHash(location.hash)?.section ?? readStoredSection(result.current_session_id));
       loadedSession.current = result.current_session_id;
       setDetails(result);
       setError(notice);
@@ -157,7 +189,10 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       if (!isCurrent()) return;
       if (err instanceof ApiError && [401, 403].includes(err.status)) {
         if (loadedSession.current) loseAccess();
-        else location.replace(err.status === 401 ? '/login?next=/admin' : '/account');
+        else {
+          clearStoredSection();
+          location.replace(err.status === 401 ? '/login?next=/admin' : '/account');
+        }
       } else setError(err);
     }
   }, [loseAccess]);

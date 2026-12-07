@@ -165,21 +165,46 @@ function RedirectEditor({ entries, onChange, native, existing }: {
   );
 }
 
-function ScopeEditor({ entries, onChange }: {
+type ScopeIssue = 'invalid' | 'reserved' | 'duplicate';
+const RESERVED_SCOPES = new Set(['openid', 'profile', 'email', 'offline_access']);
+
+export function scopeIssue(scope: string, entries: readonly ApplicationScope[], index: number): ScopeIssue | undefined {
+  if (!scope) return;
+  if (RESERVED_SCOPES.has(scope)) return 'reserved';
+  if (scope.length > 64 || /[^A-Za-z0-9.:_-]/.test(scope)) return 'invalid';
+  if (entries.findIndex(row => row.scope === scope) !== index) return 'duplicate';
+}
+
+export function validScopes(entries: readonly ApplicationScope[]) {
+  return entries.length >= 1 && entries.length <= 24 && entries.every((row, index) => {
+    const description = row.description.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+    return Boolean(row.scope) && !scopeIssue(row.scope, entries, index) &&
+      description.length > 0 && [...description].length <= 100 && !/\p{Cc}/u.test(description);
+  });
+}
+
+export function ScopeEditor({ entries, onChange }: {
   entries: ApplicationScope[]; onChange: (scopes: ApplicationScope[]) => void
 }) {
   const { t } = useI18n();
+  const errorId = useId();
 
   return (
     <fieldset className="application-fields application-scopes">
       <legend className="field-label">{t('scopes')}</legend>
-      {entries.map((row, index) => (
-        <div className="application-scope-row" key={index}>
+      {entries.map((row, index) => {
+        const issue = scopeIssue(row.scope, entries, index);
+        const issueId = errorId + index;
+        return <div className="application-scope-row" key={index}>
           {(['scope', 'description'] as const).map(key => (
             <label className="field" key={key}>
               <span className="field-label">{key === 'scope' ? t('scope') : t('description')}</span>
               <input className={key === 'scope' ? 'input mono' : 'input'} value={row[key]} required
-                maxLength={key === 'scope' ? 64 : 100}
+                maxLength={key === 'scope' ? 64 : undefined}
+                placeholder={key === 'scope' ? t('scopePlaceholder') : t('scopeDescriptionPlaceholder')}
+                spellCheck={key === 'scope' ? false : undefined}
+                aria-invalid={key === 'scope' && issue ? true : undefined}
+                aria-describedby={key === 'scope' && issue ? issueId : undefined}
                 onChange={event => onChange(entries.map((value, rowIndex) => rowIndex === index ? { ...value, [key]: event.target.value } : value))} />
             </label>
           ))}
@@ -188,8 +213,11 @@ function ScopeEditor({ entries, onChange }: {
             onClick={() => onChange(entries.filter((_, rowIndex) => rowIndex !== index))}>
             <Icon name="x" size={16} />
           </button>
-        </div>
-      ))}
+          {issue && <p className="field-help" role="status" id={issueId} style={{ gridColumn: '1 / -1' }}>
+            {t(issue === 'reserved' ? 'scopeReservedError' : issue === 'duplicate' ? 'scopeDuplicateError' : 'scopeInvalidError')}
+          </p>}
+        </div>;
+      })}
       <div>
         <button type="button" className="btn btn-secondary btn-sm" disabled={entries.length >= 24}
           onClick={() => onChange([...entries, { scope: '', description: '' }])}>
@@ -437,7 +465,7 @@ export function ResourceEditor({ resource, close, save, register }: {
   const offlineHelp = useId();
   return <ModalDialog open wide onClose={close} title={resource ? t('editApiResource') : t('addApiResource')}>
     <div className="form-stack">
-      <Form submit={resource ? t('saveChanges') : t('addApiResource')}
+      <Form submit={resource ? t('saveChanges') : t('addApiResource')} disabled={!validScopes(scopes)}
         extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}
         action={async fields => {
           const body = {
@@ -559,7 +587,7 @@ export function RemoveApplication({ name, resource, connector, close, remove }: 
           extraActions={<button type="button" className="btn btn-secondary" onClick={close}>{t('cancel')}</button>}>
           <label className="check-row">
             <input required type="checkbox" />
-            <span>{t(connector ? 'deleteConnectorConfirm' : 'permanentlyDeleteThisConfigurationAndRevokeItsActiveConnections')}</span>
+            <span>{t(connector ? 'deleteConnectorConfirm' : resource ? 'deleteResourceConfirm' : 'permanentlyDeleteThisConfigurationAndRevokeItsActiveConnections')}</span>
           </label>
         </Form>
       </div>

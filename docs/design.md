@@ -4,14 +4,14 @@
 
 ## 产品定位与隔离边界
 
-Signstead 为自托管网站和原生应用提供 OIDC 登录，为 API 与 MCP 服务签发受权限范围约束的 OAuth 访问令牌。每个项目作为一个独立租户，拥有自己的成员目录、会话、客户端、资源、签名密钥和审计记录。同一邮箱在不同项目中对应不同账号。
+Signstead 为自托管网站和原生应用提供 OIDC 登录，为 API 与 MCP 服务签发受权限范围约束的 OAuth 访问令牌及个人访问令牌。每个项目作为一个独立租户，拥有自己的成员目录、会话、客户端、资源、签名密钥和审计记录。同一邮箱在不同项目中对应不同账号。
 
 | 角色 | 入口 | 职责 |
 | --- | --- | --- |
 | 安装者 | 部署主机与 CLI | 启动服务，用一次性认领链接建立首位实例管理员。 |
 | 实例管理员 | 实例控制台 | 管理控制台账号、项目域名与生命周期，办理项目管理员交接和应急恢复。 |
 | 项目管理员 | 登录域名下的 `/admin` | 用项目账号管理成员、用户组、客户端、API 资源、权限和项目审计。 |
-| 项目成员 | 登录域名下的成员门户 | 管理自己的凭据、会话和授权连接，使用已获准的应用和资源。 |
+| 项目成员 | 登录域名下的成员门户 | 管理自己的凭据、会话、个人访问令牌和授权连接，使用已获准的应用和资源。 |
 
 单个进程在独立的 `admin` 和 `auth` 监听地址上提供控制台与项目服务。控制台和项目各自校验主机、会话类型与访问权限。项目上下文由请求主机的绑定确定。外部应用用 `(issuer, sub)` 作为永久身份键，邮箱、显示名和项目名称均可独立于这个键处理。
 
@@ -43,9 +43,9 @@ PostgreSQL 保存身份、权限、凭据和审计状态。项目内的关联以
 | --- | --- |
 | 实例与目录 | `console_users` 保存独立的控制台账号。`projects` 保存项目状态、域名绑定和验证状态。`project_users` 保存成员和项目角色，`project_groups` 与 `group_members` 保存组关系。 |
 | 浏览器身份与凭据 | 控制台和项目各自保存会话。通行密钥、挑战、邀请及恢复记录带有用途、主体及适用项目。可消费凭据带过期时间和消费或撤销状态。 |
-| 客户端与资源 | `oauth_clients` 保存调用方及其认证方式，`client_redirect_uris` 保存精确回调。`api_resources` 独立保存受保护的端点。客户端与资源之间可有多条绑定，各自设置范围上限。 |
-| 授权与令牌 | 分开保存网站与资源的同意、授权码及访问令牌。资源连接另外保存刷新令牌家族和轮换状态。 |
-| 密钥与事件 | `signing_keys` 保存项目公钥和加密私钥。`audit_events` 保存操作主体、目标、结果和事务关联 ID，供查询与导出。 |
+| 客户端与资源 | `oauth_clients` 保存调用方及其认证方式，`client_redirect_uris` 保存精确回调。`api_resources` 独立保存受保护的端点。手动登记的机密客户端与不透明令牌资源除摘要外，还在 `secret_envelope`（配合 `secret_kek_version`）中保存 KEK 加密的当前密钥，供管理员二次认证后复查。客户端与资源之间可有多条绑定，各自设置范围上限。 |
+| 授权与令牌 | 分开保存网站与资源的同意、授权码及访问令牌。资源连接另外保存刷新令牌家族和轮换状态。`mcp_personal_tokens` 保存成员在单个资源下创建的 7/30/90 天个人访问令牌（不透明令牌摘要，或签发后立即丢弃私钥、仅保留单令牌 RS256 公钥 JWK 的 JWT 个人令牌）。 |
+| 密钥与事件 | `signing_keys` 保存项目公钥和加密私钥；`/oauth/jwks` 同时合并项目签名公钥与当前有效的 JWT 个人访问令牌公钥。`audit_events` 保存操作主体、目标、结果和事务关联 ID，供查询与导出。 |
 
 网站准入要求项目、域名、成员及客户端均已启用，成员拥有直接分配或至少一项用户组分配。若客户端要求资料同意，还须满足该客户端的同意策略。
 
@@ -64,11 +64,11 @@ PostgreSQL 保存身份、权限、凭据和审计状态。项目内的关联以
 | 项目端点 | 职责 |
 | --- | --- |
 | `/.well-known/openid-configuration` | 发布 OIDC 发现信息。 |
-| `/.well-known/oauth-authorization-server` | 发布 OAuth 授权服务器元数据，包括启用资源的范围和可用的动态注册端点。 |
+| `/.well-known/oauth-authorization-server` | 发布 OAuth 授权服务器元数据，包括 `openid`、`profile`、`email` 与启用资源的操作范围（适用时含 `offline_access`），以及可用的动态注册端点。 |
 | `/oauth/register` | 为开启动态注册的资源登记 RFC 7591 客户端，受项目频率和未批准数量限制。 |
 | `/oauth/authorize` | 检查客户端、回调和授权请求，处理登录与同意。 |
 | `/oauth/token` | 兑换单次授权码，或轮换资源刷新令牌。 |
-| `/oauth/jwks` | 发布项目的 RS256 公钥集。 |
+| `/oauth/jwks` | 发布项目的 RS256 签名公钥集，以及当前有效的 JWT 个人访问令牌公钥。 |
 | `/oauth/userinfo` | 接受网站 OIDC 访问令牌，返回获准的成员资料。 |
 | `/oauth/introspect` | 以资源自身凭据认证，查询该资源的访问令牌及实时范围。 |
 | `/oauth/revoke` | 以客户端身份撤销其令牌。 |
@@ -77,7 +77,7 @@ PostgreSQL 保存身份、权限、凭据和审计状态。项目内的关联以
 
 网站登录使用受众为客户端的 RS256 ID Token，以及仅用于 UserInfo 的不透明访问令牌。资源授权可以签发不透明访问令牌或 RS256 JWT，受众为精确的资源 URI。JWT 最多有效 5 分钟，按资源配置及成员同意可附带邮箱。ID Token 和资源 JWT 签发时都推进签名密钥的 `last_token_expires`，轮换时旧公钥继续通过 JWKS 发布直至保留期结束。New API rc.52 的无 PKCE 例外仅在专门登记的机密客户端显式启用时生效。请求一旦带有 PKCE challenge，换码仍须提供正确的 verifier。[New API 接入](integrations.zh-CN.md#new-api-rc52)
 
-MCP 服务在资源侧发布 RFC 9728 元数据。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 RFC 8707 的 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时，Signstead 可推断授权目标。令牌端点可从授权码或刷新令牌推断资源。同时启用 OIDC 登录的混合客户端必须在授权时提供 `resource`，才能进入资源授权流程。资源端通过 RFC 7662 自省实时校验不透明令牌的状态与范围，或使用 JWKS 验证 JWT 签名及其声明。两种方式都由资源自行判断对象权限。[MCP 与受保护的 API](integrations.zh-CN.md#mcp-与受保护的-api)
+MCP 服务在资源侧发布 RFC 9728 元数据。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 RFC 8707 的 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时，Signstead 可推断授权目标。令牌端点可从授权码或刷新令牌推断资源。同时启用 OIDC 登录的混合客户端必须在授权时提供 `resource`，才能进入资源授权流程。为兼容部分 MCP 连接器，客户端可在申请至少一项资源操作范围的同时附带 `openid`（及可选的 `profile`、`email` 和 `nonce`），同意后 `/oauth/token` 会额外返回以客户端 ID 为受众的 `id_token`，而资源 `access_token` 仍只携带获准的操作范围。对于仅支持静态 Bearer 请求头的宿主或脚本，资源开启个人访问令牌后，成员可签发限定范围的个人令牌：不透明资源通过 `/oauth/introspect` 实时校验，签名 JWT 资源则为每个令牌生成独立的一次性 RS256 密钥并将公钥发布到 `/oauth/jwks`。资源端通过 RFC 7662 自省实时校验不透明令牌的状态与范围，或使用 JWKS 验证 JWT 签名及其声明。两种方式都由资源自行判断对象权限。[MCP 与受保护的 API](integrations.zh-CN.md#mcp-与受保护的-api)
 
 动态注册的客户端在成员同意连接后才会出现在项目管理界面。后台清理和新注册请求会检查未获同意的客户端，删除创建满一小时且没有进行中授权请求的记录。运行态恢复撤销也会删除未获同意的动态客户端。
 
@@ -86,9 +86,10 @@ MCP 服务在资源侧发布 RFC 9728 元数据。MCP 客户端必须在 `/oauth
 HTTP 服务采用 Axum，数据访问采用 SQLx。一个 Rust 二进制提供服务和运维 CLI。PostgreSQL 承担持久化和事务，生产运行不依赖 Redis。启动时自动应用待执行的数据库迁移。内部 `/healthz` 检查进程，`/readyz` 检查数据库和必要密钥。
 
 - **密码与凭据。** 密码使用带盐的 Argon2id。会话令牌、授权码和不透明访问令牌在库中以摘要保存。通行密钥校验精确 HTTPS Origin、RP ID、一次性挑战和用户验证。
+- **邮箱辅助通行密钥的枚举防护与权衡。** 可发现凭据（含浏览器条件式自动填充）是默认低摩擦路径。当用户改走“输入邮箱后使用通行密钥”（`purpose == EMAIL`）回退路径时，`/passkeys/assert/start` 会用 KEK 保护的 `passkey_decoy_key`、RP ID、归一化邮箱与槽位序号计算确定性 HMAC-SHA256 诱饵 ID，将无论账号是否存在、已登记几枚密钥的 `allowCredentials` 统一填充到固定长度 8（`MAX_KEYS`）并排序返回。这使 `allowCredentials` 始终保持固定 8 个条目以隐藏列表条数，并在真实凭据 ID 与诱饵同为 32 字节时掩盖邮箱是否存在及已登记密钥数量。受限于 WebAuthn `allowCredentials` 必须原样携带认证器生成的凭据 ID，签发非 32 字节凭据 ID 的认证器仍会在列表中暴露条目字节长度差异；此外，部分按顺序逐条探测或限制 `allowList` 长度的硬件安全密钥也需要处理固定 8 条候选凭据。
 - **会话与管理写入。** 会话 Cookie 使用 `__Host-` 前缀，并设置 `Secure`、`HttpOnly`、`SameSite=Lax` 和 `Path=/`。浏览器会话写请求校验 CSRF token 和精确 Origin。敏感操作要求在最近 10 分钟内用密码或通行密钥确认身份。
-- **签名与密钥。** 每个项目使用独立的 RS256 密钥。签名私钥用版本化 KEK 加密。先发布新公钥，再等待 JWKS 缓存期后切换签名，旧公钥保留至旧令牌过期和时钟偏差窗口结束。KEK 只读挂载，原始字节离线保存。
+- **签名与密钥。** 每个项目使用独立的 RS256 密钥。项目签名私钥、通行密钥诱饵密钥（`passkey_decoy_envelope`）、待验证的 DNS TXT 挑战（`domain_txt_envelope`），以及手动登记的机密客户端和不透明 API 资源当前存储的密钥（`secret_envelope`）均使用版本化 KEK 加密。轮换项目签名密钥时，先发布新公钥，等待 JWKS 缓存期后切换签名，旧公钥保留至旧 ID Token 及资源 JWT 过期加时钟偏差窗口结束。KEK 只读挂载，原始字节离线保存。
 
 Caddy 按主机名将控制台和项目请求分别转发至宿主机的回环端口。数据库留在 Compose 内网，运维端点不开放到公网。使用 Cloudflare 代理时选择 `Full (strict)`，逐个核对边缘证书、回源 Host 和 SNI，以及匹配的有效源站证书。[Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https) · [Cloudflare Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/)
 
-加密备份与其口令、匹配版本的 KEK 及部署配置分开保管。隔离恢复时，先导入并撤销备份中的运行态凭据，再核对域名、成员权限和长效凭据变更。通过原主机名验证登录与授权后才接回公网流量。[备份与隔离恢复](operations.zh-CN.md#备份与隔离恢复)
+加密备份与其口令、匹配版本的 KEK 及部署配置分开保管。隔离恢复时，先导入并运行 `recovery revoke-runtime` 撤销备份中的会话、协议令牌、全部有效的个人访问令牌及未获同意的动态注册客户端，再核对域名、成员权限和长效凭据变更。通过原主机名验证登录与授权后才接回公网流量。[备份与隔离恢复](operations.zh-CN.md#备份与隔离恢复)

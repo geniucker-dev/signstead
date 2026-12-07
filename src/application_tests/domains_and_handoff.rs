@@ -32,6 +32,7 @@ async fn project_session(browser: &Browser, response: Response) -> Browser {
 }
 
 pub(super) async fn claim_upgraded_console_invites(
+    db: &PgPool,
     instance: &Browser,
     delegate_invite: &str,
     new_admin_invite: &str,
@@ -89,6 +90,80 @@ pub(super) async fn claim_upgraded_console_invites(
     )
     .await;
     assert_eq!(listing["email"], NEW_INSTANCE_ADMIN);
+    let existing_invite = post_json(
+        instance,
+        "/api/console/administrators/invite",
+        json!({"email":NEW_INSTANCE_ADMIN}),
+        StatusCode::OK,
+    )
+    .await;
+    let mut replacement = Browser {
+        session: String::new(),
+        ..anonymous.clone()
+    };
+    let login = replacement
+        .json(
+            Method::POST,
+            "/api/console/login",
+            json!({"email":NEW_INSTANCE_ADMIN,"password":ADMIN_PASSWORD}),
+            "",
+        )
+        .await;
+    status(&login, StatusCode::NO_CONTENT);
+    let login_session = login.headers()["x-signstead-session-id"].to_str().unwrap();
+    replacement.session = session_cookie(&login);
+    let replacement_listing = json(
+        replacement.get("/api/console/projects", "").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replacement_listing["current_session_id"], login_session);
+    let replacement_id = Uuid::parse_str(login_session).unwrap();
+    sqlx::query(
+        "UPDATE console_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes'
+         WHERE id=$1",
+    )
+    .bind(replacement_id)
+    .execute(db)
+    .await
+    .unwrap();
+    let invite_token = link_proof(&existing_invite);
+    assert_eq!(
+        post_json(
+            &replacement,
+            accept,
+            json!({"token":invite_token,"current_session_id":listing["current_session_id"]}),
+            StatusCode::CONFLICT,
+        )
+        .await["error"],
+        "security_session_changed"
+    );
+    assert_eq!(
+        post_json(
+            &replacement,
+            accept,
+            json!({"token":invite_token,"current_session_id":login_session}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await["error"],
+        "recent_login_required"
+    );
+    sqlx::query("UPDATE console_sessions SET authenticated_at=clock_timestamp() WHERE id=$1")
+        .bind(replacement_id)
+        .execute(db)
+        .await
+        .unwrap();
+    status(
+        &replacement
+            .json(
+                Method::POST,
+                accept,
+                json!({"token":invite_token,"current_session_id":login_session}),
+                "",
+            )
+            .await,
+        StatusCode::NO_CONTENT,
+    );
     anonymous.delivery_session =
         Some(Uuid::parse_str(listing["current_session_id"].as_str().unwrap()).unwrap());
     anonymous

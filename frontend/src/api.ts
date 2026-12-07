@@ -8,6 +8,7 @@ type RequestOptions = {
   expectedStatus?: number;
   isCurrent?: () => boolean;
   method?: 'PATCH' | 'DELETE';
+  onHeaders?: (headers: Headers) => void;
   onStatus?: (status: number) => void;
   returnRepresentation?: boolean;
   signal?: AbortSignal;
@@ -64,6 +65,7 @@ async function send<T>(path: string, body: string | undefined, refresh: boolean,
     body,
   });
   options?.onStatus?.(response.status);
+  options?.onHeaders?.(response.headers);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const code = error.error ?? 'server_error';

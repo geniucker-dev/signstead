@@ -51,7 +51,7 @@ Use the operator CLI with the service’s database and read-only KEK configurati
    signstead key rotate PROJECT_UUID activate NEW_KID
    ```
 
-3. Retire the old key after the retention deadline reported by `key status`. The deadline covers the expiry of the last old ID token plus 60 seconds of clock skew.
+3. Retire the old key after the retention deadline reported by `key status`. The deadline covers the expiry of the last old ID token or signed JWT resource access token plus 60 seconds of clock skew. JWT personal access tokens use independent per-token single-use keys and are not affected by project signing key rotation.
 
    ```sh
    signstead key rotate PROJECT_UUID retire OLD_KID
@@ -179,7 +179,7 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 
    The helper checks that the archive is readable before creating the database. If the import fails, its transaction rolls back and the new database remains. Keep ingress closed and check the result if commit status is uncertain. Use a new database name to start over.
 
-   `recovery revoke-runtime` clears database-wide sessions, passkey ceremonies, OIDC and MCP requests, consents, codes and tokens, and outstanding claim and recovery proofs. It revokes pending invitations while preserving their history. The command invalidates pending TXT and HTTPS proofs on draft or paused projects, and temporary draft reservations are released. Active bindings and frozen paused domains, issuers, and verification methods are preserved.
+   `recovery revoke-runtime` clears database-wide sessions, passkey ceremonies, OIDC and MCP requests, consents, codes and tokens, and outstanding claim and recovery proofs. It also revokes all active personal access tokens (invalidating opaque personal tokens and removing JWT personal token public keys from `/oauth/jwks`) and deletes unapproved dynamically registered clients. It revokes pending invitations while preserving their history. The command invalidates pending TXT and HTTPS proofs on draft or paused projects, and temporary draft reservations are released. Active bindings and frozen paused domains, issuers, and verification methods are preserved.
 
    Retry the revocation alone if it fails or its result is uncertain. Keep all Signstead processes stopped. Changes produce an instance audit event. A repeat on the cleared database reports `"changed":false`.
 
@@ -200,7 +200,7 @@ mv -- "$BACKUP_FILE.partial" "$BACKUP_FILE"
 
 2. From another terminal, run `curl --fail http://127.0.0.1:18082/readyz`. Use private HTTPS routes with the original hostnames to check issuers, JWKS, console and member sign-in, OIDC, and MCP.
 3. Reconcile post-backup changes to roles, memberships, permissions, disabled accounts, passwords, passkeys, and long-lived credentials. Lock or reset anything you cannot verify. Check current domain control, later binding or retirement decisions, DNS, certificates, and proxy routes.
-4. Restart TXT and HTTPS verification where needed. Verify recipients before reissuing invitations or recovery links. Coordinate website sessions and business API keys with each relying party before reopening public ingress. Members need to authorize their MCP connections again. Previously issued signed OIDC ID tokens and JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance.
+4. Restart TXT and HTTPS verification where needed. Verify recipients before reissuing invitations or recovery links. Coordinate website sessions and business API keys with each relying party before reopening public ingress. Members need to authorize their MCP connections again and recreate any needed personal access tokens (revoked JWT personal token keys are removed from JWKS immediately, subject to resource JWKS caching). Previously issued signed OIDC ID tokens and OAuth JWT resource access tokens can still pass cryptographic verification at relying parties and resources until their `exp`, up to five minutes after issuance.
 
 ## Audit events and retention
 

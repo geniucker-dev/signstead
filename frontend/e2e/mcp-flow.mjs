@@ -729,7 +729,7 @@ async function exerciseOffline({owner,operator,browser,email,region,ageRecords,p
     await member.getByRole('checkbox',{name:'Revoke existing passkeys and sessions now',exact:true}).check();
     await member.getByRole('button',{name:'Create recovery link',exact:true}).click();
     const recovery=owner.getByRole('dialog');
-    await expect(recovery.getByText('Existing passkeys and sessions were revoked immediately.',{exact:true})).toBeVisible();
+    await expect(recovery.getByText('Existing passkeys, sessions, connected apps, and personal access tokens were revoked immediately.',{exact:true})).toBeVisible();
     await recovery.getByRole('button',{name:'Done',exact:true}).click();
     expect(await refresh(first)).toMatchObject({status:400,body:{error:'invalid_grant'}});
     expect((await call(first)).status).toBe(401);

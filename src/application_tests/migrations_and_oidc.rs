@@ -783,7 +783,7 @@ async fn upgrade_and_application_protocol() {
     instance.delivery_session =
         Some(Uuid::parse_str(listing["current_session_id"].as_str().unwrap()).unwrap());
     let issuer =
-        claim_upgraded_console_invites(&instance, &delegate_invite, &new_admin_invite).await;
+        claim_upgraded_console_invites(&db, &instance, &delegate_invite, &new_admin_invite).await;
     let manager = handoff_and_authority(
         &db,
         &app,

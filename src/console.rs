@@ -180,17 +180,25 @@ pub(crate) async fn issue_session(
 ) -> Result<Response> {
     clear_session(&mut tx, headers).await?;
     let value = token();
-    sqlx::query("INSERT INTO console_sessions (digest,user_id) VALUES ($1,$2)")
-        .bind(digest(&value))
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let session_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO console_sessions (digest,user_id) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(digest(&value))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok((
-        [(
-            header::SET_COOKIE,
-            security::set_cookie(COOKIE, &value, 604800),
-        )],
+        [
+            (
+                header::SET_COOKIE,
+                security::set_cookie(COOKIE, &value, 604800),
+            ),
+            (
+                header::HeaderName::from_static("x-signstead-session-id"),
+                session_id.to_string(),
+            ),
+        ],
         StatusCode::NO_CONTENT,
     )
         .into_response())

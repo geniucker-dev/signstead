@@ -326,8 +326,28 @@ export function CreatePersonalTokenForm({ resource, email, onClose, createToken 
   </Form>;
 }
 
+function asciiSlug(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function decodeSegment(segment: string) {
+  try { return decodeURIComponent(segment); } catch { return ''; }
+}
+
+export function personalTokenMcpSlug(resourceName: string, resourceUri: string) {
+  const fromName = asciiSlug(resourceName);
+  if (fromName) return fromName;
+  try {
+    const url = new URL(resourceUri);
+    const segment = url.pathname.split('/').filter(Boolean).at(-1);
+    return [asciiSlug(url.hostname), segment ? asciiSlug(decodeSegment(segment)) : ''].filter(Boolean).join('-') || 'mcp';
+  } catch {
+    return 'mcp';
+  }
+}
+
 export function personalTokenMcpConfig(issued: TokenDelivery) {
-  const slug = issued.resource_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mcp';
+  const slug = personalTokenMcpSlug(issued.resource_name, issued.resource_uri);
   return JSON.stringify({
     mcpServers: { [slug]: { url: issued.resource_uri, headers: { Authorization: 'Bearer ' + issued.token } } },
   }, null, 2);
@@ -382,6 +402,7 @@ function IssuedPersonalTokenDialog({ issued, onClose }: { issued: TokenDelivery;
           {copyStatus !== 'idle' && <p className="field-help" role="status">
             {t(copyStatus === 'copied' ? 'copiedToClipboard' : 'copyTheValueManually')}
           </p>}
+          <p className="field-help">{t('mcpConfigUrlNote')}</p>
         </div>
       </div>
     </details>

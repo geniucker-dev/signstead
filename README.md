@@ -5,7 +5,7 @@ English · [简体中文](README.zh-CN.md)
 Signstead is a self-hosted, multi-tenant authentication and authorization service (OIDC / OAuth 2.0) built with Rust and PostgreSQL. It runs as a single binary, needs no additional services such as Redis, and includes English and Simplified Chinese interfaces.
 
 - **Single sign-on (OIDC).** Give websites, native desktop and mobile apps, and command-line tools single sign-on with passwords and passkeys.
-- **Authorization for services and tools (OAuth 2.0 / MCP).** Protect backend APIs and MCP services with fine-grained scopes, refresh token rotation, and real-time token introspection.
+- **Authorization for services and tools (OAuth 2.0 / MCP).** Protect backend APIs and MCP services with fine-grained scopes, refresh token rotation, real-time token introspection, signed JWT (`at+jwt`) resource access tokens, RFC 7591 Dynamic Client Registration, and scoped personal access tokens.
 - **Strong tenant isolation.** Each project is an independent tenant with its own HTTPS login domain, OIDC issuer, member directory, passkey RP ID, and RS256 signing keys.
 
 ## Multi-tenant architecture
@@ -13,7 +13,7 @@ Signstead is a self-hosted, multi-tenant authentication and authorization servic
 Signstead provides two entry points for instance-wide infrastructure and day-to-day tenant administration.
 
 - **Global console** (for example, `https://admin.example.org`). Instance administrators create projects, bind and verify login domains, enable or suspend projects, and handle project administrator handoffs and emergency recovery.
-- **Project login domain** (for example, `https://id.example1.com`). Each tenant has its own domain. Members sign in at the root path, manage passwords and passkeys, and launch authorized apps. At `/admin`, project administrators manage the project's members, groups, OAuth apps, API resources, and audit logs.
+- **Project login domain** (for example, `https://id.example1.com`). Each tenant has its own domain. Members sign in at the root path, manage passwords, passkeys, and personal access tokens, and launch authorized apps. At `/admin`, project administrators manage the project's members, groups, OAuth apps, API resources, and audit logs.
 
 ## Documentation
 

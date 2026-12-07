@@ -137,6 +137,7 @@ async fn preview(State(app): State<App>, Json(input): Json<Link>) -> Result<Json
 struct Accept {
     token: String,
     password: Option<String>,
+    current_session_id: Option<Uuid>,
 }
 
 async fn accept(
@@ -171,10 +172,17 @@ async fn accept(
         .fetch_optional(&mut *tx)
         .await?;
     let id = if let Some(expected) = existing {
-        let (id, _) = actor(&mut tx, &headers, true).await?;
+        let (id, _, session) = actor_session(&mut tx, &headers, false).await?;
+        if input
+            .current_session_id
+            .is_some_and(|expected| expected != session)
+        {
+            return Err(Error::conflict("security_session_changed"));
+        }
         if id != expected {
             return Err(Error::bad("admin_invite_wrong_account"));
         }
+        actor_session(&mut tx, &headers, true).await?;
         id
     } else {
         let id = Uuid::new_v4();

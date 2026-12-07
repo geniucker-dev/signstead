@@ -5,7 +5,7 @@
 ## 第一方 OIDC 网站
 
 1. 在项目后台选择 **应用 → 添加应用 → 网页应用**，登记回调地址。可另外填写 HTTPS 入口地址，让成员从门户打开网站。
-2. 把 Client ID 和仅展示一次的 Client Secret 保存到网站服务端配置。
+2. 把 Client ID 和 Client Secret 保存到网站服务端配置。手动登记的机密客户端密钥使用服务端 KEK 加密保存，可在 `/admin` 验证身份后再次显示或复制（显示 30 秒后自动隐藏；启用加密存储前创建的旧密钥需先轮换一次，RFC 7591 动态注册客户端的密钥仅在注册时返回）。
 3. 把应用分配给要使用它的成员或用户组，按下表配置网站的 OIDC 库。
 4. 从网站发起登录。用已分配账号测试登录，并确认网站的受保护页面及数据接口会拦截未登录请求。
 
@@ -45,11 +45,11 @@ New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返�
 2. 在**应用**中登记 **MCP / API 客户端**，设置回调地址、资源和允许申请的范围。也可以在资源上开启动态客户端注册。
 3. 向需要访问的成员或用户组分配操作范围。只有客户端被允许申请、成员拥有且成员明确同意的范围才会签发。
 4. 在 API 服务端发布受保护资源元数据。例如，`https://api.example.org/mcp` 的元数据地址为 `https://api.example.org/.well-known/oauth-protected-resource/mcp`。将 `resource` 设为登记的准确 URI，在 `authorization_servers` 中填写项目 Issuer，并列出 `scopes_supported`。收到未经认证的请求时，在 Bearer 认证质询中提供元数据地址。[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
-5. 通过项目的 `/.well-known/oauth-authorization-server` 获取授权和令牌端点。使用 `S256` PKCE。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，Signstead 可在专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时推断授权目标，也可在令牌端点根据授权码或刷新令牌确定资源。同时启用 OIDC 登录的混合客户端必须在授权时传入准确的 `resource`，才能进入资源授权流程。授权时省略 `scope` 或仅填写 `offline_access`，会申请该客户端在此资源上获准申请的全部操作范围。显式传入空 `scope`，或申请身份范围却未指定任何操作范围，都会被拒绝。为兼容 MCP 客户端，客户端可在 `/oauth/authorize` 中同时申请至少一个 MCP 操作范围和 `openid`，也可加上 `profile`、`email` 及可选的 `nonce` 参数。Signstead 会在同意页面说明将共享的身份声明，并在 `/oauth/token` 返回以客户端 ID 为受众的 `id_token`。资源 `access_token` 和令牌响应顶层的 `scope` 仅包含获准的操作范围。签名资源访问令牌是否包含成员邮箱，由**在 JWT 访问令牌中包含成员邮箱**设置控制。UserInfo 用于网站 OIDC 流程。[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#resource-parameter-implementation)
+5. 通过项目的 `/.well-known/oauth-authorization-server` 获取授权和令牌端点；该元数据会同时公布已启用资源的操作范围以及 `openid`、`profile`、`email`（当有活跃客户端绑定开启离线访问或资源允许动态离线访问时，还会公布 `offline_access`）。使用 `S256` PKCE。MCP 客户端必须在 `/oauth/authorize` 和 `/oauth/token` 请求（包括刷新请求）中通过 `resource` 发送规范资源 URI。作为对省略 `resource` 的客户端的兼容处理，Signstead 可在专用 MCP 或 API 客户端（`oidc_enabled = false`）恰好绑定一个资源时推断授权目标，也可在令牌端点根据授权码或刷新令牌确定资源。同时启用 OIDC 登录的混合客户端必须在授权时传入准确的 `resource`，才能进入资源授权流程。授权时省略 `scope` 或仅填写 `offline_access`，会申请该客户端在此资源上获准申请的全部操作范围。显式传入空 `scope`，或申请身份范围却未指定任何操作范围，都会被拒绝。为兼容 MCP 客户端，客户端可在 `/oauth/authorize` 中同时申请至少一个 MCP 操作范围和 `openid`，也可加上 `profile`、`email` 及可选的 `nonce` 参数。Signstead 会在同意页面说明将共享的身份声明，并在 `/oauth/token` 返回以客户端 ID 为受众的 `id_token`。资源 `access_token` 和令牌响应顶层的 `scope` 仅包含获准的操作范围。签名资源访问令牌是否包含成员邮箱，由**在 JWT 访问令牌中包含成员邮箱**设置控制。UserInfo 用于网站 OIDC 流程。[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#resource-parameter-implementation)
 
 ### 在资源端验证访问令牌
 
-- **不透明令牌。** 保存资源 ID 和仅显示一次的自省密钥。收到请求时，用这组凭据通过 HTTPS 和 HTTP Basic 调用 `/oauth/introspect`。要求 `active: true`，并检查 `iss`、`aud`、`sub`、`exp` 和操作所需的 `scope`。自省会实时检查撤销状态，并返回签发范围与当前授权范围的交集。[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
+- **不透明令牌。** 保存资源 ID 和自省密钥（使用服务端 KEK 加密保存，可在 `/admin` 验证身份后再次显示或复制；启用加密存储前创建的旧密钥需先轮换一次）。收到请求时，用这组凭据通过 HTTPS 和 HTTP Basic 调用 `/oauth/introspect`。要求 `active: true`，并检查 `iss`、`aud`、`sub`、`exp` 和操作所需的 `scope`。自省会实时检查撤销状态，并返回签发范围与当前授权范围的交集。[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html)
 - **签名 JWT。** 从 Issuer 的 `/oauth/jwks` 获取公钥并按 `kid` 选取。每次请求都要校验 `typ: at+jwt` 头部字段、RS256 签名、准确的 `iss` 和 `aud`、有效的 `sub`、尚未过期的 `exp` 和操作范围。JWT 最多有效 5 分钟。成员失去的范围不会出现在后续令牌中。断开连接后无法续期，已签发 JWT 仍可在到期前通过本地验证。如果资源按邮箱匹配账号，可开启**在 JWT 访问令牌中包含成员邮箱**。同意页面会提示共享的邮箱，令牌中的 `email_verified` 为 `false`。为已有资源开启邮箱共享后，成员需要重新授权。
 
 两种方式都应使用 `(iss, sub)` 作为稳定的身份标识，并在执行工具前检查目标对象的访问权限。
@@ -95,10 +95,12 @@ New API rc.52 从 UserInfo 读取邮箱。Signstead 对邀请登记的邮箱返�
 }
 ```
 
+`url` 默认填入已登记的 API 资源 URI；如果 MCP 服务挂载在子路径（例如 `/mcp`），请确保包含完整的端点路径。
+
 令牌的验证与撤销行为取决于资源的访问令牌格式：
 
-- **不透明令牌资源。** 每次请求都会通过 `/oauth/introspect` 实时校验。撤销令牌、收窄权限、禁用成员或关闭资源上的个人令牌都会立即生效，同时记录令牌的上次使用时间。
-- **签名 JWT 资源。** 每个个人令牌都使用独立的一次性 RS256 签名密钥（`kid`）签发，公钥发布在 `/oauth/jwks` 中（每个项目最多同时保留 32 个活跃的 JWT 个人令牌），私钥在签名后立即销毁。撤销令牌、移除该令牌包含的任一权限范围、禁用成员或关闭资源上的个人令牌时，对应的 `kid` 会立即从 `/oauth/jwks` 中移除；缓存了 JWKS 的 API 服务端在缓存刷新前仍可能短暂接受该令牌。
+- **不透明令牌资源。** 每次请求都会通过 `/oauth/introspect` 实时校验。撤销令牌、收窄权限、修改成员密码、完成账号恢复、禁用成员、暂停或退役项目，或关闭资源上的个人令牌、停用或删除该资源都会立即生效，同时记录令牌的上次使用时间。
+- **签名 JWT 资源。** 每个个人令牌都使用独立的一次性 RS256 签名密钥（`kid`）签发，公钥发布在 `/oauth/jwks` 中（每个项目最多同时保留 32 个活跃的 JWT 个人令牌），私钥在签名后立即销毁。撤销令牌、移除该令牌包含的任一权限范围、修改成员密码、完成账号恢复、禁用成员、暂停或退役项目、切换**在 JWT 访问令牌中包含成员邮箱**，或关闭资源上的个人令牌、停用或删除该资源时，对应的 `kid` 会立即从 `/oauth/jwks` 中移除；缓存了 JWKS 的 API 服务端在缓存刷新前仍可能短暂接受该令牌。
 
 ### Fast Note Sync Service（MCP）
 

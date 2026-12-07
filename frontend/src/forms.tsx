@@ -1,5 +1,5 @@
 import * as Label from '@radix-ui/react-label';
-import { useId, useState, type FormEvent, type ReactNode, type Ref } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type Ref } from 'react';
 import { ReauthCancelledError } from './api';
 import { Callout } from './chrome';
 import { useI18n } from './i18n/context';
@@ -44,7 +44,8 @@ export function Field({
   mono?: boolean;
   optionalLabel?: string;
 }) {
-  const fieldId = id ?? name;
+  const autoId = useId();
+  const fieldId = id ?? autoId;
   return (
     <div className={`field${full ? ' field-full' : ''}`}>
       <div className="field-label-row">
@@ -227,6 +228,22 @@ export function SelectField({
   );
 }
 
+export function nextSegmentIndex(key: string, index: number, count: number) {
+  if (count === 0) return;
+  switch (key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      return (index + 1) % count;
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      return (index - 1 + count) % count;
+    case 'Home':
+      return 0;
+    case 'End':
+      return count - 1;
+  }
+}
+
 export function SegmentedControl<T extends string>({
   name,
   label,
@@ -240,19 +257,31 @@ export function SegmentedControl<T extends string>({
   options: { value: T; label: string }[];
   onChange: (value: T) => void;
 }) {
+  const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const activeIndex = options.findIndex(option => option.value === value);
+  const tabIndex = activeIndex === -1 ? 0 : activeIndex;
   return (
     <div className="field field-full">
       <span className="field-label">{label}</span>
       {name && <input type="hidden" name={name} value={value} />}
       <div className="segmented" role="radiogroup" aria-label={label}>
-        {options.map(option => (
+        {options.map((option, index) => (
           <button
             key={option.value}
             type="button"
             role="radio"
+            ref={button => { buttonRefs.current[index] = button; }}
+            tabIndex={index === tabIndex ? 0 : -1}
             aria-checked={value === option.value}
             className="segmented-item"
             onClick={() => onChange(option.value)}
+            onKeyDown={event => {
+              const next = nextSegmentIndex(event.key, index, options.length);
+              if (next === undefined) return;
+              event.preventDefault();
+              onChange(options[next].value);
+              buttonRefs.current[next]?.focus();
+            }}
           >
             {option.label}
           </button>
@@ -299,7 +328,7 @@ export function PasswordField({
   const [visible, setVisible] = useState(false);
   const [uncontrolledLen, setUncontrolledLen] = useState(0);
   const autoId = useId();
-  const inputId = id ?? name ?? autoId;
+  const inputId = id ?? autoId;
   const errId = `${inputId}-error`;
   const effectiveLen = typeof value === 'string' ? value.length : uncontrolledLen;
   const metMin = Boolean(minLength && effectiveLen >= minLength);
@@ -360,6 +389,44 @@ export function PasswordField({
   );
 }
 
+type CopyStatus = 'idle' | 'copied' | 'manual';
+
+export function createCopyValueStatus(
+  setStatus: (status: CopyStatus) => void,
+  schedule: typeof setTimeout = setTimeout,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+
+  function cancel() {
+    generation++;
+    clearTimeout(timer);
+  }
+
+  return {
+    cancel,
+    reset() {
+      cancel();
+      setStatus('idle');
+    },
+    async copy(write: () => Promise<void>) {
+      cancel();
+      const request = generation;
+      try {
+        await write();
+      } catch {
+        if (request === generation) setStatus('manual');
+        return;
+      }
+      if (request !== generation) return;
+      setStatus('copied');
+      timer = schedule(() => {
+        if (request === generation) setStatus('idle');
+      }, 2000);
+    },
+  };
+}
+
 export function CopyValueField({
   label,
   value,
@@ -372,8 +439,13 @@ export function CopyValueField({
   help?: string;
 }) {
   const { t } = useI18n();
-  const [status, setStatus] = useState<'idle' | 'copied' | 'manual'>('idle');
+  const [status, setStatus] = useState<CopyStatus>('idle');
+  const [copyStatus] = useState(() => createCopyValueStatus(setStatus));
   const id = useId();
+  useEffect(() => {
+    copyStatus.reset();
+    return copyStatus.cancel;
+  }, [value, copyStatus]);
   return (
     <div className="field field-full copy-field">
       <Label.Root className="field-label" htmlFor={id}>
@@ -391,14 +463,7 @@ export function CopyValueField({
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(value);
-              setStatus('copied');
-            } catch {
-              setStatus('manual');
-            }
-          }}
+          onClick={() => void copyStatus.copy(() => navigator.clipboard.writeText(value))}
         >
           <Icon name={status === 'copied' ? 'check' : 'copy'} size={15} />
           {status === 'copied' ? (t('copied')) : (t('copy'))}

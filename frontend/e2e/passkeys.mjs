@@ -60,8 +60,8 @@ async function issueRecovery(operator, email, revoke, effectiveRevocation = revo
   const url=await dialog.getByLabel('Recovery link').inputValue();
   await expect(dialog.getByText(email,{exact:true})).toBeVisible();
   await expect(dialog.getByText(effectiveRevocation
-    ? 'Existing passkeys and sessions were revoked immediately.'
-    : 'Existing passkeys were kept. Sessions will end when the password is reset.',{exact:true})).toBeVisible();
+    ? 'Existing passkeys, sessions, connected apps, and personal access tokens were revoked immediately.'
+    : 'Existing passkeys were kept. Sessions, connected apps, and active personal access tokens will be revoked when the password is reset.',{exact:true})).toBeVisible();
   await dialog.getByRole('button',{name:'Done'}).click();
   await row.getByRole('button',{name:'Recover account',exact:true,expanded:false}).click();
   await expect(revocation).not.toBeChecked();
@@ -278,7 +278,7 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await page.goto(firstCompromise);
     await expect(page.getByRole('alert')).toContainText('already used');
     await page.goto(compromise);
-    await expect(page.getByText(/sessions and passkeys are revoked/)).toBeVisible();
+    await expect(page.getByText(/sessions, passkeys, connected apps, and personal access tokens are revoked/)).toBeVisible();
     await page.getByLabel('New password',{exact:true}).fill(password+' again');
     await page.getByLabel('Confirm new password',{exact:true}).fill(password+' again');
     await page.getByRole('button',{name:'Reset password',exact:true}).click();

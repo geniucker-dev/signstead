@@ -126,14 +126,20 @@ export async function assertKey(
     checkAborted(signal);
     onCredentialObtained?.();
     checkAborted(signal);
+    let sessionId: string | undefined;
     const result = await api<{ review: string } | undefined>(base + '/passkeys/assert/finish', {
       id: request.id,
       credential: assertion,
       ...context,
       website_transaction: websiteTransaction,
-    }, { ...options, isCurrent: canFinish ?? canSubmit, expectedStatus: reauthenticate ? 204 : undefined });
+    }, {
+      ...options,
+      isCurrent: canFinish ?? canSubmit,
+      expectedStatus: reauthenticate ? 204 : undefined,
+      onHeaders: headers => { sessionId = headers.get('x-signstead-session-id') ?? undefined; },
+    });
     markPasskeyPreferred();
-    return result;
+    return sessionId ? { review: result?.review ?? '', sessionId } : result;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') checkAborted(signal);
     throw error;
@@ -145,7 +151,7 @@ export const CONDITIONAL_CEREMONY_TTL_MS = 285_000;
 type LoginCallbacks = {
   canSubmit?: () => boolean;
   canFinish?: () => boolean;
-  done: (result?: { review: string }) => void | Promise<void>;
+  done: (result?: { review: string; sessionId?: string }) => void | Promise<void>;
   onError?: (error: unknown) => void;
   ttlMs?: number;
 };
@@ -295,7 +301,7 @@ export function PasskeyLogin({
 }: {
   base: string;
 
-  done: (result?: { review: string }) => void | Promise<void>;
+  done: LoginCallbacks['done'];
   disabled?: boolean;
   canSubmit?: () => boolean;
   canFinish?: () => boolean;
@@ -382,7 +388,7 @@ export function ConfirmPasskey({
   base,
   sessionId,
   canSubmit,
-
+  onError,
   done,
   fullWidth = false,
   size = 'md',
@@ -391,7 +397,7 @@ export function ConfirmPasskey({
   base: string;
   sessionId?: string;
   canSubmit?: () => boolean;
-
+  onError?: (error: unknown) => void | Promise<void>;
   done: () => void | Promise<void>;
   fullWidth?: boolean;
   size?: 'md' | 'sm';
@@ -407,7 +413,12 @@ export function ConfirmPasskey({
       submitIcon="passkey"
       submit={t('confirmWithAPasskey')}
       action={async () => {
-        await assertKey(base, { reauthenticate: true, context: sessionId ? { current_session_id: sessionId } : undefined, canSubmit });
+        try {
+          await assertKey(base, { reauthenticate: true, context: sessionId ? { current_session_id: sessionId } : undefined, canSubmit });
+        } catch (error) {
+          await onError?.(error);
+          throw error;
+        }
         if (canSubmit && !canSubmit()) return;
         await done();
       }}

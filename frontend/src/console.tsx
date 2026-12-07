@@ -29,6 +29,29 @@ type Details = {
 type Delivery = { attempt: DeliveryAttempt; session: DeliverySession; project: string; name: string; link?: AdminLink };
 type Page = 'projects' | 'administrators' | 'events' | 'security';
 
+type StoredView = {
+  sessionId: string;
+  page: 'projects' | 'administrators';
+  selected?: string;
+  tab?: 'overview' | 'audit';
+};
+
+const viewStorageKey = 'signstead.console.view';
+
+function clearStoredView() {
+  try { sessionStorage.removeItem(viewStorageKey); } catch {}
+}
+
+function readStoredView(sessionId: string): StoredView | undefined {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(viewStorageKey) ?? 'null');
+    if (stored?.sessionId === sessionId && (stored.page === 'projects' || stored.page === 'administrators')) {
+      return stored;
+    }
+  } catch {}
+  clearStoredView();
+}
+
 preloadInitialLocale();
 const base = '/api/console';
 const entry = location.pathname;
@@ -77,6 +100,14 @@ function Console() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
   const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) setMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
   const [selected, setSelected] = useState('');
   const selectedRef = useRef('');
   const detailsVersion = useRef(0);
@@ -122,19 +153,35 @@ function Console() {
   async function refreshListing(initial?: Promise<Listing>) {
     const version = ++listingVersion.current;
     const isCurrent = () => version === listingVersion.current;
-    const value = await (initial ?? api<Listing>(base + '/projects', undefined, { isCurrent }));
+    const value = await (initial ?? api<Listing>(base + '/projects', undefined, { isCurrent })).catch(err => {
+      if (isCurrent() && err instanceof ApiError && (err.status === 401 || err.status === 403)) clearStoredView();
+      throw err;
+    });
     if (!isCurrent()) return;
     if (previousEmail.current !== value.email) {
       previousEmail.current = value.email;
       setInitialEmail(value.email);
     }
-    if (sessionId.current && sessionId.current !== value.current_session_id) {
+    if (!sessionId.current && entry === '/console') {
+      const stored = readStoredView(value.current_session_id);
+      if (stored?.page === 'administrators') {
+        setPage('administrators');
+      } else if (typeof stored?.selected === 'string' && value.projects.some(project => project.id === stored.selected)) {
+        selectProject(stored.selected);
+        if (stored.tab === 'audit') setTab('audit');
+      }
+    } else if (sessionId.current && sessionId.current !== value.current_session_id) {
+      clearStoredView();
+      setPage(current => current === 'administrators' ? 'projects' : current);
       reauth.cancel();
       draftInitialAdmin.current.clear();
       closeDelivery();
       selectProject('');
       setHandoff(undefined);
       setCreate(false);
+    }
+    if (selectedRef.current && !value.projects.some(project => project.id === selectedRef.current)) {
+      selectProject('');
     }
     sessionId.current = value.current_session_id;
     setListing(value);
@@ -160,6 +207,8 @@ function Console() {
       const { base: scope, code } = (event as CustomEvent<{ base: string; code: string }>).detail;
       if (scope !== base) return;
       if (code === 'authentication_required' || code === 'access_denied') {
+        clearStoredView();
+        setPage(current => current === 'administrators' ? 'projects' : current);
         reauth.cancel();
         listingVersion.current++;
         sessionId.current = undefined;
@@ -195,6 +244,19 @@ function Console() {
       window.removeEventListener('blur', resetFocus);
     };
   }, []);
+
+  const listingSessionId = listing?.current_session_id;
+  useEffect(() => {
+    if (!listingSessionId || sessionId.current !== listingSessionId) return;
+    if (page === 'events' || page === 'security') {
+      clearStoredView();
+      return;
+    }
+    const view: StoredView = { sessionId: listingSessionId, page, selected, tab };
+    try {
+      sessionStorage.setItem(viewStorageKey, JSON.stringify(view));
+    } catch {}
+  }, [listingSessionId, page, selected, tab]);
 
   useEffect(() => {
     if (selected) void refreshDetails(selected);
@@ -403,6 +465,7 @@ function Console() {
       mobileMenuOpen={menuOpen} rightSlot={listing && <Form variant="secondary" size="sm" submitIcon="logout"
         className="form-inline-action" disabled={deliveryBusy} submit={t('signOut')} action={async () => {
           await runWrite(base + '/logout', {});
+          clearStoredView();
           location.assign('/console');
         }} />} />
     {!ready && <main className="auth-stage" role="status">{t('loading')}</main>}

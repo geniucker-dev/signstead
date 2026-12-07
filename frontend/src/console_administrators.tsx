@@ -2,7 +2,7 @@ import { useI18n } from './i18n/context';
 import { useEffect, useRef, useState } from 'react';
 import { ReviewedDelivery } from './console_delivery';
 import type { DeliveryAttempt, DeliverySession } from './delivery_state';
-import { clearPasskeyPreferred, ConfirmPasskey, hasPasskeySupport, PasskeyLogin } from './passkeys';
+import { clearPasskeyPreferred, ConfirmPasskey, hasPasskeySupport, isPasskeyPreferred, PasskeyLogin, useConditionalPasskeyLogin } from './passkeys';
 import {
   api, ApiError, Callout, CopyValueField, Field, Form, PasswordField, ReauthCancelledError, StatusBadge, Topbar, useLinkToken, type WithReauth,
 } from './shared';
@@ -135,23 +135,45 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
   const { formatError, t } = useI18n();
   const token = useLinkToken();
   const [preview, setPreview] = useState<Preview>();
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
   const [revokePasskeys, setRevokePasskeys] = useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState<string>();
   const [account, setAccount] = useState<string>();
+  const [sessionId, setSessionId] = useState<string>();
   const [hasPasskeys, setHasPasskeys] = useState(false);
   const showPasskey = hasPasskeys && hasPasskeySupport();
   const [confirmed, setConfirmed] = useState(false);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<unknown>();
 
-  async function loadAccount() {
+  const showLogin = ready && Boolean(preview?.existing) && !account;
+  const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
+  const [conditionalError, setConditionalError] = useState<unknown>();
+  const completeLogin = (result?: { sessionId?: string }) => loadAccount(result?.sessionId);
+  const conditional = useConditionalPasskeyLogin({
+    base, enabled: showLogin, done: completeLogin,
+    onError: err => setConditionalError(() => err),
+  });
+
+  async function loadAccount(confirmedSessionId?: string, isCurrent = () => true) {
     try {
-      const listing = await api<{ email: string; has_passkeys?: boolean }>(base + '/projects');
+      const listing = await api<{ email: string; current_session_id: string; has_passkeys?: boolean }>(
+        base + '/projects', undefined, { isCurrent },
+      );
+      if (!isCurrent()) return;
       setAccount(listing.email);
+      setSessionId(listing.current_session_id);
       setHasPasskeys(Boolean(listing.has_passkeys));
+      setConfirmed(Boolean(confirmedSessionId) && listing.current_session_id === confirmedSessionId &&
+        listing.email === previewRef.current?.email);
     } catch (err) {
+      if (!isCurrent()) return;
       if (!(err instanceof ApiError) || err.status !== 401) throw err;
       setAccount(undefined);
+      setSessionId(undefined);
+      setHasPasskeys(false);
+      setConfirmed(false);
     }
   }
 
@@ -174,7 +196,7 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
         const result = await api<Preview>(base + '/admin-invite', { token });
         if (!current) return;
         setPreview(result);
-        if (result.existing) await loadAccount();
+        if (result.existing) await loadAccount(undefined, () => current);
       }
       if (current) setReady(true);
     })().catch(err => {
@@ -185,15 +207,26 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
     };
   }, [token, recovery]);
 
+  async function handleAuthenticationError(err: unknown) {
+    if (!(err instanceof ApiError)) return;
+    if (err.status === 401 || err.message === 'authentication_required') {
+      setAccount(undefined);
+      setSessionId(undefined);
+      setHasPasskeys(false);
+      setConfirmed(false);
+    }
+    if (err.message === 'recent_login_required') setConfirmed(false);
+    if (err.status === 409 && err.message === 'security_session_changed') {
+      setConfirmed(false);
+      await loadAccount().catch(refreshError => setError(refreshError));
+    }
+  }
+
   async function authenticatedAction(action: () => Promise<void>) {
     try {
       await action();
     } catch (err) {
-      if (err instanceof ApiError && err.message === 'authentication_required') {
-        setAccount(undefined);
-        setConfirmed(false);
-      }
-      if (err instanceof ApiError && err.message === 'recent_login_required') setConfirmed(false);
+      await handleAuthenticationError(err);
       throw err;
     }
   }
@@ -293,9 +326,10 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
             </Form>
           )}
 
-          {ready && preview?.existing && !account && (
+          {showLogin && preview && (
             <>
-              <PasskeyLogin base={base} done={loadAccount} />
+              <PasskeyLogin base={base} done={completeLogin} preferred={passkeyPreferred}
+                beforeAssert={conditional.abort} error={conditionalError} onClearError={() => setConditionalError(undefined)} />
               {hasPasskeySupport() && (
                 <div className="or-divider">
                   <span>{t('orSignInWithPassword')}</span>
@@ -304,9 +338,15 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
               <Form
                 fullWidth
                 submit={t('signIn')}
+                variant={passkeyPreferred ? 'secondary' : 'primary'}
                 action={async fields => {
-                  await api(base + '/login', fields);
-                  await loadAccount();
+                  setConditionalError(undefined);
+                  await conditional.abort();
+                  let loginSessionId: string | undefined;
+                  await api(base + '/login', fields, {
+                    onHeaders: headers => { loginSessionId = headers.get('x-signstead-session-id') ?? undefined; },
+                  });
+                  await loadAccount(loginSessionId);
                 }}
               >
                 <Field
@@ -314,7 +354,8 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                   label={t('email')}
                   type="email"
                   initial={preview.email}
-                  autocomplete="username"
+                  autocomplete="username webauthn"
+                  onFocus={conditional.rearmOnFocus}
                 />
                 <PasswordField
                   name="password"
@@ -337,7 +378,10 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                   submit={t('acceptAdministratorInvitation')}
                   action={() =>
                     authenticatedAction(async () => {
-                      await api(base + '/admin-invite/accept', { token });
+                      await api(base + '/admin-invite/accept', {
+                        token,
+                        ...(sessionId ? { current_session_id: sessionId } : {}),
+                      });
                       location.assign('/console');
                     })
                   }
@@ -348,7 +392,8 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                     {t('youAreSignedInAsAccountConfirmYourIdentityTo', { account })}
                   </Callout>
                   {showPasskey && <>
-                    <ConfirmPasskey base={base} variant="primary" fullWidth done={() => setConfirmed(true)} />
+                    <ConfirmPasskey base={base} sessionId={sessionId} variant="primary" fullWidth
+                      done={() => loadAccount(sessionId)} onError={handleAuthenticationError} />
                     <div className="or-divider"><span>{t('orConfirmWithPassword')}</span></div>
                   </>}
                   <Form
@@ -357,8 +402,11 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                     submit={t('confirmPassword')}
                     action={fields =>
                       authenticatedAction(async () => {
-                        await api(base + '/reauthenticate', fields);
-                        setConfirmed(true);
+                        await api(base + '/reauthenticate', {
+                          ...fields,
+                          ...(sessionId ? { current_session_id: sessionId } : {}),
+                        });
+                        await loadAccount(sessionId);
                       })
                     }
                   >
@@ -376,7 +424,11 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
                 submit={t('switchConsoleAccount')}
                 action={async () => {
                   await api(base + '/logout', {});
+                  try { sessionStorage.removeItem('signstead.console.view'); } catch {}
                   setAccount(undefined);
+                  setSessionId(undefined);
+                  setHasPasskeys(false);
+                  setConditionalError(undefined);
                   setConfirmed(false);
                 }}
               />

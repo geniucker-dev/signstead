@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { trackMemberRead } from '../src/account_portal';
 import * as i18n from '../src/i18n/context';
 import messages from '../src/i18n/messages/en';
 import {
   compactResourceUri, CreatePersonalTokenForm, defaultPersonalTokenScopes, groupPersonalTokensByResource,
-  MAX_PERSONAL_TOKENS_PER_RESOURCE, personalTokenMcpConfig,
+  MAX_PERSONAL_TOKENS_PER_RESOURCE, personalTokenMcpConfig, personalTokenMcpSlug,
   updateTokenDialog, type MemberPersonalToken, type PersonalTokenResource,
 } from '../src/personal_tokens';
 
@@ -21,6 +22,36 @@ const issued = {
   name: 'Fixture token', token: 'synthetic-token', resource_name: opaque.name, resource_uri: opaque.uri,
   access_token_format: opaque.access_token_format, expires_at: '2026-12-11T00:00:00Z',
 };
+
+const originalSession = { id: 'member', current_session_id: 'original' };
+test.each([
+  { name: '401', result: 'unauthenticated', account: undefined },
+  { name: 'changed session', result: 'ok', account: { ...originalSession, current_session_id: 'replacement' } },
+  { name: 'changed account', result: 'account_changed', account: { ...originalSession, id: 'other' } },
+  { name: '500', result: 'refresh_failed', account: originalSession },
+] as const)('a superseded token refresh waits for the newer $name response', async ({ result, account }) => {
+  const latest: Parameters<typeof trackMemberRead>[0] = { current: undefined };
+  const older = Promise.withResolvers<void>();
+  const newer = Promise.withResolvers<void>();
+  let currentAccount: { id: string; current_session_id: string } | undefined = originalSession;
+  let completed = false;
+  const refresh = trackMemberRead(latest, () => older.promise).then(outcome => {
+    completed = true;
+    return { outcome, account: currentAccount };
+  });
+  const replacement = trackMemberRead(latest, async () => {
+    await newer.promise;
+    currentAccount = account;
+    return result;
+  });
+
+  older.resolve();
+  await Bun.sleep(0);
+  expect(completed).toBe(false);
+  newer.resolve();
+  await expect(refresh).resolves.toEqual({ outcome: result, account });
+  await replacement;
+});
 
 function render(resource: PersonalTokenResource) {
   const translator = spyOn(i18n, 'useI18n').mockReturnValue({
@@ -127,4 +158,15 @@ test('compact PAT resource URIs keep ports, paths, and query strings', () => {
   expect(compactResourceUri('https://example.test:8443/')).toBe('example.test:8443');
   expect(compactResourceUri('http://example.test:8443/api/')).toBe('example.test:8443/api/');
   expect(compactResourceUri('https://example.test/?env=test')).toBe('example.test/?env=test');
+});
+
+test.each([
+  ['Sample API', 'https://example.test/mcp', 'sample-api'],
+  ['笔记服务', 'https://fns.example.com/api/mcp', 'fns-example-com-mcp'],
+  ['笔记服务', 'https://notes.example.com/', 'notes-example-com'],
+  ['笔记服务', 'https://notes.example.com/%E7%AC%94%E8%AE%B0', 'notes-example-com'],
+  ['笔记服务', 'https://notes.example.com/%FF', 'notes-example-com'],
+  ['笔记服务', 'not-a-url', 'mcp'],
+])('MCP server slug for %s at %s', (name, uri, slug) => {
+  expect(personalTokenMcpSlug(name, uri)).toBe(slug);
 });

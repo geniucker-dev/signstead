@@ -28,6 +28,27 @@ export type Account = {
   personal_tokens?: MemberPersonalToken[];
 };
 
+type MemberReadResult = 'ok' | 'account_changed' | 'unauthenticated' | 'refresh_failed' | 'stale';
+type LatestMemberRead = { current: Promise<MemberReadResult> | MemberReadResult | undefined };
+
+export function trackMemberRead(latest: LatestMemberRead, read: () => Promise<MemberReadResult | undefined>) {
+  const currentRead = read().then(async (result): Promise<MemberReadResult> => {
+    let successor = latest.current;
+    while (successor && typeof successor !== 'string' && successor !== currentRead) {
+      await successor;
+      successor = latest.current;
+    }
+    if (successor === currentRead) {
+      // Retain the outcome for an older request that finishes after this one.
+      latest.current = result ?? 'stale';
+      return latest.current;
+    }
+    return typeof successor === 'string' ? successor : 'stale';
+  });
+  latest.current = currentRead;
+  return currentRead;
+}
+
 function safeHost(uri: string): string {
   try {
     return new URL(uri).host;
@@ -59,7 +80,6 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
   const [member, setMember] = useState<Account>();
   const reauth = useStepUpReauth(member?.current_session_id);
   const memberRef = useRef(member);
-  memberRef.current = member;
   const [security, setSecurity] = useState<InitialSecurity>();
   const [accountChanged, setAccountChanged] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -69,6 +89,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
   const [profileDisplayName, setProfileDisplayName] = useState('');
   const [profileUsername, setProfileUsername] = useState('');
   const memberVersion = useRef(0);
+  const latestMemberRead = useRef<LatestMemberRead['current']>(undefined);
   const disconnectLock = useRef(false);
 
   // Keep controlled profile inputs synced when account or server revision updates
@@ -78,22 +99,43 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
     setProfileUsername(member.profile.username ?? '');
   }, [member?.id, member?.profile.revision]);
 
+  function updateMember(snapshot: Account | undefined) {
+    memberRef.current = snapshot;
+    setMember(snapshot);
+  }
+
+  function redirectToLogin() {
+    updateMember(undefined);
+    try { sessionStorage.removeItem('signstead.project_admin.section'); } catch {}
+    location.replace('/login');
+  }
+
   async function readMember(expected?: string, request = api<Account>(base + '/account')) {
     const version = ++memberVersion.current;
-    try {
-      const snapshot = await request;
-      if (version !== memberVersion.current) return;
-      if (expected && snapshot.id !== expected) setAccountChanged(true);
-      setMember(snapshot);
-    } catch (err) {
-      if (version !== memberVersion.current) return;
-      if (err instanceof ApiError && err.status === 401) {
-        setMember(undefined);
-        location.replace('/login');
-        return;
+    const result = await trackMemberRead(latestMemberRead, async () => {
+      try {
+        const snapshot = await request;
+        if (version !== memberVersion.current) return;
+        updateMember(snapshot);
+        if (expected && snapshot.id !== expected) {
+          setAccountChanged(true);
+          return 'account_changed';
+        }
+        return 'ok';
+      } catch (err) {
+        if (version !== memberVersion.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          redirectToLogin();
+          return 'unauthenticated';
+        }
+        setError(err);
+        return 'refresh_failed';
       }
-      setError(err);
+    });
+    if (result !== 'unauthenticated' && expected && memberRef.current?.id !== expected) {
+      return 'account_changed';
     }
+    return result;
   }
 
   async function saveProfile(acc: Account) {
@@ -140,14 +182,13 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
       if (version !== memberVersion.current || err instanceof ReauthCancelledError) return;
       if (err instanceof ApiError && ['mcp_account_changed', 'authorization_account_changed'].includes(err.message)) {
         setAccountChanged(true);
-        setMember(undefined);
+        updateMember(undefined);
         await readMember(acc.id);
       } else if (err instanceof ApiError && err.status === 409 && err.message === 'security_session_changed') {
         await readMember(acc.id);
         throw err;
       } else if (err instanceof ApiError && err.status === 401) {
-        setMember(undefined);
-        location.replace('/login');
+        redirectToLogin();
       } else {
         throw err;
       }
@@ -169,14 +210,21 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
         if (!isCurrent()) throw new ReauthCancelledError();
         return response;
       }, { sessionId: acc.current_session_id, isValid: () => isCurrentAccount() && (isStillOpen?.() ?? true) });
-      void readMember(acc.id);
+      const refreshed = await readMember(acc.id);
+      if (refreshed === 'unauthenticated' || refreshed === 'account_changed' || !isCurrentAccount()) {
+        throw new ReauthCancelledError();
+      }
       return result;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        redirectToLogin();
+        throw new ReauthCancelledError();
+      }
       if (err instanceof ApiError &&
           ['mcp_account_changed', 'passkey_account_changed', 'authorization_account_changed'].includes(err.message)) {
         if (isCurrentAccount()) {
           setAccountChanged(true);
-          setMember(undefined);
+          updateMember(undefined);
           await readMember(acc.id);
         }
         throw new ReauthCancelledError();
@@ -185,7 +233,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
         if (err.message === 'security_session_changed') {
           await readMember(acc.id);
         } else if (['personal_tokens_disabled', 'personal_token_disclosure_changed'].includes(err.message)) {
-          void readMember(acc.id);
+          await readMember(acc.id);
         }
       }
       throw err;
@@ -205,6 +253,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
     setSigningOut(true);
     try {
       await api(base + '/logout', {});
+      try { sessionStorage.removeItem('signstead.project_admin.section'); } catch {}
       location.assign('/login');
     } catch (err) {
       setError(err);
@@ -224,7 +273,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
           if (err instanceof ApiError && err.status === 401) throw err;
           const account = await api<Account>(base + '/account');
           if (current) {
-            setMember(account);
+            updateMember(account);
             setSecurity({ error: err });
           }
         }
@@ -232,7 +281,7 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
       if (current) setReady(true);
     })().catch(err => {
       if (!current) return;
-      if (err instanceof ApiError && err.status === 401) location.replace('/login');
+      if (err instanceof ApiError && err.status === 401) redirectToLogin();
       else setError(err);
     });
     return () => {

@@ -87,7 +87,7 @@ Create a project in the instance console. Give it a dedicated hostname, such as 
 
 1. Leave the option to issue the initial project administrator invitation selected when activating the project. Open the invitation yourself or share it privately with the administrator. Set the password and continue to `https://id.example1.com/admin`.
 2. Select **Applications → Add application → Web application**. Register the exact HTTPS callback URL. Add a **Launch URL** if you want a shortcut in the member portal.
-3. Configure the website with the client ID, one-time client secret, and discovery URL `https://id.example1.com/.well-known/openid-configuration`. Use authorization code flow with `S256` PKCE and `client_secret_basic`.
+3. Configure the website with the client ID, client secret, and discovery URL `https://id.example1.com/.well-known/openid-configuration`. Use authorization code flow with `S256` PKCE and `client_secret_basic`. The client secret is encrypted with the server KEK and can be revealed or copied again in `/admin` after confirming your identity (hidden automatically after 30 seconds).
 4. Assign the application to your project account. Start OIDC sign-in from the website and confirm that you can reach its protected page.
 5. Sign out of the website. In a private window, open a protected page and its data endpoint directly to confirm that unauthenticated access is blocked.
 

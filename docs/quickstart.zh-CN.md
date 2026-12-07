@@ -87,7 +87,7 @@ docker compose exec signstead signstead bootstrap-token
 
 1. 激活时保留签发首位项目管理员邀请的选项。如果由你兼任项目管理员，直接打开邀请链接即可。也可将链接私下发给接任者。设置密码后，进入 `https://id.example1.com/admin`。
 2. 选择 **应用 → 添加应用 → 网页应用**，登记精确的 HTTPS 回调地址。填写入口地址后，成员可从门户直接打开应用。
-3. 将 Client ID、仅展示一次的 Client Secret 和发现地址 `https://id.example1.com/.well-known/openid-configuration` 填入网站配置。使用授权码流程、`S256` PKCE 和 `client_secret_basic`。
+3. 将 Client ID、Client Secret 和发现地址 `https://id.example1.com/.well-known/openid-configuration` 填入网站配置。使用授权码流程、`S256` PKCE 和 `client_secret_basic`。Client Secret 使用服务端 KEK 加密保存，之后可在 `/admin` 验证身份后再次显示或复制（显示 30 秒后自动隐藏）。
 4. 把应用分配给自己的项目账号，从网站发起 OIDC 登录，确认可以打开受保护页面。
 5. 在网站退出后，用隐私窗口直接访问受保护的页面和数据接口，确认未登录访问会被拦截。
 

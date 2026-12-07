@@ -60,6 +60,12 @@ export default function AccountSecurity({ base, initial, onPasskeysChange }: {
   const read = () => api<Security>(base + '/passkeys');
   const signInPath = base === '/api/console' ? '/console' : '/login';
 
+  function clearStoredWorkspaceView() {
+    try {
+      sessionStorage.removeItem(base === '/api/console' ? 'signstead.console.view' : 'signstead.project_admin.section');
+    } catch {}
+  }
+
   function publish(value: Security) {
     current.current = value;
     setSnapshot(value);
@@ -108,7 +114,10 @@ export default function AccountSecurity({ base, initial, onPasskeysChange }: {
       }
     } catch (error) {
       if (generation.current !== started || current.current !== initial) return;
-      if (error instanceof ApiError && error.status === 401) location.replace(signInPath);
+      if (error instanceof ApiError && error.status === 401) {
+        clearStoredWorkspaceView();
+        location.replace(signInPath);
+      }
       else setError(error);
     }
   }
@@ -117,7 +126,10 @@ export default function AccountSecurity({ base, initial, onPasskeysChange }: {
     if (dialogGeneration !== undefined && !reauth.isActive(dialogGeneration)) return true;
     const initial = current.current;
     reauth.cancel(dialogGeneration);
-    if (error.status === 401 || error.message === 'authentication_required') location.replace(signInPath);
+    if (error.status === 401 || error.message === 'authentication_required') {
+      clearStoredWorkspaceView();
+      location.replace(signInPath);
+    }
     else if (initial) void refreshContext(initial, ++generation.current, error.message);
     return true;
   }
@@ -137,6 +149,7 @@ export default function AccountSecurity({ base, initial, onPasskeysChange }: {
       await reauth.withReauth(({ isCurrent }) => action(isCurrent), { sessionId: expectedSession, isValid });
       if (generation.current !== started) return false;
       if (signOut) {
+        clearStoredWorkspaceView();
         location.replace(signInPath);
         return true;
       }
