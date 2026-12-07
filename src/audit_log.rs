@@ -262,32 +262,43 @@ async fn events(
     filter: &Filters,
     limit: usize,
 ) -> Result<Vec<Event>> {
-    let mut rows: Vec<Event> = sqlx::query_as(
+    let project_predicate = if project.is_some() {
+        "a.project_id=$1"
+    } else {
+        "a.project_id IS NULL"
+    };
+    let correlation_predicate = if filter.correlation.is_some() {
+        "a.correlation_id=$4"
+    } else {
+        "$4::uuid IS NULL"
+    };
+    let statement = format!(
         "SELECT a.id,a.project_ref AS project_id,a.action,a.target,
-          a.actor_label AS actor,a.actor_kind,to_jsonb(a.created_at)#>>'{}' AS at,
+          a.actor_label AS actor,a.actor_kind,to_jsonb(a.created_at)#>>'{{}}' AS at,
           a.result,a.correlation_id,a.scope_change
          FROM audit_events a
-         WHERE (($1::uuid IS NULL AND a.project_id IS NULL) OR a.project_id=$1)
+         WHERE {project_predicate}
            AND ($2::text IS NULL OR starts_with(a.action,$2))
            AND ($3::text IS NULL OR COALESCE(a.result,'unknown')=$3)
-           AND ($4::uuid IS NULL OR a.correlation_id=$4)
+           AND {correlation_predicate}
            AND ($5::text IS NULL OR a.created_at>=($5::text::date::timestamp AT TIME ZONE 'UTC'))
            AND ($6::text IS NULL OR a.created_at<(($6::text::date+1)::timestamp AT TIME ZONE 'UTC'))
            AND ($7::uuid IS NULL OR (a.created_at,a.id)<(
              SELECT cursor.created_at,cursor.id FROM audit_events cursor
              WHERE cursor.id=$7 AND cursor.project_id IS NOT DISTINCT FROM $1))
-         ORDER BY a.created_at DESC,a.id DESC LIMIT $8",
-    )
-    .bind(project)
-    .bind(filter.action.as_deref())
-    .bind(filter.result.as_deref())
-    .bind(filter.correlation)
-    .bind(filter.from.as_deref())
-    .bind(filter.through.as_deref())
-    .bind(filter.before)
-    .bind(limit as i64)
-    .fetch_all(&mut **tx)
-    .await?;
+         ORDER BY a.created_at DESC,a.id DESC LIMIT $8"
+    );
+    let mut rows: Vec<Event> = sqlx::query_as(&statement)
+        .bind(project)
+        .bind(filter.action.as_deref())
+        .bind(filter.result.as_deref())
+        .bind(filter.correlation)
+        .bind(filter.from.as_deref())
+        .bind(filter.through.as_deref())
+        .bind(filter.before)
+        .bind(limit as i64)
+        .fetch_all(&mut **tx)
+        .await?;
     for row in &mut rows {
         row.target = row
             .target

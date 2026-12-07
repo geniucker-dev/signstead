@@ -149,7 +149,7 @@ function Auth() {
   const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
   const [conditionalError, setConditionalError] = useState<unknown>();
   const conditional = useConditionalPasskeyLogin({
-    base, enabled: loginView && !pending.blocked, canSubmit: pending.canSubmit,
+    base, enabled: loginView, canSubmit: pending.canSubmit, canFinish: pending.canFinishPasskey,
     websiteTransaction, done: complete, onError: error => setConditionalError(() => error),
   });
 
@@ -373,6 +373,7 @@ function Auth() {
                   base={base}
                   disabled={pending.blocked}
                   canSubmit={pending.canSubmit}
+                  canFinish={pending.canFinishPasskey}
                   done={complete}
                   websiteTransaction={websiteTransaction}
                 />

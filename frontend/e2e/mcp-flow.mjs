@@ -1,3 +1,4 @@
+import {addVirtualPasskeyDevice,finishBlurredPasskey,installBlurPasskeyPrompt} from './passkeys.mjs';
 import {ensureCardExpanded,revealCardSecret,revealSecret,checkedRequest,loginProjectAdmin,openInstanceProject,projectAdminApi} from './console-ui.mjs';
 import {expect} from '@playwright/test';
 import {backgroundAuthorization,firstAuthorizationFocus,foregroundAuthorization,holdAuthorizationRead,mountWithoutFocus} from './pending-authorization.mjs';
@@ -159,6 +160,8 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
   await expect(otherPanel.getByRole('listitem').filter({hasText:'Member '+email})).toBeVisible();
   const secondBrowser=await browser.newPage();
   try {
+    await installBlurPasskeyPrompt(secondBrowser, '/consent');
+    await addVirtualPasskeyDevice(secondBrowser);
     await connect(secondBrowser,'',{client:'secondary'});
     await expect(secondBrowser).toHaveURL(new RegExp('^'+secondary+'/consent'));
     await expect(secondBrowser.getByText('Second',{exact:true})).toBeVisible();
@@ -168,6 +171,26 @@ export async function exerciseMcp({owner,projectB,operator,browser,email,project
     await allow(secondBrowser);
     expect((await call(secondBrowser)).status).toBe(200);
     expect((await call(secondBrowser,'?tool=summary')).status).toBe(403);
+    await secondBrowser.goto(secondary+'/account/security');
+    await secondBrowser.getByLabel('New passkey name').fill('Consent test key');
+    await secondBrowser.getByRole('button',{name:'Add passkey',exact:true}).click();
+    await expect(secondBrowser.getByText('Consent test key',{exact:true})).toBeVisible();
+    for (const mode of ['explicit', 'conditional']) {
+      await secondBrowser.goto(secondary+'/account');
+      await secondBrowser.getByRole('button',{name:'Sign out',exact:true}).click();
+      await expect(secondBrowser).toHaveURL(secondary+'/login');
+      await secondBrowser.evaluate(mode => sessionStorage.setItem('blurPasskeyMode', mode), mode);
+      await connect(secondBrowser,'',{client:'secondary'});
+      await expect(secondBrowser).toHaveURL(url => url.origin === secondary && url.pathname === '/consent' && url.searchParams.has('transaction'));
+      await finishBlurredPasskey(secondBrowser, mode);
+      await expect(secondBrowser.getByText('Checking sign-in…',{exact:true})).toBeVisible();
+      await expect(secondBrowser.getByRole('button',{name:'Sign in',exact:true})).toBeDisabled();
+      await expect(secondBrowser.getByRole('button',{name:'Allow connection',exact:true})).toHaveCount(0);
+      await foregroundAuthorization(secondBrowser);
+      await expect(secondBrowser.getByRole('button',{name:'Allow connection',exact:true})).toBeEnabled();
+      await allow(secondBrowser);
+      expect((await call(secondBrowser)).status).toBe(200);
+    }
   } finally {
     await secondBrowser.context().close();
   }

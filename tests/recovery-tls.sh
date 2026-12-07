@@ -5,7 +5,7 @@ umask 077
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 app=$(realpath -- "${1:?Usage: bash tests/recovery-tls.sh /path/to/signstead}")
-pg=${PG_BIN:-/usr/lib/postgresql/17/bin}
+pg=${PG_BIN:-$(pg_config --bindir)}
 ui=${SIGNSTEAD_TEST_UI_DIR:-$repo/frontend/dist}
 work=$(mktemp -d /tmp/signstead-restore-tls.XXXXXXXX)
 cleanup() {

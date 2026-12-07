@@ -221,7 +221,14 @@ async fn jwt_resource_tokens_and_dynamic_consent() {
     );
     assert_eq!(
         metadata["scopes_supported"],
-        json!(["notes:read", "notes:write", "offline_access"])
+        json!([
+            "openid",
+            "profile",
+            "email",
+            "notes:read",
+            "notes:write",
+            "offline_access"
+        ])
     );
     for scope in ["notes:read", "notes:write"] {
         status(&browser.json(Method::POST, "/api/project/admin/mcp/access", json!({
@@ -725,6 +732,8 @@ async fn dynamic_registration_policy_and_cleanup() {
         ("/oauth/register", "POST"),
         ("/oauth/token", "POST"),
         ("/oauth/revoke", "POST"),
+        ("/oauth/userinfo", "GET"),
+        ("/oauth/userinfo", "POST"),
     ] {
         let preflight = Request::builder()
             .method(Method::OPTIONS)
@@ -743,12 +752,30 @@ async fn dynamic_registration_policy_and_cleanup() {
         assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert_eq!(
             response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
-            format!("{method}, OPTIONS")
+            if path == "/oauth/userinfo" {
+                "GET, POST, OPTIONS".into()
+            } else {
+                format!("{method}, OPTIONS")
+            }
         );
         assert_eq!(
             response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
             "authorization, content-type, mcp-protocol-version"
         );
+    }
+    for method in [Method::GET, Method::POST] {
+        let response = browser
+            .request(
+                method,
+                "/oauth/userinfo",
+                None,
+                "",
+                Some("https://inspector.example.org"),
+                false,
+            )
+            .await;
+        status(&response, StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     }
     let resources = "/api/project/admin/resources";
     let a = post_json(&browser, resources, json!({
@@ -1196,5 +1223,40 @@ async fn dynamic_registration_policy_and_cleanup() {
         runtime_recovery::revoke(&db).await.unwrap()["changed"],
         false
     );
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
+async fn invalid_revocation_credentials_only_take_a_shared_project_lock() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let (browser, project, _) = oauth_test_project(&db).await;
+    let (website, resource) = create_revealable_pair(&browser).await;
+    let mut reader = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+        .bind(project)
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    for client in [&website, &resource] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            browser.basic_form(
+                "/oauth/revoke",
+                client["id"].as_str().unwrap().parse().unwrap(),
+                "wrong-secret",
+                &[("token", "test-token")],
+            ),
+        )
+        .await
+        .expect("invalid revocation should complete under a shared project lock");
+        assert_eq!(
+            json(response, StatusCode::UNAUTHORIZED).await["error"],
+            "invalid_client"
+        );
+    }
+    reader.commit().await.unwrap();
     drop_test_schema(control, db, schema).await;
 }

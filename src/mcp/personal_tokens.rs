@@ -1,9 +1,8 @@
 use super::*;
-use axum::extract::{ConnectInfo, rejection::JsonRejection};
+use axum::extract::rejection::JsonRejection;
 use rand::{RngCore, rngs::OsRng};
 use rsa::{Pkcs1v15Sign, RsaPrivateKey, traits::PublicKeyParts};
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, SocketAddr};
 use zeroize::Zeroizing;
 
 pub(crate) fn member_router() -> Router<App> {
@@ -163,7 +162,6 @@ struct Issued<'a> {
 async fn issue(
     State(app): State<App>,
     Extension(project): Extension<Project>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: std::result::Result<Json<Issue>, JsonRejection>,
 ) -> Result<Response> {
@@ -194,11 +192,7 @@ async fn issue(
             "pat.jwt.member",
             &input.account_id.to_string(),
         )?;
-        let ip = peer.map_or(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            |Extension(ConnectInfo(addr))| addr.ip(),
-        );
-        app.limit(None, "pat.jwt.ip", &ip.to_canonical().to_string())?;
+        app.limit(Some(project.id), "pat.jwt.project", "")?;
         let permit = app
             .0
             .pat_key_slots

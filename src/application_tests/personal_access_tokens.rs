@@ -759,7 +759,7 @@ async fn issuance_caps_and_key_generation_backpressure() {
     );
     *app.0.rates.lock().unwrap() = RateState::default();
     for _ in 0..30 {
-        app.limit(None, "pat.jwt.ip", "127.0.0.1").unwrap();
+        app.limit(Some(project), "pat.jwt.project", "").unwrap();
     }
     assert_eq!(
         post_json(

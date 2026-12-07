@@ -196,6 +196,64 @@ async fn project_passkey_reads_and_starts_share_the_project_lock() {
 }
 
 #[tokio::test]
+async fn console_passkey_reads_and_starts_share_the_authority_lock() {
+    let Some((control, db, schema)) = test_database().await else {
+        return;
+    };
+    MIGRATOR.run(&db).await.unwrap();
+    let user = Uuid::new_v4();
+    let proof = security::token();
+    sqlx::query("INSERT INTO console_users (id,email,password_hash) VALUES ($1,$2,'unused')")
+        .bind(user)
+        .bind(NEW_INSTANCE_ADMIN)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO console_sessions (user_id,digest) VALUES ($1,$2)")
+        .bind(user)
+        .bind(security::digest(&proof))
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = oauth_test_app(&db).await;
+    let browser = Browser {
+        router: passkeys::router("/api/console")
+            .route_layer(middleware::from_fn_with_state(
+                app.clone(),
+                console::boundary,
+            ))
+            .with_state(app),
+        host: ADMIN,
+        session: format!("{}={proof}", console::COOKIE),
+        csrf: security::token(),
+        delivery_session: None,
+    };
+    let mut reader = db.begin().await.unwrap();
+    console::authority_lock(&mut reader, false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        status(
+            &browser.get("/api/console/passkeys", "").await,
+            StatusCode::OK,
+        );
+        status(
+            &browser
+                .json(
+                    Method::POST,
+                    "/api/console/passkeys/assert/start",
+                    json!({}),
+                    "",
+                )
+                .await,
+            StatusCode::OK,
+        );
+    })
+    .await
+    .expect("console passkey reads and starts should complete under a shared authority lock");
+    reader.commit().await.unwrap();
+    drop_test_schema(control, db, schema).await;
+}
+
+#[tokio::test]
 async fn aborted_password_request_keeps_argon2_slot_until_worker_exits() {
     let Some((control, db, schema)) = test_database().await else {
         return;

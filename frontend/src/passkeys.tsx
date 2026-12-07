@@ -85,6 +85,7 @@ export async function assertKey(
     before,
     websiteTransaction,
     canSubmit,
+    canFinish,
     signal,
     mediation,
     refreshCsrf,
@@ -97,6 +98,7 @@ export async function assertKey(
     before?: () => Promise<unknown>;
     websiteTransaction?: string;
     canSubmit?: () => boolean;
+    canFinish?: () => boolean;
     signal?: AbortSignal;
     mediation?: CredentialMediationRequirement;
     refreshCsrf?: boolean;
@@ -129,7 +131,7 @@ export async function assertKey(
       credential: assertion,
       ...context,
       website_transaction: websiteTransaction,
-    }, { ...options, expectedStatus: reauthenticate ? 204 : undefined });
+    }, { ...options, isCurrent: canFinish ?? canSubmit, expectedStatus: reauthenticate ? 204 : undefined });
     markPasskeyPreferred();
     return result;
   } catch (error) {
@@ -142,6 +144,7 @@ export const CONDITIONAL_CEREMONY_TTL_MS = 285_000;
 
 type LoginCallbacks = {
   canSubmit?: () => boolean;
+  canFinish?: () => boolean;
   done: (result?: { review: string }) => void | Promise<void>;
   onError?: (error: unknown) => void;
   ttlMs?: number;
@@ -159,7 +162,8 @@ export function startConditionalPasskeyLogin(
   let pending = Promise.resolve();
   const arm = () => {
     if (rateLimit?.isLimited() || document.hidden || (phase !== 'waiting_visible' && phase !== 'expired')) return;
-    document.removeEventListener('visibilitychange', arm);
+    const canStart = callbacks().canSubmit;
+    if (canStart?.() === false) return;
     phase = 'active';
     const attempt = new AbortController();
     const { signal } = attempt;
@@ -171,13 +175,19 @@ export function startConditionalPasskeyLogin(
       let obtained = false;
       try {
         if (!await raceAbort(hasConditionalPasskeySupport(), signal) || signal.aborted) return;
+        if (canStart?.() === false) {
+          phase = 'waiting_visible';
+          queueMicrotask(retryWaiting);
+          return;
+        }
         timer = setTimeout(() => {
           phase = 'expired';
           attempt.abort();
         }, callbacks().ttlMs ?? CONDITIONAL_CEREMONY_TTL_MS);
         const result = await assertKey(base, {
           websiteTransaction,
-          canSubmit: () => callbacks().canSubmit?.() !== false,
+          canSubmit: () => canStart?.() !== false,
+          canFinish: () => (callbacks().canFinish ?? callbacks().canSubmit)?.() !== false,
           signal,
           mediation: 'conditional',
           refreshCsrf: false,
@@ -192,7 +202,7 @@ export function startConditionalPasskeyLogin(
             clearTimeout(timer);
           },
         });
-        if (!signal.aborted && callbacks().canSubmit?.() !== false) await callbacks().done(result);
+        if (!signal.aborted && (callbacks().canFinish ?? callbacks().canSubmit)?.() !== false) await callbacks().done(result);
       } catch (error) {
         if (!obtained && error instanceof ApiError && error.status === 429) {
           phase = 'rate_limited';
@@ -200,6 +210,11 @@ export function startConditionalPasskeyLogin(
           return;
         }
         if (signal.aborted || error instanceof PasskeyAbortedError || (error instanceof DOMException && error.name === 'AbortError')) return;
+        if (!obtained && error instanceof ApiError && error.message === 'security_session_changed') {
+          phase = 'waiting_visible';
+          queueMicrotask(retryWaiting);
+          return;
+        }
         if (obtained) callbacks().onError?.(error);
       } finally {
         clearTimeout(timer);
@@ -207,16 +222,21 @@ export function startConditionalPasskeyLogin(
       }
     });
   };
+  const retryWaiting = () => {
+    if (phase === 'waiting_visible') arm();
+  };
   const abort = async () => {
     phase = 'aborted';
-    document.removeEventListener('visibilitychange', arm);
+    document.removeEventListener('visibilitychange', retryWaiting);
+    window.removeEventListener('focus', retryWaiting);
     clearTimeout(timer);
     controller?.abort();
     await pending.catch(() => {});
   };
-  document.addEventListener('visibilitychange', arm);
+  document.addEventListener('visibilitychange', retryWaiting);
+  window.addEventListener('focus', retryWaiting);
   arm();
-  return { abort, rearmOnFocus: arm };
+  return { abort, rearmOnFocus: arm, retryWaiting };
 }
 
 export function createConditionalPasskeyLogin(callbacks: () => LoginCallbacks) {
@@ -239,6 +259,7 @@ export function createConditionalPasskeyLogin(callbacks: () => LoginCallbacks) {
 
   return {
     sync,
+    retryWaiting: () => controls?.retryWaiting(),
     abort: () => controls?.abort() ?? Promise.resolve(),
     rearmOnFocus: () => controls?.rearmOnFocus(),
   };
@@ -255,6 +276,7 @@ export function useConditionalPasskeyLogin({
   callbacks.current = loginCallbacks;
   const [login] = useState(() => createConditionalPasskeyLogin(() => callbacks.current));
   useEffect(() => login.sync(base, enabled, websiteTransaction), [login, base, enabled, websiteTransaction]);
+  useEffect(() => login.retryWaiting());
   return login;
 }
 
@@ -264,6 +286,7 @@ export function PasskeyLogin({
   done,
   disabled = false,
   canSubmit,
+  canFinish,
   websiteTransaction,
   preferred = false,
   beforeAssert,
@@ -275,6 +298,7 @@ export function PasskeyLogin({
   done: (result?: { review: string }) => void | Promise<void>;
   disabled?: boolean;
   canSubmit?: () => boolean;
+  canFinish?: () => boolean;
   websiteTransaction?: string;
   preferred?: boolean;
   beforeAssert?: () => void | Promise<void>;
@@ -300,7 +324,7 @@ export function PasskeyLogin({
           onClearError?.();
           await beforeAssert?.();
           if (canSubmit && !canSubmit()) return;
-          await done(await assertKey(base, { websiteTransaction, canSubmit }));
+          await done(await assertKey(base, { websiteTransaction, canSubmit, canFinish }));
         }}
       />
 
@@ -335,6 +359,7 @@ export function PasskeyLogin({
                   email: fields['passkey-email'],
                   websiteTransaction,
                   canSubmit,
+                  canFinish,
                 }),
               );
             }}

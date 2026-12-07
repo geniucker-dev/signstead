@@ -59,6 +59,8 @@ type RateKey = (Option<Uuid>, &'static str, Vec<u8>);
 struct RateState {
     entries: HashMap<RateKey, (Instant, u32)>,
     next_expiry: Option<Instant>,
+    project_entries: usize,
+    per_project: HashMap<Uuid, usize>,
     #[cfg(test)]
     scans: usize,
 }
@@ -94,42 +96,72 @@ impl App {
 }
 
 impl RateState {
-    fn admit(&mut self, key: RateKey, now: Instant) -> Result<()> {
-        const CAPACITY: usize = 8192;
-        const WINDOW: Duration = Duration::from_secs(60);
-        if self.entries.len() >= CAPACITY && !self.entries.contains_key(&key) {
-            if self.next_expiry.is_some_and(|expiry| now < expiry) {
-                return Err(Error::busy());
-            }
-            #[cfg(test)]
-            {
-                self.scans += 1;
-            }
-            self.next_expiry = None;
-            self.entries.retain(|_, (start, _)| {
-                let expiry = *start + WINDOW;
-                if now >= expiry {
-                    return false;
+    const CAPACITY: usize = 8192;
+    const CONSOLE_RESERVED: usize = 1024;
+    const PROJECT_CAPACITY: usize = Self::CAPACITY - Self::CONSOLE_RESERVED;
+    const PER_PROJECT_CAPACITY: usize = 2048;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn is_full(&self, project: Option<Uuid>) -> bool {
+        self.entries.len() >= Self::CAPACITY
+            || project.is_some_and(|project| {
+                self.project_entries >= Self::PROJECT_CAPACITY
+                    || self.per_project.get(&project).copied().unwrap_or_default()
+                        >= Self::PER_PROJECT_CAPACITY
+            })
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        self.next_expiry = None;
+        self.entries.retain(|(project, _, _), (start, _)| {
+            let expiry = *start + Self::WINDOW;
+            if now >= expiry {
+                if let Some(project) = project {
+                    self.project_entries -= 1;
+                    let count = self.per_project.get_mut(project).expect("tracked project");
+                    *count -= 1;
+                    if *count == 0 {
+                        self.per_project.remove(project);
+                    }
                 }
-                self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
-                true
-            });
-            if self.entries.len() >= CAPACITY {
-                return Err(Error::busy());
+                return false;
+            }
+            self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
+            true
+        });
+    }
+
+    fn admit(&mut self, key: RateKey, now: Instant) -> Result<()> {
+        if !self.entries.contains_key(&key) {
+            if self.is_full(key.0) {
+                if self.next_expiry.is_none_or(|expiry| now >= expiry) {
+                    self.sweep(now);
+                }
+                if self.is_full(key.0) {
+                    return Err(Error::busy());
+                }
+            }
+            if let Some(project) = key.0 {
+                self.project_entries += 1;
+                *self.per_project.entry(project).or_default() += 1;
             }
         }
         let purpose = key.1;
         let entry = self.entries.entry(key).or_insert((now, 0));
-        if now >= entry.0 + WINDOW {
+        if now >= entry.0 + Self::WINDOW {
             *entry = (now, 0);
         }
         if entry.1 == 0 {
-            let expiry = entry.0 + WINDOW;
+            let expiry = entry.0 + Self::WINDOW;
             self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
         }
         let limit = match purpose {
             "oidc.authorize" => 120,
-            "oauth.register" | "pat.jwt.ip" => 30,
+            "oauth.register" | "pat.jwt.project" => 30,
             "pat.jwt.member" => 5,
             _ => 12,
         };
@@ -608,17 +640,57 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         std::env::var("SIGNSTEAD_OPS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8082".into()),
     )
     .await?;
-    tokio::spawn(prune(app));
-    tokio::try_join!(
-        axum::serve(admin_listener, admin).into_future(),
+    let prune = tokio::spawn(prune(app));
+    let (shutdown, signal) = tokio::sync::watch::channel(false);
+    let prune_abort = prune.abort_handle();
+    let notifier = tokio::spawn(async move {
+        shutdown_signal().await;
+        prune_abort.abort();
+        let _ = shutdown.send(true);
+    });
+    let result = tokio::try_join!(
+        axum::serve(admin_listener, admin)
+            .with_graceful_shutdown(wait_for_shutdown(signal.clone())),
         axum::serve(
             auth_listener,
             auth.into_make_service_with_connect_info::<std::net::SocketAddr>()
         )
-        .into_future(),
-        axum::serve(ops_listener, ops).into_future()
-    )?;
+        .with_graceful_shutdown(wait_for_shutdown(signal.clone())),
+        axum::serve(ops_listener, ops).with_graceful_shutdown(wait_for_shutdown(signal))
+    );
+    notifier.abort();
+    prune.abort();
+    result?;
     Ok(())
+}
+
+async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
+    let _ = signal.wait_for(|shutdown| *shutdown).await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            eprintln!("Could not listen for SIGINT: {error}");
+                            terminate.recv().await;
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(error) => eprintln!("Could not listen for SIGTERM: {error}"),
+        }
+    }
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("Could not listen for Ctrl-C: {error}");
+        std::future::pending::<()>().await;
+    }
 }
 
 const PRUNE_BATCH: i64 = 1000;
@@ -784,12 +856,13 @@ fn full_rate_map_rejects_new_keys_until_next_expiry() {
     let mut rates = RateState::default();
     let start = Instant::now();
     let later = start + Duration::from_secs(1);
-    let key = |index: u32| (None, "test", index.to_be_bytes().to_vec());
+    let capacity = RateState::CAPACITY;
+    let key = |index: usize| (None, "test", index.to_be_bytes().to_vec());
     rates.admit(key(0), start).unwrap();
-    for index in 1..8192 {
+    for index in 1..capacity {
         rates.admit(key(index), later).unwrap();
     }
-    for index in 8192..8256 {
+    for index in capacity..capacity + 64 {
         assert_eq!(
             rates.admit(key(index), later).unwrap_err().1,
             "try_again_later"
@@ -798,20 +871,70 @@ fn full_rate_map_rejects_new_keys_until_next_expiry() {
     rates.admit(key(1), later).unwrap();
     assert_eq!(rates.entries[&key(1)].1, 2);
     assert_eq!(rates.scans, 0);
-    let expiry = start + Duration::from_secs(60);
+    let expiry = start + RateState::WINDOW;
     assert_eq!(rates.next_expiry, Some(expiry));
     assert!(
         rates
-            .admit(key(8192), expiry - Duration::from_nanos(1))
+            .admit(key(capacity), expiry - Duration::from_nanos(1))
             .is_err()
     );
     assert_eq!(rates.scans, 0);
-    rates.admit(key(8192), expiry).unwrap();
+    rates.admit(key(capacity), expiry).unwrap();
     assert!(!rates.entries.contains_key(&key(0)));
-    assert_eq!(rates.entries.len(), 8192);
-    assert_eq!(rates.next_expiry, Some(later + Duration::from_secs(60)));
+    assert_eq!(rates.entries.len(), capacity);
+    assert_eq!(rates.next_expiry, Some(later + RateState::WINDOW));
     assert!(rates.admit(key(0), expiry).is_err());
     assert_eq!(rates.scans, 1);
+}
+
+#[test]
+fn rate_capacity_isolated_by_project_and_console() {
+    let mut rates = RateState::default();
+    let now = Instant::now();
+    let projects = [
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let key = |project, index: usize| (project, "test", index.to_be_bytes().to_vec());
+    for (index, project) in projects.into_iter().enumerate() {
+        let count = if index == 3 {
+            RateState::PROJECT_CAPACITY - 3 * RateState::PER_PROJECT_CAPACITY
+        } else {
+            RateState::PER_PROJECT_CAPACITY
+        };
+        for entry in 0..count {
+            rates.admit(key(Some(project), entry), now).unwrap();
+        }
+        assert_eq!(
+            rates.admit(key(Some(project), count), now).unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        if index == 0 {
+            rates.admit(key(None, 0), now).unwrap();
+        }
+    }
+    let new_project = Uuid::new_v4();
+    assert_eq!(
+        rates.admit(key(Some(new_project), 0), now).unwrap_err().0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for entry in 1..RateState::CONSOLE_RESERVED {
+        rates.admit(key(None, entry), now).unwrap();
+    }
+    assert!(
+        rates
+            .admit(key(None, RateState::CONSOLE_RESERVED), now)
+            .is_err()
+    );
+    rates.admit(key(Some(projects[0]), 0), now).unwrap();
+    assert_eq!(rates.scans, 0);
+    rates
+        .admit(key(Some(new_project), 0), now + RateState::WINDOW)
+        .unwrap();
+    assert_eq!(rates.project_entries, 1);
+    assert_eq!(rates.per_project, HashMap::from([(new_project, 1)]));
 }
 
 #[cfg(test)]

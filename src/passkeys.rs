@@ -88,7 +88,11 @@ impl Scope {
     async fn read_project(&self, app: &App) -> Result<Tx<'static>> {
         match self {
             Self::Project(project) => project::active(app, project).await,
-            Self::Console => self.lock(app).await,
+            Self::Console => {
+                let mut tx = app.0.db.begin().await?;
+                console::authority_lock(&mut tx, false).await?;
+                Ok(tx)
+            }
         }
     }
 

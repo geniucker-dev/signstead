@@ -1,4 +1,5 @@
 import {instanceNavigation,loginProjectAdmin,openInstanceProject,projectNavigation} from './console-ui.mjs';
+import {firstAuthorizationFocus,mountWithoutFocus} from './pending-authorization.mjs';
 import { expect } from '@playwright/test';
 import { admin, primary, secondary, rp, fixtureFetch } from './network.mjs';
 
@@ -67,26 +68,63 @@ async function issueRecovery(operator, email, revoke, effectiveRevocation = revo
   return url;
 }
 
+export async function installBlurPasskeyPrompt(page, pathname) {
+  await page.addInitScript(pathname => {
+    if (!window.PublicKeyCredential) return;
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    const blurMode = location.pathname === pathname && new URLSearchParams(location.search).has('transaction')
+      ? sessionStorage.getItem('blurPasskeyMode') : null;
+    PublicKeyCredential.isConditionalMediationAvailable = async () => blurMode !== 'explicit';
+    navigator.credentials.get = async options => {
+      const conditional = options.mediation === 'conditional';
+      if (blurMode && conditional === (blurMode === 'conditional')) {
+        const result = get(options);
+        void result.catch(() => {});
+        await new Promise(resolve => {
+          window.releasePasskeyPrompt = resolve;
+          window.passkeyPromptSignal = options.signal;
+          window.dispatchEvent(new FocusEvent('blur'));
+        });
+        return result;
+      }
+      if (!conditional) {
+        if (window.conditionalPasskey) {
+          sessionStorage.setItem('modalAfterConditionalAbort', String(window.conditionalPasskey.aborted));
+        }
+        return get(options);
+      }
+      if (sessionStorage.getItem('allowNativeConditional') === '1') return get(options);
+      window.conditionalPasskey = options.signal;
+      return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), {once:true}));
+    };
+  }, pathname);
+}
+
+export async function finishBlurredPasskey(page, mode) {
+  const button = page.getByRole('button', {name:'Sign in with a passkey', exact:true});
+  if (mode === 'explicit') await button.click();
+  await expect.poll(() => page.evaluate(() => Boolean(window.releasePasskeyPrompt))).toBe(true);
+  await expect(page.getByRole('button', {name:'Use email with a passkey', exact:true})).toBeDisabled();
+  expect(await page.evaluate(() => ({
+    hidden: document.hidden,
+    aborted: window.passkeyPromptSignal?.aborted ?? false,
+  }))).toEqual({hidden:false, aborted:false});
+  const finish = page.waitForResponse(response => new URL(response.url()).pathname === '/api/project/passkeys/assert/finish');
+  await page.evaluate(() => { window.releasePasskeyPrompt(); });
+  expect((await finish).ok()).toBe(true);
+}
+
+export async function addVirtualPasskeyDevice(page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', {options:deviceOptions});
+}
+
 export async function exercisePasskeys({operator,projectAdmin,browser,email,consolePassword,projectAdminEmail,memberPassword,ageRecords,expectedAccount,register}) {
   const context=await browser.newContext();
   try {
     const page=await context.newPage();
-    await page.addInitScript(() => {
-      if (!window.PublicKeyCredential) return;
-      const get=navigator.credentials.get.bind(navigator.credentials);
-      PublicKeyCredential.isConditionalMediationAvailable=async()=>true;
-      navigator.credentials.get=options=>{
-        if (options.mediation!=='conditional') {
-          if (window.conditionalPasskey) {
-            sessionStorage.setItem('modalAfterConditionalAbort',String(window.conditionalPasskey.aborted));
-          }
-          return get(options);
-        }
-        if (sessionStorage.getItem('allowNativeConditional')==='1') return get(options);
-        window.conditionalPasskey=options.signal;
-        return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
-      };
-    });
+    await installBlurPasskeyPrompt(page, '/login');
     const cdp=await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
     const addDevice=async client=>(await client.send('WebAuthn.addVirtualAuthenticator',{options:deviceOptions})).authenticatorId;
@@ -175,6 +213,36 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await page.getByRole('button',{name:'Continue with passkey',exact:true}).click();
     await expect(page).toHaveURL(rp+'/');
     expect(JSON.parse(await page.locator('body').innerText())).toEqual(expectedAccount);
+
+    for (const mode of ['explicit', 'conditional']) {
+      await page.goto(primary+'/account');
+      await page.getByRole('button',{name:'Sign out',exact:true}).click();
+      await expect(page).toHaveURL(primary+'/login');
+      await page.evaluate(mode => sessionStorage.setItem('blurPasskeyMode', mode), mode);
+      const starts = [];
+      const recordStart = request => {
+        if (new URL(request.url()).pathname === '/api/project/passkeys/assert/start') starts.push(request);
+      };
+      if (mode === 'conditional') {
+        await page.evaluate(() => sessionStorage.removeItem('fixture-unfocused'));
+        await mountWithoutFocus(page, '/login');
+        page.on('request', recordStart);
+      }
+      await page.goto(rp+'/auth/login');
+      await expect(page).toHaveURL(url => url.origin === primary && url.pathname === '/login' && url.searchParams.has('transaction'));
+      if (mode === 'conditional') {
+        await expect(page.getByText('Checking sign-in…',{exact:true})).toBeVisible();
+        expect(starts).toHaveLength(0);
+        await firstAuthorizationFocus(page);
+      }
+      await finishBlurredPasskey(page, mode);
+      if (mode === 'conditional') {
+        expect(starts).toHaveLength(1);
+        page.off('request', recordStart);
+      }
+      await expect(page).toHaveURL(rp+'/');
+      expect(JSON.parse(await page.locator('body').innerText())).toEqual(expectedAccount);
+    }
 
     // Finish a normal authenticator ceremony after the project was paused and restored.
     await page.goto(primary+'/login');

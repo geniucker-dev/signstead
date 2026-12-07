@@ -47,6 +47,15 @@ jobs:
           bun-version: '1.4.3'
       - name: Check Rust formatting
         run: cargo +1.96.0 fmt --all -- --check
+      - name: Verify vendored SQLx patches
+        run: |
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          for name in sqlx-core sqlx-postgres; do
+            curl --fail --silent --show-error --location --output "$dir/$name-0.8.6.crate" \
+              "https://static.crates.io/crates/$name/$name-0.8.6.crate"
+          done
+          bash tests/check-sqlx-vendor.sh "$dir"
       - name: Run Rust tests with PostgreSQL
         env:
           SIGNSTEAD_REQUIRE_TEST_DATABASE: "1"
@@ -58,6 +67,15 @@ jobs:
           bun install --frozen-lockfile
           bun test
           bun run build
+      - name: Test PostgreSQL recovery over TLS
+        run: |
+          if ! command -v pg_config || ! test -x "$(pg_config --bindir)/initdb" ||
+             ! test -x "$(pg_config --bindir)/pg_ctl" || ! command -v gpg; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql libpq-dev gpg
+          fi
+          cargo +1.96.0 build --locked --bin signstead
+          bash tests/recovery-tls.sh target/debug/signstead
       - name: Test secret preparation and rotation
         run: bash tests/prepare-secrets.sh
       - name: Test release notes

@@ -53,6 +53,7 @@ pub async fn boundary(State(app): State<App>, mut req: Request, next: Next) -> R
         "/.well-known/oauth-authorization-server"
         | "/.well-known/openid-configuration"
         | "/oauth/jwks" => Some("GET, OPTIONS"),
+        "/oauth/userinfo" => Some("GET, POST, OPTIONS"),
         "/oauth/register" | "/oauth/token" | "/oauth/revoke" => Some("POST, OPTIONS"),
         _ => None,
     };

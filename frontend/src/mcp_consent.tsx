@@ -93,8 +93,8 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
   const passkeyPreferred = hasPasskeySupport() && isPasskeyPreferred();
   const [conditionalError, setConditionalError] = useState<unknown>();
   const conditional = useConditionalPasskeyLogin({
-    base: projectApi, enabled: Boolean(request && !failed && request.status === 'login' && !blocked),
-    canSubmit: pending.canSubmit, done: refresh, onError: error => setConditionalError(() => error),
+    base: projectApi, enabled: Boolean(request && !failed && request.status === 'login'),
+    canSubmit: pending.canSubmit, canFinish: pending.canFinishPasskey, done: refresh, onError: error => setConditionalError(() => error),
   });
 
   async function act(action: () => Promise<void>) {
@@ -197,6 +197,7 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                     base={projectApi}
                     disabled={blocked}
                     canSubmit={pending.canSubmit}
+                    canFinish={pending.canFinishPasskey}
                     done={refresh}
                   />
                   {hasPasskeySupport() && (

@@ -310,7 +310,7 @@ async fn grant(
         .bind(input.user_id)
         .execute(&mut *tx)
         .await?;
-        website_access::revoke_lost(&mut tx, id, Some(input.client_id), Some(input.user_id))
+        website_access::revoke_lost(&mut tx, id, Some(input.client_id), Some(&[input.user_id]))
             .await?;
     }
 

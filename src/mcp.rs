@@ -1181,6 +1181,23 @@ async fn revoke(
     else {
         return Ok(oidc::invalid_client());
     };
+    let mut read_tx = project::active(&app, &project).await?;
+    let client_authenticated =
+        oidc::authenticate_client(&mut read_tx, project.id, client, secret.as_deref(), method)
+            .await?
+            .is_some();
+    let authenticated = if !client_authenticated
+        && method == "client_secret_basic"
+        && let Some(secret) = secret.as_deref()
+    {
+        resource_credential(&mut read_tx, project.id, client, secret, true).await? == Some(true)
+    } else {
+        client_authenticated
+    };
+    read_tx.commit().await?;
+    if !authenticated {
+        return Ok(oidc::invalid_client());
+    }
     let mut tx = project::changing_session(&app, &project).await?;
     if oidc::authenticate_client(&mut tx, project.id, client, secret.as_deref(), method)
         .await?

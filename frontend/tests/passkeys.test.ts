@@ -22,6 +22,7 @@ function install(name: string, value: unknown) {
 
 const get = mock(async (_options: CredentialRequestOptions): Promise<unknown> => new TestPublicKeyCredential());
 const fetchApi = mock(async (_path: string, _options: RequestInit): Promise<Response> => Response.json({}));
+const focus = Object.assign(new EventTarget(), { isSecureContext: true });
 const visibility = Object.assign(new EventTarget(), { hidden: false });
 const storage = new Map<string, string>();
 const live: ReturnType<typeof startConditionalPasskeyLogin>[] = [];
@@ -38,7 +39,7 @@ beforeEach(() => {
   fetchApi.mockReset();
   fetchApi.mockImplementation(async path => Response.json(path.endsWith('/start') ? request : { review: 'review' }));
   visibility.hidden = false;
-  install('window', { isSecureContext: true });
+  install('window', focus);
   install('document', visibility);
   install('navigator', { credentials: { get } });
   install('PublicKeyCredential', TestPublicKeyCredential);
@@ -98,6 +99,51 @@ test('assertion forwards mediation and one signal, and remembers success after f
   expect(isPasskeyPreferred()).toBe(true);
 });
 
+test('explicit assertion finishes after a visible blur blocks new starts', async () => {
+  let canSubmit = true;
+  get.mockImplementation(async () => {
+    canSubmit = false;
+    focus.dispatchEvent(new Event('blur'));
+    return new TestPublicKeyCredential();
+  });
+  await expect(assertKey(base, {
+    canSubmit: () => canSubmit,
+    canFinish: () => !visibility.hidden,
+  })).resolves.toEqual({ review: 'review' });
+  await expect(assertKey(base, { canSubmit: () => canSubmit }))
+    .rejects.toThrow('security_session_changed');
+  expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([
+    base + '/passkeys/assert/start', base + '/passkeys/assert/finish',
+  ]);
+});
+
+test('conditional assertion waits for focus and completes during a visible blur', async () => {
+  let canSubmit = false;
+  const result = Promise.withResolvers<TestPublicKeyCredential>();
+  get.mockReturnValue(result.promise);
+  const done = mock();
+  const login = startConditionalPasskeyLogin(base, 'transaction', () => ({
+    canSubmit: () => canSubmit,
+    canFinish: () => !visibility.hidden,
+    done,
+  }));
+  live.push(login);
+  await Promise.resolve();
+  expect(fetchApi).not.toHaveBeenCalled();
+
+  canSubmit = true;
+  focus.dispatchEvent(new Event('focus'));
+  await waitFor(() => get.mock.calls.length === 1);
+  canSubmit = false;
+  focus.dispatchEvent(new Event('blur'));
+  result.resolve(new TestPublicKeyCredential());
+  await waitFor(() => done.mock.calls.length === 1);
+  expect(done).toHaveBeenCalledWith({ review: 'review' });
+  expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([
+    base + '/passkeys/assert/start', base + '/passkeys/assert/finish',
+  ]);
+});
+
 test('aborting during assertion start prevents prompting or saving preference', async () => {
   const controller = new AbortController();
   fetchApi.mockImplementation(async () => {
@@ -109,6 +155,107 @@ test('aborting during assertion start prevents prompting or saving preference', 
   expect(fetchApi).toHaveBeenCalledTimes(1);
   expect(get).not.toHaveBeenCalled();
   expect(isPasskeyPreferred()).toBe(false);
+});
+
+test('conditional assertion rearms after blur interrupts its wait for CSRF initialization', async () => {
+  const projectBase = '/api/project';
+  const csrfPath = projectBase + '/csrf';
+  const startPath = projectBase + '/passkeys/assert/start';
+  const finishPath = projectBase + '/passkeys/assert/finish';
+  const csrf = Promise.withResolvers<Response>();
+  fetchApi.mockImplementation(async path => {
+    if (path === csrfPath) return csrf.promise;
+    return Response.json(path === startPath ? request : { review: 'review' });
+  });
+  let canSubmit = true;
+  const initializing = init(csrfPath);
+  const checkedDuringBlur = mock();
+  const done = mock();
+  const login = startConditionalPasskeyLogin(projectBase, 'transaction', () => ({
+    canSubmit: () => {
+      if (!canSubmit) checkedDuringBlur();
+      return canSubmit;
+    },
+    done,
+  }));
+  live.push(login);
+  await Bun.sleep(0);
+  expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([csrfPath]);
+
+  canSubmit = false;
+  focus.dispatchEvent(new Event('blur'));
+  csrf.resolve(Response.json({ csrf: 'shared-token' }));
+  await initializing;
+  await waitFor(() => checkedDuringBlur.mock.calls.length > 0);
+  expect(get).not.toHaveBeenCalled();
+
+  canSubmit = true;
+  focus.dispatchEvent(new Event('focus'));
+  await waitFor(() => done.mock.calls.length === 1);
+  expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([csrfPath, startPath, finishPath]);
+});
+
+test.each([
+  { outcome: 'rearms with the new guard', authorized: true },
+  { outcome: 'waits when the new guard blocks', authorized: false },
+])('conditional assertion $outcome when CSRF settles after the refocus recheck', async ({ authorized }) => {
+  const projectBase = '/api/project';
+  const csrfPath = projectBase + '/csrf';
+  const startPath = projectBase + '/passkeys/assert/start';
+  const finishPath = projectBase + '/passkeys/assert/finish';
+  const csrf = Promise.withResolvers<Response>();
+  const rejectedGuard1 = mock();
+  fetchApi.mockImplementation(async path => {
+    if (path === csrfPath) return csrf.promise;
+    if (path === startPath) expect(rejectedGuard1).toHaveBeenCalledTimes(1);
+    return Response.json(path === startPath ? request : { review: 'review' });
+  });
+  let activeGeneration = 1;
+  const guard1 = mock(() => {
+    const allowed = activeGeneration === 1;
+    if (!allowed) rejectedGuard1();
+    return allowed;
+  });
+  const guard2 = mock(() => activeGeneration === 2 && authorized);
+  const done1 = mock();
+  const done2 = mock();
+  let currentGuard: () => boolean = guard1;
+  let currentDone = done1;
+  const initializing = init(csrfPath);
+  const login = startConditionalPasskeyLogin(projectBase, 'transaction', () => ({
+    canSubmit: currentGuard,
+    done: currentDone,
+  }));
+  live.push(login);
+
+  // Wait for the checks at arm time, after the support probe, and before the CSRF wait.
+  await waitFor(() => guard1.mock.calls.length >= 3);
+  expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([csrfPath]);
+  activeGeneration = 0;
+  currentGuard = () => false;
+  focus.dispatchEvent(new Event('blur'));
+  focus.dispatchEvent(new Event('focus'));
+  activeGeneration = 2;
+  currentGuard = guard2;
+  currentDone = done2;
+  login.retryWaiting();
+  expect(guard2).not.toHaveBeenCalled();
+  expect(rejectedGuard1).not.toHaveBeenCalled();
+
+  csrf.resolve(Response.json({ csrf: 'shared-token' }));
+  await initializing;
+  await waitFor(() => guard2.mock.calls.length > 0);
+  expect(rejectedGuard1).toHaveBeenCalledTimes(1);
+
+  if (authorized) {
+    await waitFor(() => done2.mock.calls.length === 1);
+    expect(done2).toHaveBeenCalledWith({ review: 'review' });
+    expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([csrfPath, startPath, finishPath]);
+  } else {
+    expect(done2).not.toHaveBeenCalled();
+    expect(fetchApi.mock.calls.map(([path]) => path)).toEqual([csrfPath]);
+  }
+  expect(done1).not.toHaveBeenCalled();
 });
 
 test('aborting an assertion waiting on CSRF leaves initialization running for another assertion', async () => {

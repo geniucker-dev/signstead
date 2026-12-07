@@ -115,7 +115,7 @@ async fn delete(
         )
         .await?;
     }
-    website_access::revoke_lost(&mut tx, id, None, None).await?;
+    website_access::revoke_lost(&mut tx, id, None, Some(&members)).await?;
     mcp::narrow(
         &mut tx,
         id,
@@ -179,7 +179,7 @@ async fn membership(
         .rows_affected();
     if changed > 0 {
         if !input.allow {
-            website_access::revoke_lost(&mut tx, id, None, Some(user)).await?;
+            website_access::revoke_lost(&mut tx, id, None, Some(&[user])).await?;
             mcp::narrow(
                 &mut tx,
                 id,

@@ -86,14 +86,17 @@ async fn oauth_metadata(
     .bind(project.id)
     .fetch_one(&mut *tx)
     .await?;
-    let mut scopes: Vec<String> = sqlx::query_scalar(
+    let operation_scopes: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT s.scope COLLATE \"C\" FROM mcp_scopes s
          JOIN api_resources r ON (r.project_id,r.id)=(s.project_id,s.resource_id)
-         WHERE s.project_id=$1 AND r.enabled ORDER BY 1",
+         WHERE s.project_id=$1 AND r.enabled
+           AND s.scope NOT IN ('openid','profile','email','offline_access') ORDER BY 1",
     )
     .bind(project.id)
     .fetch_all(&mut *tx)
     .await?;
+    let mut scopes: Vec<String> = vec!["openid".into(), "profile".into(), "email".into()];
+    scopes.extend(operation_scopes);
     let mut grants = vec!["authorization_code"];
     if offline {
         grants.push("refresh_token");
@@ -111,9 +114,7 @@ async fn oauth_metadata(
     if dcr {
         body["registration_endpoint"] = json!(format!("{iss}/oauth/register"));
     }
-    if !scopes.is_empty() {
-        body["scopes_supported"] = json!(scopes);
-    }
+    body["scopes_supported"] = json!(scopes);
     Ok(metadata(body))
 }
 
