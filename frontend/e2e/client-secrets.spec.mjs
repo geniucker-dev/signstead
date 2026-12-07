@@ -1,4 +1,4 @@
-import {ensureCardExpanded,revealCardSecret,revealSecret,apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
+import {inviteMember,ensureCardExpanded,revealCardSecret,revealSecret,apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -69,7 +69,7 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
     scopes:[{scope:'sample.read',description:'Read a synthetic sample'}]});
   const client=await createMcpClient(page,resource,{name:names.client,redirect_uri:clientCallback,
     scopes:['sample.read'],allow_offline:true});
-  const invite=(await ok(page,base+'/invite',{email})).url;
+  const invite=(await inviteMember(page,email)).url;
   const member=await browser.newPage();
   try {
     await member.goto(invite);
@@ -297,7 +297,7 @@ test('rotates website and MCP secrets with revision-scoped inline reveal',async(
 
 
 async function verifyRotationConfirmation({page,browser,base,main,client,resource,introspect}) {
-  const invite=await ok(page,base+'/invite',{email:'rotation-peer@example.test',role:'admin'});
+  const invite=await inviteMember(page,'rotation-peer@example.test',{role:'admin'});
   const peer=await browser.newPage();
   peer.setDefaultTimeout(12_000);
   const rotate='Rotate secret';

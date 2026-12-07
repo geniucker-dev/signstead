@@ -1,4 +1,4 @@
-import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite,createResource,createMcpClient} from './console-ui.mjs';
+import {inviteMember,apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite,createResource,createMcpClient} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -40,7 +40,7 @@ async function enroll(page,name) {
 }
 
 async function accept(operator,target,recipient) {
-  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
+  const {url}=await inviteMember(operator,recipient);
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
   await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
@@ -102,7 +102,7 @@ async function exerciseProjectCsrf({projectAdmin,browser,first}) {
     expect(statuses).toEqual([403,204]);
   }
   try {
-    const invitation=await ok(projectAdmin,projectAdminApi+'/invite',{email:recipient});
+    const invitation=await inviteMember(projectAdmin,recipient);
     await openWithStalePreview(invitation.url,'/invite');
     await retryExplicitly(oldPassword,'Accept invitation','/invite/accept');
     expect((await ok(target,projectApi+'/account')).email).toBe(recipient);
@@ -266,9 +266,6 @@ test('personal session management and password changes preserve account and proj
     sql(`UPDATE project_sessions SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${mainProof.current_session_id}'`);
     await fillNew(member,projectPassword);
     await member.getByRole('button',{name:'Change password',exact:true}).click();
-    await expect(member.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
-    await expect(member.getByRole('alert').filter({hasText:'Confirm your password, then retry'})).toHaveCount(0);
-    await member.getByRole('button',{name:'Change password',exact:true}).click();
     await expect(member).toHaveURL(primary+'/login');
     expect((await api(remote,rp+'/mcp-client/call')).status).toBe(401);
     expect(await refreshMcp()).toMatchObject({status:400,body:{error:'invalid_grant'}});
@@ -316,7 +313,7 @@ test('personal session management and password changes preserve account and proj
     await expect(member.getByRole('alert')).toHaveCount(0);
     await member.getByLabel('Current password',{exact:true}).fill(projectPassword);
     await member.getByRole('button',{name:'Confirm password',exact:true}).click();
-    await expect(member.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
+    await expect(member).toHaveURL(primary+'/login');
 
     await signIn(remote,admin,email,oldPassword);
     await page.reload();
@@ -342,7 +339,7 @@ test('personal session management and password changes preserve account and proj
     await expect(page.getByRole('heading',{name:'Projects',exact:true})).toBeVisible();
     expect((await ok(page,consoleApi+'/passkeys')).account.id).toBe(consoleOwner);
     expect(sql(`SELECT count(*) FROM audit_events WHERE action='account.password_changed'
-      AND ((project_id IS NOT NULL AND actor_id='${first.id}') OR (project_id IS NULL AND actor_id='${consoleOwner}'))`)).toBe('2');
+      AND ((project_id IS NOT NULL AND actor_id='${first.id}') OR (project_id IS NULL AND actor_id='${consoleOwner}'))`)).toBe('3');
     await exerciseProjectCsrf({projectAdmin,browser,first});
   } finally {
     await remote.context().close();

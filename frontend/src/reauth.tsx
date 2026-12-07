@@ -2,18 +2,48 @@ import { useEffect, useRef, useState } from 'react';
 import { ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
 import { assertKey, hasPasskeySupport, PasskeyAbortedError } from './passkeys';
-import { api, ApiError, Callout, Form, Icon, PasswordField } from './shared';
+import { api, ApiError, Callout, Form, Icon, PasswordField, ReauthCancelledError } from './shared';
 
 export type ReauthBase = '/api/console' | '/api/project';
 
-export function StepUpReauthDialog({ open, base, sessionId, hasPasskeys = false, canSubmit, onDone, onCancel }: {
+export function isContextConflict(error: unknown): error is ApiError {
+  return error instanceof ApiError && (
+    error.message === 'authentication_required' ||
+    (error.status === 409 && (error.message === 'passkey_account_changed' || error.message === 'security_session_changed'))
+  );
+}
+
+export async function confirmStepUpPassword(
+  base: ReauthBase,
+  credentials: { password: string; account_id?: string; current_session_id?: string },
+  isCurrent: () => boolean,
+  onContextError: (error: ApiError) => boolean | void,
+  onDone: () => void,
+) {
+  try {
+    await api(base + '/reauthenticate', credentials, { isCurrent, expectedStatus: 204 });
+  } catch (error) {
+    if (!isCurrent()) throw new ReauthCancelledError();
+    if (isContextConflict(error) && onContextError(error)) throw new ReauthCancelledError();
+    throw error;
+  }
+  if (isCurrent()) onDone();
+}
+
+export function StepUpReauthDialog({
+  open, base, accountId, sessionId, hasPasskeys = false, canSubmit, onDone, onCancel,
+  onContextError, onPasskeyMissing,
+}: {
   open: boolean;
   base: ReauthBase;
+  accountId?: string;
   sessionId?: string;
   hasPasskeys?: boolean;
   canSubmit?: () => boolean;
   onDone: () => void;
   onCancel: () => void;
+  onContextError?: (error: ApiError) => boolean | void;
+  onPasskeyMissing?: () => void;
 }) {
   const { formatError, t } = useI18n();
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -22,8 +52,13 @@ export function StepUpReauthDialog({ open, base, sessionId, hasPasskeys = false,
   const [passkeyError, setPasskeyError] = useState<unknown>();
   const [passkeyMissing, setPasskeyMissing] = useState(false);
   const attempt = useRef<{ controller: AbortController; pending: Promise<void> } | null>(null);
-  const callbacks = useRef({ canSubmit, onDone, onCancel });
-  callbacks.current = { canSubmit, onDone, onCancel };
+  const openRef = useRef(open);
+  openRef.current = open;
+  const callbacks = useRef({ canSubmit, onDone, onCancel, onContextError, onPasskeyMissing });
+  callbacks.current = { canSubmit, onDone, onCancel, onContextError, onPasskeyMissing };
+  const reauthContext = accountId || sessionId
+    ? { ...(accountId ? { account_id: accountId } : {}), ...(sessionId ? { current_session_id: sessionId } : {}) }
+    : undefined;
   const available = hasPasskeys && hasPasskeySupport();
   const showPasskey = available && !passkeyMissing;
 
@@ -43,24 +78,27 @@ export function StepUpReauthDialog({ open, base, sessionId, hasPasskeys = false,
       if (signal.aborted) return;
       setPasskeyBusy(true);
       setPasskeyError(undefined);
-      const isCurrent = () => !signal.aborted && callbacks.current.canSubmit?.() !== false;
+      const isCurrent = () => !signal.aborted && openRef.current && callbacks.current.canSubmit?.() !== false;
       let obtained = false;
       try {
         await assertKey(base, {
           reauthenticate: true,
-          context: sessionId ? { current_session_id: sessionId } : undefined,
+          context: reauthContext,
           canSubmit: isCurrent,
           signal,
           onCredentialObtained: () => { obtained = true; },
         });
         if (isCurrent()) callbacks.current.onDone();
       } catch (error) {
-        if (signal.aborted || error instanceof PasskeyAbortedError) return;
+        if (!isCurrent() || error instanceof PasskeyAbortedError) return;
         if (error instanceof ApiError && error.message === 'passkey_missing') {
           setPasskeyMissing(true);
+          callbacks.current.onPasskeyMissing?.();
           requestAnimationFrame(() => {
-            if (!signal.aborted) passwordRef.current?.focus();
+            if (openRef.current) passwordRef.current?.focus();
           });
+        } else if (isContextConflict(error) && callbacks.current.onContextError?.(error)) {
+          return;
         } else if (auto) {
           requestAnimationFrame(() => {
             if (!signal.aborted && !(document.activeElement instanceof HTMLInputElement)) passkeyBtnRef.current?.focus();
@@ -83,7 +121,7 @@ export function StepUpReauthDialog({ open, base, sessionId, hasPasskeys = false,
       attempt.current?.controller.abort();
       attempt.current = null;
     };
-  }, [open, base, sessionId, available]);
+  }, [open, base, accountId, sessionId, available]);
 
   function cancel() {
     attempt.current?.controller.abort();
@@ -107,11 +145,10 @@ export function StepUpReauthDialog({ open, base, sessionId, hasPasskeys = false,
         {Boolean(passkeyError) && <Callout tone="danger" role="alert">{formatError(passkeyError)}</Callout>}
         {showPasskey && <div className="or-divider"><span>{t('orConfirmWithPassword')}</span></div>}
         <Form variant={showPasskey ? 'secondary' : 'primary'} fullWidth submit={t('confirmPassword')} action={async fields => {
+          const isCurrent = () => openRef.current && callbacks.current.canSubmit?.() !== false;
           await abortPasskey();
-          await api(base + '/reauthenticate', { password: fields.password, current_session_id: sessionId },
-            { ...(canSubmit ? { isCurrent: canSubmit } : {}), expectedStatus: 204 });
-          if (canSubmit && !canSubmit()) return;
-          onDone();
+          await confirmStepUpPassword(base, { password: fields.password, ...reauthContext }, isCurrent,
+            error => callbacks.current.onContextError?.(error), () => callbacks.current.onDone());
         }}>
           <PasswordField id="step-up-password" name="password" label={t('currentPassword')}
             autoComplete="current-password" inputRef={passwordRef} />

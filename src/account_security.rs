@@ -213,6 +213,7 @@ pub(super) async fn change_password(
                 .execute(&mut *tx)
                 .await?;
             project_recovery::invalidate_sessions(&mut tx, project, user).await?;
+            invalidate(&mut tx, Some(project), user, false).await?;
         }
         None => {
             sqlx::query("DELETE FROM console_recoveries WHERE user_id=$1")
@@ -227,7 +228,6 @@ pub(super) async fn change_password(
             console::invalidate_sessions(&mut tx, user).await?;
         }
     }
-    invalidate(&mut tx, scope.project(), user, false).await?;
     audit(
         &mut tx,
         scope.project(),

@@ -93,7 +93,7 @@ export function Administrators({ session, beginDelivery, withReauth }: {
         <div className="card-header"><h2>{t('consoleAccounts')}</h2></div>
         <ul className="item-list">{directory.users.map(user => <li className="item-row" key={user.id}>
           <div className="item-row-title">{user.email}
-            <StatusBadge tone={user.disabled ? 'danger' : 'success'}>{t(user.disabled ? 'disabled2' : 'enabled')}</StatusBadge>
+            <StatusBadge tone={user.disabled ? 'danger' : 'success'}>{t(user.disabled ? 'disabled' : 'enabled')}</StatusBadge>
           </div>
           <Form variant={user.disabled ? 'secondary' : 'ghost-danger'} size="sm" className="form-inline-action"
             submit={t(user.disabled ? 'enableAdministrator' : 'disableAdministrator')} action={async () => {
@@ -262,7 +262,7 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
               fullWidth
               submit={
                 recovery
-                  ? t('resetPassword2')
+                  ? t('resetPassword')
                   : t('acceptAdministratorInvitation')
               }
               action={async fields => {
@@ -383,8 +383,8 @@ export function AdministratorLink({ recovery }: { recovery: boolean }) {
             </div>
           )}
 
-          <div style={{ textAlign: 'center' }}>
-            <a href="/console" style={{ fontSize: 'var(--text-sm)' }}>
+          <div className="text-center">
+            <a href="/console" className="text-sm">
               {t('backToConsole')}
             </a>
           </div>

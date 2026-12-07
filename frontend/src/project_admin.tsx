@@ -23,6 +23,7 @@ import {
 
 const base = '/api/project';
 const path = base + '/admin';
+const FOCUS_REFRESH_COOLDOWN_MS = 1_000;
 
 export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: Promise<Details> }) {
   const { t, formatError, formatPlural } = useI18n();
@@ -32,6 +33,12 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
   const [section, setSection] = useState<Section>('overview');
   const [menuOpen, setMenuOpen] = useState(false);
   const reauth = useStepUpReauth(details?.current_session_id);
+  const reauthOpenRef = useRef(reauth.open);
+  const pumpRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => {
+    reauthOpenRef.current = reauth.open;
+    if (!reauth.open) pumpRef.current?.();
+  }, [reauth.open]);
   const { delivery, setDelivery, beginDelivery, closeDelivery } = useReviewedDelivery<PendingDelivery>();
   const workspaceVersion = useRef(0);
   const loadedSession = useRef<string | undefined>(undefined);
@@ -162,24 +169,46 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
       if (loadedSession.current && (code === 'authentication_required' || code === 'access_denied')) loseAccess();
     };
     let lastFocus = -Infinity;
+    let needsRefresh = false;
+    let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<void> | undefined;
-    const refresh = () => {
-      if (!loadedSession.current || document.hidden || pending || performance.now() - lastFocus < 150) return;
+    let unmounted = false;
+    const pump = () => {
+      clearTimeout(cooldownTimer);
+      cooldownTimer = undefined;
+      if (!needsRefresh || !loadedSession.current || document.hidden || reauthOpenRef.current || pending) return;
+      const elapsed = performance.now() - lastFocus;
+      if (elapsed < FOCUS_REFRESH_COOLDOWN_MS) {
+        cooldownTimer = setTimeout(pump, FOCUS_REFRESH_COOLDOWN_MS - elapsed);
+        return;
+      }
+      needsRefresh = false;
       lastFocus = performance.now();
       const request = load();
       pending = request;
-      void request.finally(() => { if (pending === request) pending = undefined; });
+      void request.finally(() => {
+        if (pending === request) pending = undefined;
+        if (!unmounted) pump();
+      });
     };
-    const resetFocus = () => { lastFocus = -Infinity; pending = undefined; };
+    const refresh = () => {
+      if (!loadedSession.current || document.hidden) return;
+      needsRefresh = true;
+      pump();
+    };
+    pumpRef.current = pump;
     window.addEventListener('signstead-auth', auth);
     window.addEventListener('focus', refresh);
-    window.addEventListener('blur', resetFocus);
+    document.addEventListener('visibilitychange', refresh);
     void load(undefined, initialWorkspace);
     return () => {
+      unmounted = true;
+      clearTimeout(cooldownTimer);
+      pumpRef.current = undefined;
       workspaceVersion.current++;
       window.removeEventListener('signstead-auth', auth);
       window.removeEventListener('focus', refresh);
-      window.removeEventListener('blur', resetFocus);
+      document.removeEventListener('visibilitychange', refresh);
     };
   }, [initialWorkspace, load, loseAccess]);
 
@@ -340,7 +369,7 @@ export default function ProjectAdmin({ initialWorkspace }: { initialWorkspace?: 
             </div>
             <section className="card"><div className="card-body">
               <CopyValueField label={t('issuerURL')} value={project.issuer} />
-              <CopyValueField label={t('oidcDiscoveryURL2')} value={project.issuer + '/.well-known/openid-configuration'} />
+              <CopyValueField label={t('oidcDiscoveryURL')} value={project.issuer + '/.well-known/openid-configuration'} />
               <details className="disclosure">
                 <summary>{t('renameProject')} <Icon name="chevron-down" /></summary>
                 <div className="disclosure-body">

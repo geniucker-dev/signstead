@@ -13,14 +13,26 @@ pub fn router() -> Router<App> {
 
 pub(crate) async fn invitations(tx: &mut Tx<'_>, project: Uuid) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',i.id,'email',i.email,'expires_at',i.expires_at,'role',i.role,'purpose',i.purpose,
+        "WITH recent AS (
+           SELECT id,email,digest,expires_at,role,purpose,consumed_at,replaced,revoked_at
+           FROM invites WHERE project_id=$1
+             AND consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced AND expires_at>statement_timestamp()
+           UNION ALL
+           (
+             SELECT id,email,digest,expires_at,role,purpose,consumed_at,replaced,revoked_at
+             FROM invites WHERE project_id=$1
+               AND NOT (consumed_at IS NULL AND revoked_at IS NULL AND NOT replaced AND expires_at>statement_timestamp())
+             ORDER BY expires_at DESC,id LIMIT 200
+           )
+         )
+         SELECT jsonb_build_object('id',i.id,'email',i.email,'expires_at',i.expires_at,'role',i.role,'purpose',i.purpose,
          'status',CASE WHEN i.consumed_at IS NOT NULL THEN 'accepted' WHEN i.replaced THEN 'replaced'
-            WHEN i.revoked_at IS NOT NULL THEN 'revoked' WHEN i.expires_at<=clock_timestamp()
+            WHEN i.revoked_at IS NOT NULL THEN 'revoked' WHEN i.expires_at<=statement_timestamp()
             THEN 'expired' ELSE 'pending' END,
          'groups',ARRAY(SELECT g.name FROM invite_groups ig JOIN project_groups g
             ON (g.project_id,g.id)=(ig.project_id,ig.group_id)
-            WHERE (ig.project_id,ig.invite_digest)=(i.project_id,i.digest) ORDER BY g.name))
-         FROM invites i WHERE i.project_id=$1 ORDER BY i.expires_at DESC,i.id",
+            WHERE (ig.project_id,ig.invite_digest)=($1,i.digest) ORDER BY g.name))
+         FROM recent i ORDER BY i.expires_at DESC,i.id",
     )
     .bind(project)
     .fetch_all(&mut **tx)
@@ -30,8 +42,8 @@ pub(crate) async fn invitations(tx: &mut Tx<'_>, project: Uuid) -> Result<Vec<Va
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
-    email: Option<String>,
-    emails: Option<Vec<String>>,
+    #[serde(default)]
+    emails: Vec<String>,
     request_id: Option<Uuid>,
     #[serde(default)]
     group_ids: BTreeSet<Uuid>,
@@ -50,17 +62,16 @@ async fn create(
     let (mut tx, actor) = project_admin::write(&app, &headers, &project).await?;
     actor.require_delivery(&headers)?;
     let id = project.id;
-    let (raw, legacy) = match (input.email, input.emails) {
-        (Some(email), None) => (vec![email], true),
-        (None, Some(emails)) if input.request_id.is_some() => (emails, false),
-        _ => return Err(Error::bad("invalid_invite_batch")),
+    let Some(request_id) = input.request_id else {
+        return Err(Error::bad("invalid_invite_batch"));
     };
     let days = input.days.unwrap_or(7);
-    if raw.is_empty() || raw.len() > 50 || !(1..=30).contains(&days) {
+    if input.emails.is_empty() || input.emails.len() > 50 || !(1..=30).contains(&days) {
         return Err(Error::bad("invalid_invite_batch"));
     }
     let mut unique = BTreeSet::new();
-    let emails: Vec<String> = raw
+    let emails: Vec<String> = input
+        .emails
         .into_iter()
         .map(|raw| {
             let email = invitation_email(&raw)?;
@@ -70,17 +81,15 @@ async fn create(
             Ok(email)
         })
         .collect::<Result<_>>()?;
-    if let Some(key) = input.request_id {
-        let added =
-            sqlx::query("INSERT INTO member_invite_batches VALUES ($1,$2) ON CONFLICT DO NOTHING")
-                .bind(id)
-                .bind(key)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        if added == 0 {
-            return Err(Error::conflict("invite_batch_already_sent"));
-        }
+    let added =
+        sqlx::query("INSERT INTO member_invite_batches VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .bind(request_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if added == 0 {
+        return Err(Error::conflict("invite_batch_already_sent"));
     }
     let groups: Vec<_> = input.group_ids.into_iter().collect();
     check_groups(&mut tx, id, &groups).await?;
@@ -101,9 +110,6 @@ async fn create(
         );
     }
     tx.commit().await?;
-    if legacy {
-        return Ok(Json(links.remove(0)));
-    }
     Ok(Json(json!({"links":links})))
 }
 

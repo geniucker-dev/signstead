@@ -117,7 +117,7 @@ function ApplicationCardContent({
         <div className="form-grid-2">
           {/* Group Assignments */}
           <div className="surface-inset">
-            <h3 style={{ fontSize: 'var(--text-body)' }}>
+            <h3 className="inset-heading">
               {t('groupAssignments')}
             </h3>
             {!groupGrants?.size ? (
@@ -185,7 +185,7 @@ function ApplicationCardContent({
 
           {/* Direct Member Access */}
           <div className="surface-inset">
-            <h3 style={{ fontSize: 'var(--text-body)' }}>
+            <h3 className="inset-heading">
               {t('directMemberAccess')}
             </h3>
             {!directGrants?.size ? (
@@ -199,7 +199,7 @@ function ApplicationCardContent({
                     className="item-row item-row-compact"
                     key={userId}
                   >
-                    <span style={{ fontSize: 'var(--text-sm)' }}>
+                    <span className="text-sm">
                       {
                         memberById.get(userId)
                           ?.email
@@ -254,13 +254,7 @@ function ApplicationCardContent({
         {(details.groups.length > 0 ||
           accessByUser) && (
           <div>
-            <h3
-              style={{
-                fontSize: 'var(--text-body)',
-                color: 'var(--ink-muted)',
-                marginBottom: '0.5rem',
-              }}
-            >
+            <h3 className="subsection-heading">
               {t('effectiveConfiguredAccess')}
             </h3>
             <div className="tag-list">
@@ -352,7 +346,6 @@ function ApplicationCardContent({
 }
 
 const ApplicationCard = memo(ApplicationCardContent);
-const DynamicConnectorCard = memo(ApplicationCardContent);
 
 export function ApplicationsSection({
   details, index, manualApplications, dynamicConnectors, selectedAppsTab, onTab, expandedApps,
@@ -416,12 +409,11 @@ export function ApplicationsSection({
             </button>} />
         </section>
       )}
-      {(selectedAppsTab === 'connectors' ? dynamicConnectors : manualApplications).map(application => {
-        const Card = application.dynamic ? DynamicConnectorCard : ApplicationCard;
-        return <Card key={application.id} application={application} details={details} index={index}
+      {(selectedAppsTab === 'connectors' ? dynamicConnectors : manualApplications).map(application => (
+        <ApplicationCard key={application.id} application={application} details={details} index={index}
           expanded={expandedApps.has(application.id)} onToggle={toggleApplication} onDialog={setAppDialog}
-          openCard={openCard} changeProject={changeProject} changeSecret={changeSecret} revealSecret={revealSecret} />;
-      })}
+          openCard={openCard} changeProject={changeProject} changeSecret={changeSecret} revealSecret={revealSecret} />
+      ))}
       </div>
     </div>
   );

@@ -90,11 +90,11 @@ export function ProjectAdminDeliveryModal({ details, delivery, loseDelivery }: {
               </div>
               <div className="kv-item">
                 <span className="kv-label">{t('loginDomain')}</span>
-                <span className="kv-value mono" style={{ fontSize: 'var(--text-sm)' }}>
+                <span className="kv-value mono text-sm">
                   {delivery.project.host}
                 </span>
               </div>
-              <div className="kv-item" style={{ gridColumn: '1 / -1' }}>
+              <div className="kv-item kv-item-full">
                 <span className="kv-label">{t('recipient')}</span>
                 <strong className="kv-value">{delivery.target}</strong>
               </div>

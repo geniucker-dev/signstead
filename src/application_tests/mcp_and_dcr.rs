@@ -966,9 +966,9 @@ async fn dynamic_registration_policy_and_cleanup() {
             json!({"id":Uuid::new_v4(),"kind":"resource"}),
         ),
         (
-            Method::POST,
-            "/api/project/admin/mcp/offline".into(),
-            json!({"id":unused_id,"resource_id":resource_id,"revision":unused_revision,"allowed":false}),
+            Method::PATCH,
+            hidden_path.clone(),
+            json!({"revision":unused_revision,"resource_grants":[{"resource_id":resource_id,"scopes":["docs:read"],"allow_offline":false}]}),
         ),
         (
             Method::POST,

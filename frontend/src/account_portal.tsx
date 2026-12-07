@@ -103,7 +103,6 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
       const updated = await api<Profile>(base + '/profile', {
         display_name: profileDisplayName,
         username: profileUsername,
-        explicit_profile_fields: true,
         account_id: acc.id,
         revision: acc.profile.revision,
       });
@@ -308,14 +307,11 @@ export default function AccountPortal({ initialAccount, initialSecurity, project
                     {member.apps.map(app => (
                       <a className="app-tile" key={app.kind + app.id} href={app.launch_url}>
                         <Monogram name={app.name} />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <strong style={{ display: 'block', fontSize: 'var(--text-body)' }}>
+                        <div className="app-tile-copy">
+                          <strong>
                             {app.name}
                           </strong>
-                          <span
-                            className="field-help mono truncate"
-                            style={{ display: 'block', fontSize: 'var(--text-sm)' }}
-                          >
+                          <span className="field-help mono truncate">
                             {safeHost(app.launch_url)}
                           </span>
                         </div>
@@ -428,17 +424,14 @@ function MemberIdentityHeader({
 
   return (
     <section className="card portal-identity">
-      <div
-        className="card-body"
-        style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', minWidth: 0 }}>
+      <div className="card-body portal-identity-body">
+        <div className="portal-identity-main">
           <AccountAvatar displayName={cleanName} large />
-          <div style={{ minWidth: 0 }}>
-            <h1 style={{ overflowWrap: 'anywhere' }}>
+          <div>
+            <h1>
               {cleanName ?? <>{email.slice(0, domainStart)}<wbr />{email.slice(domainStart)}</>}
             </h1>
-            <div className="item-row-meta" style={{ marginTop: '0.2rem' }}>
+            <div className="item-row-meta">
               {cleanName ? <span>{email}</span> : <span>{t('displayNameNotSet')}</span>}
               <span>·</span>
               {cleanUser ? <code>@{cleanUser}</code> : <span>{t('usernameNotSet')}</span>}
@@ -452,7 +445,7 @@ function MemberIdentityHeader({
           </a>
           <button type="button" className="btn btn-ghost" disabled={signingOut} onClick={onSignOut}>
             <Icon name="logout" size={16} />
-            {signingOut ? t('working') : t('signOut2')}
+            {signingOut ? t('working') : t('signOut')}
           </button>
         </div>
       </div>
@@ -485,7 +478,7 @@ function MemberProfileFields({
             {t('displayName')}
           </Label.Root>
           <span className="field-optional">
-            {dnUnset ? t('optionalNotSet') : t('optional2')}
+            {dnUnset ? t('optionalNotSet') : t('optional')}
           </span>
         </div>
         <input
@@ -508,7 +501,7 @@ function MemberProfileFields({
             {t('username')}
           </Label.Root>
           <span className="field-optional">
-            {unUnset ? t('optionalNotSet') : t('optional2')}
+            {unUnset ? t('optionalNotSet') : t('optional')}
           </span>
         </div>
         <input

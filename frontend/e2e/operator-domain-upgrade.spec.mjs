@@ -1,4 +1,4 @@
-import {ensureCardExpanded} from './console-ui.mjs';
+import {inviteMember,ensureCardExpanded} from './console-ui.mjs';
 import {apiRequest,checkedRequest,claimProjectInvitation,createWebsite,createResource,createMcpClient,openInstanceProject,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import {randomUUID} from 'node:crypto';
 import {expect,test} from '@playwright/test';
@@ -79,7 +79,7 @@ test('upgrading from legacy migrations preserves domain ownership, account sign-
   try {
     const independentAdmin=await browser.newPage();
     await bootstrapAdmin(page,independentAdmin,independent,'independent-upgrade-admin@example.test');
-    await member.goto((await api(independentAdmin,projectAdminApi+'/invite',{email:memberEmail})).url);
+    await member.goto((await inviteMember(independentAdmin,memberEmail)).url);
     await member.getByLabel('New password',{exact:true}).fill(password);
     await member.getByLabel('Confirm password',{exact:true}).fill(password);
     await member.getByRole('button',{name:'Accept invitation',exact:true}).click();
@@ -166,7 +166,7 @@ async function verifyApplicationsUpgrade(operator,member,project,browser) {
     name:'Legacy MCP client',redirect_uri:clientCallback,scopes:[scope],allow_offline:true,
   });
 
-  await member.goto((await api(account,projectAdminApi+'/invite',{email:memberEmail})).url);
+  await member.goto((await inviteMember(account,memberEmail)).url);
   await member.getByLabel('New password',{exact:true}).fill(password);
   await member.getByLabel('Confirm password',{exact:true}).fill(password);
   await member.getByRole('button',{name:'Accept invitation',exact:true}).click();

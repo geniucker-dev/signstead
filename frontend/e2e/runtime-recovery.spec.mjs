@@ -1,4 +1,4 @@
-import {apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
+import {inviteMember,apiRequest as api,checkedRequest as ok,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
@@ -169,12 +169,12 @@ test('restores an encrypted backup and revokes only Signstead runtime state',asy
   const adminId=(await ok(page,'/api/console/administrators')).users[0].id;
   await ok(projectAdmin,path+'/groups',{name:'Restored members'});
   const group=(await ok(projectAdmin,path+'/workspace')).groups[0].id;
-  const memberLink=(await ok(projectAdmin,path+'/invite',{email:memberEmail,group_ids:[group]})).url;
-  const pendingMember=(await ok(projectAdmin,path+'/invite',{email:'pending-member@example.test',group_ids:[group]})).url;
-  await ok(projectAdmin,path+'/invite',{email:'expired-member@example.test'});
+  const memberLink=(await inviteMember(projectAdmin,memberEmail,{group_ids:[group]})).url;
+  const pendingMember=(await inviteMember(projectAdmin,'pending-member@example.test',{group_ids:[group]})).url;
+  await inviteMember(projectAdmin,'expired-member@example.test');
   const pendingAdmin=(await ok(page,'/api/console/administrators/invite',{email:'pending-admin@example.test'})).url;
   await ok(page,'/api/console/administrators/invite',{email:'expired-admin@example.test'});
-  const acceptedAdmin=(await ok(projectAdmin,path+'/invite',{email:'second-project-admin@example.test',role:'admin'})).url;
+  const acceptedAdmin=(await inviteMember(projectAdmin,'second-project-admin@example.test',{role:'admin'})).url;
   const website=await createWebsite(projectAdmin,{name:'Restore test website',redirect_uri:callback,login_uri:websiteLogin,trusted:true});
   const resource=await createResource(projectAdmin,{name:'Restore sample resource',uri:resourceURI,
     scopes:[{scope:'sample.read',description:'Read synthetic sample'}]});

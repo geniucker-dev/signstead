@@ -1,4 +1,4 @@
-import {checkedRequest as checked,createActiveProject,createResource,createWebsite,revealSecret,instanceProjects,projectAdminApi} from './console-ui.mjs';
+import {inviteMember,checkedRequest as checked,createActiveProject,createResource,createWebsite,revealSecret,instanceProjects,projectAdminApi} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,createPublicKey,randomBytes,randomUUID,verify} from 'node:crypto';
 import {rmSync,writeFileSync} from 'node:fs';
@@ -73,7 +73,7 @@ test('signing rotation, KEK rewrap and project isolation',async({page,browser})=
   const project=projects.find(item=>item.issuer===primary).id;
   const other=projects.find(item=>item.issuer===secondary).id;
   const path=projectAdminApi+'/workspace';
-  const invite=(await checked(projectAdmin,projectAdminApi+'/invite',{email})).url;
+  const invite=(await inviteMember(projectAdmin,email)).url;
   const website=await createWebsite(projectAdmin,{name:'Rotation test RP',redirect_uri:callback,login_uri:rp+'/auth/login',trusted:true});
   const resource=await createResource(projectAdmin,{name:'Rotation test API',uri:rp+'/key-rotation-api',
     access_token_format:'opaque',scopes:[{scope:'sample.read',description:'Read sample data'}]});

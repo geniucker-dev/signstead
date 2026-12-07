@@ -18,8 +18,6 @@ pub fn router() -> Router<App> {
             post(personal_tokens::admin_revoke),
         )
         .route("/api/project/admin/mcp/access", post(access))
-        .route("/api/project/admin/mcp/offline", post(offline))
-        .route("/api/project/admin/mcp/disconnect", post(disconnect))
 }
 
 pub(crate) async fn configuration(
@@ -75,7 +73,7 @@ pub(crate) async fn associations(
         'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
         'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
         'enabled',c.enabled,'dynamic',c.dynamic,'token_endpoint_auth_method',c.token_auth_method,'client_type',c.client_type,'allow_offline',a.allow_offline,
-        'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
+        'redirect_uris',redirects.uris,'scopes',ARRAY(SELECT s.scope FROM client_resource_scopes s
         WHERE (s.project_id,s.client_id,s.resource_id)=(a.project_id,a.client_id,a.resource_id) ORDER BY s.scope))
         FROM client_resource_access a
         JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
@@ -801,15 +799,6 @@ struct Disconnect {
     id: Uuid,
 }
 
-async fn disconnect(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Extension(row): Extension<Project>,
-    Json(input): Json<Disconnect>,
-) -> Result<StatusCode> {
-    disconnect_connection(&app, &headers, &row, input.id, None).await
-}
-
 async fn disconnect_resource(
     State(app): State<App>,
     headers: HeaderMap,
@@ -817,18 +806,8 @@ async fn disconnect_resource(
     Path(resource): Path<Uuid>,
     Json(input): Json<Disconnect>,
 ) -> Result<StatusCode> {
-    disconnect_connection(&app, &headers, &row, input.id, Some(resource)).await
-}
-
-async fn disconnect_connection(
-    app: &App,
-    headers: &HeaderMap,
-    row: &Project,
-    grant: Uuid,
-    resource: Option<Uuid>,
-) -> Result<StatusCode> {
-    let (mut tx, actor) = project_admin::write(app, headers, row).await?;
-    if !disconnect_grant(&mut tx, row.id, grant, resource, None, None).await? {
+    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
+    if !disconnect_grant(&mut tx, row.id, input.id, Some(resource), None, None).await? {
         return Err(Error::missing());
     }
     audit(
@@ -836,77 +815,9 @@ async fn disconnect_connection(
         Some(row.id),
         actor.audit(row.id),
         "mcp.disconnected_by_admin",
-        &grant.to_string(),
+        &input.id.to_string(),
     )
     .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct Offline {
-    id: Uuid,
-    resource_id: Option<Uuid>,
-    allowed: bool,
-    revision: Option<Uuid>,
-}
-
-async fn offline(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Extension(row): Extension<Project>,
-    Json(input): Json<Offline>,
-) -> Result<StatusCode> {
-    let (mut tx, actor) = project_admin::write(&app, &headers, &row).await?;
-    let project = row.id;
-    let bindings: Vec<(Uuid, bool, Uuid)> = sqlx::query_as(
-        "SELECT a.resource_id,a.allow_offline,c.revision FROM client_resource_access a
-         JOIN oauth_clients c ON (c.project_id,c.id)=(a.project_id,a.client_id)
-         WHERE a.project_id=$1 AND a.client_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3)
-           AND (NOT c.dynamic OR c.dynamic_approved)
-         LIMIT 2",
-    )
-    .bind(project)
-    .bind(input.id)
-    .bind(input.resource_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let (resource, allowed, revision) = match bindings.as_slice() {
-        [] => return Err(Error::missing()),
-        [binding] => *binding,
-        _ => return Err(Error::bad("invalid_application")),
-    };
-    if let Some(expected) = input.revision {
-        applications::check_revision(revision, expected)?;
-    }
-    if allowed != input.allowed {
-        sqlx::query(
-            "UPDATE client_resource_access SET allow_offline=$4
-            WHERE (project_id,client_id,resource_id)=($1,$2,$3)",
-        )
-        .bind(project)
-        .bind(input.id)
-        .bind(resource)
-        .bind(input.allowed)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE oauth_clients SET revision=gen_random_uuid() WHERE project_id=$1 AND id=$2",
-        )
-        .bind(project)
-        .bind(input.id)
-        .execute(&mut *tx)
-        .await?;
-        record_offline_change(
-            &mut tx,
-            project,
-            input.id,
-            resource,
-            input.allowed,
-            actor.audit(project),
-        )
-        .await?;
-    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

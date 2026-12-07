@@ -39,7 +39,6 @@ export function DomainPanel({
   integrations,
   preconfiguredHosts = [],
   record,
-  recordStatus,
   refresh,
 }: {
   project: DomainProject;
@@ -47,7 +46,6 @@ export function DomainPanel({
   integrations: { id: string; name: string; uri?: string }[];
   preconfiguredHosts?: string[];
   record?: DomainRecord | null;
-  recordStatus: 'checking' | 'ready' | 'unavailable';
   refresh: () => void;
   change: <T = void>(action: string, body: unknown) => Promise<T>;
   bindDraft: (name: string, host: string) => Promise<void>;
@@ -63,7 +61,7 @@ export function DomainPanel({
   const awaitingProbe = (draft || paused) && project.domain_live && project.domain_verified;
   const notificationList = integrations.length > 0 && (
     <div className="surface-inset">
-      <strong style={{ fontSize: 'var(--text-sm)' }}>{t('integrationsToNotify')}</strong>
+      <strong className="text-sm">{t('integrationsToNotify')}</strong>
       <div className="tag-list">
         {integrations.map(integration => (
           <span className="tag" key={(integration.uri ? 'resource-' : 'client-') + integration.id}>
@@ -183,17 +181,6 @@ export function DomainPanel({
             value={record.value}
           />
         </div>
-      ) : recordStatus === 'checking' ? (
-        <div className="callout callout-info" role="status">
-          <span className="spinner" aria-hidden="true" />
-          <div className="callout-body">
-            {t('checkingTheCurrentTXTRecord')}
-          </div>
-        </div>
-      ) : recordStatus === 'unavailable' ? (
-        <Callout tone="warning">
-          {t('couldNotCheckTheCurrentTXTRecordRefreshDomainStatus')}
-        </Callout>
       ) : (
         <Callout tone="warning">
           {t('theCurrentValueIsUnavailableReplaceTheTXTChallengeTo')}
@@ -523,7 +510,7 @@ export function DomainPanel({
           <>
             <div className="kv-grid">
               <div className="kv-item">
-                <span className="kv-label">{t('issuerURL2')}</span>
+                <span className="kv-label">{t('issuerURL')}</span>
                 <div className="kv-value mono">{project.issuer ?? `https://${project.host}`}</div>
               </div>
               <div className="kv-item">
@@ -542,7 +529,7 @@ export function DomainPanel({
 
             {project.issuer && (
               <CopyValueField
-                label={t('oidcDiscoveryURL2')}
+                label={t('oidcDiscoveryURL')}
                 value={`${project.issuer}/.well-known/openid-configuration`}
                 help={t('pasteThisURLIntoYourApplicationOIDCConfigurationTheLogin')}
               />
@@ -581,7 +568,7 @@ export function DomainPanel({
               </div>
               {project.issuer && (
                 <div className="kv-item">
-                  <span className="kv-label">{t('issuerURL3')}</span>
+                  <span className="kv-label">{t('issuerURL')}</span>
                   <div className="kv-value mono">{project.issuer}</div>
                 </div>
               )}

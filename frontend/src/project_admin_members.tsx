@@ -123,9 +123,8 @@ export function MembersSection({ details, index, active, changeProject, deliver 
                   memberAction?.id === member.id && memberAction.kind === 'status';
                 return (
                   <li
-                    className="item-row"
+                    className="item-row item-row-top"
                     key={member.id}
-                    style={{ alignItems: 'flex-start' }}
                   >
                     <div className="item-row-main">
                       <div className="item-row-title">
@@ -149,7 +148,7 @@ export function MembersSection({ details, index, active, changeProject, deliver 
                     </div>
 
                     <StatusBadge tone={member.disabled ? 'danger' : 'success'}>
-                      {t(member.disabled ? 'disabled2' : 'active2')}
+                      {t(member.disabled ? 'disabled' : 'active')}
                     </StatusBadge>
                     {project.state === 'active' && (
                       <div className="btn-group">
@@ -319,10 +318,9 @@ export function MembersSection({ details, index, active, changeProject, deliver 
                 const isResending = inviteResendId === invite.id;
                 return (
                   <li
-                    className="item-row"
+                    className="item-row item-row-top"
                     key={invite.id}
                     aria-label={invite.email + ' ' + statusLabels[invite.status]}
-                    style={{ alignItems: 'flex-start' }}
                   >
                     <div className="item-row-main">
                       <div className="item-row-title">
@@ -515,7 +513,7 @@ export function MembersSection({ details, index, active, changeProject, deliver 
             <div className="field field-full">
               <span className="field-label">
                 {t('initialGroups')}{' '}
-                <span className="field-optional">({t('optional')})</span>
+                <span className="field-optional">{t('optional')}</span>
               </span>
               <div className="chip-row">
                 {details.groups.map(group => (

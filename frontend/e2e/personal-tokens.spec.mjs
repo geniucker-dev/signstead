@@ -2,7 +2,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import {
   checkedRequest as ok, claimProjectInvitation, createActiveProject, createResource, ensureCardExpanded,
-  projectAdminApi, projectNavigation,
+  inviteMember, projectAdminApi, projectNavigation,
 } from './console-ui.mjs';
 import { resourceURI } from './mcp-fixture.mjs';
 import { fixtureFetch, primary, rp } from './network.mjs';
@@ -185,7 +185,7 @@ test('personal access tokens for opaque and signed JWT resources', async ({ page
     await createActiveProject(page, 'Personal token test', primary, {
       email: 'pat-admin@example.test', password, administrator: owner,
     });
-    const invitation = await ok(owner, projectAdminApi + '/invite', { email });
+    const invitation = await inviteMember(owner, email);
     await claimProjectInvitation(member, invitation.url, password);
     const { id: subject } = await ok(member, projectApi + '/account');
     const opaque = await createResource(owner, { name: opaqueName, uri: resourceURI, scopes });

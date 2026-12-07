@@ -88,7 +88,7 @@ export function SecretRotation({
       {expiry ? (
         <div className="surface-inset secret-rotation-banner">
           <div>
-            <strong style={{ fontSize: 'var(--text-sm)' }}>
+            <strong className="text-sm">
               {t('secretRotationInProgress')}
             </strong>
             <p className="field-help">

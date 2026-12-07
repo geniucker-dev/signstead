@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type Ref
 import { retainCards, toggleCard } from './card_navigation';
 import { Delivery, ModalDialog } from './dialog';
 import { useI18n } from './i18n/context';
-import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl, SelectField } from './shared';
+import { Callout, CopyValueField, Field, Form, Icon, SegmentedControl } from './shared';
 
 type TokenFormat = 'opaque' | 'jwt';
 
@@ -228,7 +228,7 @@ export function PersonalTokensSection({
         expanded={expandedIds.has(group.id)} toggle={() => setExpandedIds(ids => toggleCard(ids, group.id))}
         open={openForResource} revokeToken={revokeToken} />)}
     </div>}
-    {dialog?.kind === 'creating' && createResource && <CreatePersonalTokenDialog resources={[createResource]} email={email}
+    {dialog?.kind === 'creating' && createResource && <CreatePersonalTokenDialog key={createResource.id} resource={createResource} email={email}
       onClose={close} createToken={async (request, resourceName) => {
         const { openId } = dialog;
         const isStillOpen = () => mounted.current && currentOpenId.current === openId;
@@ -242,16 +242,12 @@ export function PersonalTokensSection({
   </section>;
 }
 
-export function personalTokenResourceId(resources: PersonalTokenResource[], selectedId = '') {
-  return resources.length === 1 ? resources[0].id : selectedId;
-}
-
 export function defaultPersonalTokenScopes(resource?: PersonalTokenResource): string[] {
   return resource?.scopes.length === 1 ? [resource.scopes[0].name] : [];
 }
 
 type CreatePersonalTokenProps = {
-  resources: PersonalTokenResource[];
+  resource: PersonalTokenResource;
   email: string;
   onClose: () => void;
   createToken: (request: PersonalTokenRequest, resourceName: string) => Promise<void>;
@@ -265,71 +261,54 @@ function CreatePersonalTokenDialog(props: CreatePersonalTokenProps) {
   </ModalDialog>;
 }
 
-export function CreatePersonalTokenForm({ resources, email, onClose, createToken }: CreatePersonalTokenProps) {
+export function CreatePersonalTokenForm({ resource, email, onClose, createToken }: CreatePersonalTokenProps) {
   const { t } = useI18n();
   const scopeHeadingId = useId();
-  const [selection, setSelection] = useState<{ resourceId: string; scopes: string[] }>();
+  const [selection, setSelectedScopes] = useState(() => defaultPersonalTokenScopes(resource));
   const [name, setName] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<'7' | '30' | '90'>('7');
-  const resourceId = personalTokenResourceId(resources, selection?.resourceId);
-  const selectedResource = resources.find(resource => resource.id === resourceId);
-  const includesEmail = selectedResource?.access_token_format === 'jwt' && selectedResource.jwt_include_email;
-  const scopes = selectedResource?.scopes ?? [];
-  const selectedScopes = selection?.resourceId === resourceId
-    ? scopes.map(scope => scope.name).filter(scope => selection.scopes.includes(scope))
-    : defaultPersonalTokenScopes(selectedResource);
+  const includesEmail = resource.access_token_format === 'jwt' && resource.jwt_include_email;
+  const { scopes } = resource;
+  const selectedScopes = scopes.map(scope => scope.name).filter(scope => selection.includes(scope));
 
-  function selectResource(id: string) {
-    setSelection({ resourceId: id, scopes: defaultPersonalTokenScopes(resources.find(resource => resource.id === id)) });
-  }
-
-  function selectScopes(next: string[]) {
-    setSelection({ resourceId, scopes: next });
-  }
-
-  return <Form submit={t('createToken')} disabled={!selectedResource || !name.trim() || selectedScopes.length === 0}
+  return <Form submit={t('createToken')} disabled={!name.trim() || selectedScopes.length === 0}
     extraActions={<button type="button" className="btn btn-secondary" onClick={onClose}>{t('cancel')}</button>}
     action={async () => {
-      if (!selectedResource) return;
       await createToken({
-        resource_id: selectedResource.id,
+        resource_id: resource.id,
         name: name.trim(),
         scopes: selectedScopes,
         jwt_include_email: includesEmail,
         expires_in_days: Number(expiresInDays) as PersonalTokenRequest['expires_in_days'],
-      }, selectedResource.name);
+      }, resource.name);
     }}>
-    {resources.length > 1 && <SelectField name="resource_id" label={t('targetApiResourceLabel')} value={resourceId} required onChange={selectResource}>
-      <option value="" disabled>{t('chooseAnApiResource')}</option>
-      {resources.map(resource => <option key={resource.id} value={resource.id}>{resource.name}</option>)}
-    </SelectField>}
-    {selectedResource && <div className="field field-full">
-      {resources.length === 1 && <span className="field-label">{t('targetApiResourceLabel')}</span>}
+    <div className="field field-full">
+      <span className="field-label">{t('targetApiResourceLabel')}</span>
       <div className="pat-target-card">
-        <div className="item-row-title"><strong>{selectedResource.name}</strong><FormatBadge format={selectedResource.access_token_format} /></div>
-        <code className="pat-target-uri mono">{selectedResource.uri}</code>
+        <div className="item-row-title"><strong>{resource.name}</strong><FormatBadge format={resource.access_token_format} /></div>
+        <code className="pat-target-uri mono">{resource.uri}</code>
       </div>
       <p className="field-help">{t('targetApiResourceHelp')}</p>
-    </div>}
-    {selectedResource && <div className="application-fields scope-checklist pat-scope-checklist" role="group" aria-labelledby={scopeHeadingId}>
+    </div>
+    <div className="application-fields scope-checklist pat-scope-checklist" role="group" aria-labelledby={scopeHeadingId}>
       <div className="scope-checklist-header">
         <span className="field-label" id={scopeHeadingId}>{t('scopesForThisResource')} <span className="tab-count">{selectedScopes.length}/{scopes.length}</span></span>
         {scopes.length > 1 && <div className="scope-checklist-bulk">
           <button type="button" className="btn btn-ghost btn-sm" disabled={selectedScopes.length === scopes.length}
-            onClick={() => selectScopes(scopes.map(scope => scope.name))}>{t('selectAll')}</button>
+            onClick={() => setSelectedScopes(scopes.map(scope => scope.name))}>{t('selectAll')}</button>
           <button type="button" className="btn btn-ghost btn-sm" disabled={selectedScopes.length === 0}
-            onClick={() => selectScopes([])}>{t('clear')}</button>
+            onClick={() => setSelectedScopes([])}>{t('clear')}</button>
         </div>}
       </div>
       <div className={'scope-checklist-list' + (scopes.length >= 6 ? ' is-scrollable' : '')}>
         {scopes.map(scope => <label className="check-row scope-check-row" key={scope.name}>
           <input type="checkbox" checked={selectedScopes.includes(scope.name)} onChange={event =>
-            selectScopes(event.target.checked ? [...selectedScopes, scope.name] : selectedScopes.filter(value => value !== scope.name))} />
+            setSelectedScopes(event.target.checked ? [...selectedScopes, scope.name] : selectedScopes.filter(value => value !== scope.name))} />
           <span className="scope-check-copy"><code>{scope.name}</code><span className="scope-check-desc">{scope.description}</span></span>
         </label>)}
       </div>
       {selectedScopes.length === 0 && <p className="field-help" role="status">{t('selectAtLeastOneScope')}</p>}
-    </div>}
+    </div>
     <Field name="name" label={t('tokenName')} value={name} onChange={setName} maxLength={100}
       placeholder={t('tokenNamePlaceholder')} help={t('tokenNameHelp')} />
     <SegmentedControl label={t('expiration')} value={expiresInDays} onChange={setExpiresInDays}
@@ -338,9 +317,9 @@ export function CreatePersonalTokenForm({ resources, email, onClose, createToken
         { value: '30', label: t('duration30Days') },
         { value: '90', label: t('duration90Days') },
       ]} />
-    {selectedResource?.access_token_format === 'jwt' && <Callout tone="info">
+    {resource.access_token_format === 'jwt' && <Callout tone="info">
       {includesEmail ? <ul className="consent-disclosure-list">
-        <li>{t('personalTokenEmailDisclosure', { resource: selectedResource.name, email })}</li>
+        <li>{t('personalTokenEmailDisclosure', { resource: resource.name, email })}</li>
         <li>{t('personalTokenJwtCacheNotice')}</li>
       </ul> : t('personalTokenJwtCacheNotice')}
     </Callout>}

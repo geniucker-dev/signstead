@@ -33,12 +33,12 @@ pub(crate) async fn configuration(
 ) -> Result<Vec<Value>> {
     let mut clients: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',c.id,'name',c.name,'enabled',c.enabled,'revision',c.revision,
-            'oidc_enabled',c.oidc_enabled,'dynamic',c.dynamic,'launch_url',c.launch_url,'login_uri',c.launch_url,
+            'oidc_enabled',c.oidc_enabled,'dynamic',c.dynamic,'launch_url',c.launch_url,
             'client_type',c.client_type,'token_auth_method',c.token_auth_method,'consent_mode',c.consent_mode,
             'allow_no_pkce',c.allow_no_pkce,
             'secret_revision',c.secret_revision,'secret_retrievable',c.secret_envelope IS NOT NULL,
             'previous_secret_expires_at',CASE WHEN c.previous_secret_expires_at>clock_timestamp() THEN c.previous_secret_expires_at END,
-            'redirect_uri',redirects.uris[1],'redirect_uris',redirects.uris)
+            'redirect_uris',redirects.uris)
          FROM oauth_clients c CROSS JOIN LATERAL (SELECT ARRAY(SELECT uri FROM client_redirect_uris
              WHERE project_id=c.project_id AND client_id=c.id ORDER BY uri) AS uris) redirects
          WHERE c.project_id=$1 AND (NOT c.dynamic OR c.dynamic_approved)

@@ -426,7 +426,8 @@ svg {
   max-width: 44rem;
 }
 
-.page-actions {
+.page-actions,
+.btn-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -501,7 +502,8 @@ svg {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.card-header-copy {
+.card-header-copy,
+.kv-item {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
@@ -551,6 +553,11 @@ a.card-description {
   color: var(--status-danger-ink);
 }
 
+.card-danger .card-header,
+.card-danger .card-body {
+  padding-inline: 0;
+}
+
 /* Subtle inset well */
 .surface-inset {
   padding: var(--space-4) 0 0;
@@ -559,6 +566,12 @@ a.card-description {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+}
+
+.surface-inset:first-child,
+.form-grid-2 > .surface-inset {
+  border-top: 0;
+  padding-top: 0;
 }
 
 /* Expanded compact row panel */
@@ -690,13 +703,6 @@ a.card-description {
   display: none;
 }
 
-.btn-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.625rem;
-}
-
 .btn-stack {
   display: flex;
   flex-direction: column;
@@ -754,6 +760,10 @@ a.card-description {
   flex-direction: column;
   gap: var(--space-4);
   width: 100%;
+}
+
+.form-stack-lg {
+  gap: var(--space-6);
 }
 
 .form-inline-action {
@@ -946,6 +956,16 @@ a.card-description {
   gap: 0.3rem;
 }
 
+.pw-rule-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.45;
+  display: inline-block;
+  margin-inline: 4px;
+}
+
 .pw-rule.is-met {
   color: var(--status-success-ink);
   font-weight: 560;
@@ -969,6 +989,47 @@ a.card-description {
   background: transparent;
   font-size: var(--text-sm);
   text-overflow: ellipsis;
+}
+
+.copy-row .btn {
+  min-height: 2.125rem;
+}
+
+.copy-field {
+  --spec-label-width: 11.5rem;
+  display: grid;
+  grid-template-columns: var(--spec-label-width) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+.copy-field > .field-label {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.copy-field > .field-help {
+  grid-column: 2;
+}
+
+.reviewed-delivery .copy-field {
+  display: flex;
+  align-items: stretch;
+}
+
+.reviewed-delivery .copy-row {
+  border: 1px solid var(--border-default);
+}
+
+.reviewed-delivery .copy-row .input {
+  min-height: var(--touch-target);
+  font-size: var(--text-input);
+}
+
+.copy-field .application-uri-list {
+  list-style: none;
+  padding-inline: 0;
+  font-size: var(--text-sm);
 }
 
 /* Segmented Control (Validity picker, Filter tabs, Mode switches) */
@@ -1080,6 +1141,13 @@ a.card-description {
   font-size: var(--text-body);
   color: var(--ink-primary);
   cursor: pointer;
+}
+
+.check-row-boxed {
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
 }
 
 .check-row input[type='checkbox'] {
@@ -1442,7 +1510,8 @@ a.card-description {
   padding-top: 0.2rem;
 }
 
-.step-title {
+.step-title,
+.empty-title {
   font-size: var(--text-body);
   font-weight: 620;
   color: var(--ink-primary);
@@ -1453,13 +1522,6 @@ a.card-description {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
   gap: var(--space-4);
-}
-
-.kv-item {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  min-width: 0;
 }
 
 .kv-label {
@@ -1508,6 +1570,10 @@ a.card-description {
   gap: var(--space-3) var(--space-4);
   padding: var(--space-4) var(--space-6);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.item-row-top {
+  align-items: flex-start;
 }
 
 .item-row-compact {
@@ -1631,12 +1697,6 @@ a.card-description {
   color: var(--ink-muted);
 }
 
-.empty-title {
-  font-size: var(--text-body);
-  font-weight: 620;
-  color: var(--ink-primary);
-}
-
 .empty-desc {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
@@ -1740,6 +1800,21 @@ a.card-description {
   transition: border-color var(--duration-fast) var(--ease-out),
               box-shadow var(--duration-base) var(--ease-out),
               transform var(--duration-base) var(--ease-out);
+}
+
+.app-tile-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.app-tile-copy > strong {
+  display: block;
+  font-size: var(--text-body);
+}
+
+.app-tile-copy > span {
+  display: block;
+  font-size: var(--text-sm);
 }
 
 .app-tile:hover {
@@ -1996,12 +2071,6 @@ a.card-description {
   padding-inline: 0;
 }
 
-.surface-inset:first-child,
-.form-grid-2 > .surface-inset {
-  border-top: 0;
-  padding-top: 0;
-}
-
 .meta-inline {
   display: flex;
   flex-wrap: wrap;
@@ -2019,47 +2088,6 @@ a.card-description {
 
 .meta-warning {
   color: var(--status-warning-ink);
-}
-
-.copy-field {
-  --spec-label-width: 11.5rem;
-  display: grid;
-  grid-template-columns: var(--spec-label-width) minmax(0, 1fr);
-  align-items: center;
-  gap: var(--space-1) var(--space-3);
-}
-
-.copy-field > .field-label {
-  font-size: var(--text-sm);
-  color: var(--ink-secondary);
-}
-
-.copy-field > .field-help {
-  grid-column: 2;
-}
-
-.copy-row .btn {
-  min-height: 2.125rem;
-}
-
-.reviewed-delivery .copy-field {
-  display: flex;
-  align-items: stretch;
-}
-
-.reviewed-delivery .copy-row {
-  border: 1px solid var(--border-default);
-}
-
-.reviewed-delivery .copy-row .input {
-  min-height: var(--touch-target);
-  font-size: var(--text-input);
-}
-
-.copy-field .application-uri-list {
-  list-style: none;
-  padding-inline: 0;
-  font-size: var(--text-sm);
 }
 
 .project-index .item-row {
@@ -2088,17 +2116,38 @@ a.card-description {
   gap: var(--space-3);
 }
 
-.card-danger .card-header,
-.card-danger .card-body {
-  padding-inline: 0;
-}
-
 .portal-account > .portal-identity {
   border-top: 0;
 }
 
 .portal-account > .portal-identity > .card-body {
   padding-block: 0;
+}
+
+.portal-identity-body {
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.portal-identity-main {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  min-width: 0;
+}
+
+.portal-identity-main > div {
+  min-width: 0;
+}
+
+.portal-identity-main h1 {
+  overflow-wrap: anywhere;
+}
+
+.portal-identity-main .item-row-meta {
+  margin-top: 0.2rem;
 }
 
 .dialog-overlay-elevated {
@@ -2195,7 +2244,9 @@ a.card-description {
   justify-self: start;
 }
 
-.scope-check-desc {
+.scope-check-desc,
+.section-caption,
+.stat-sub {
   color: var(--ink-muted);
   font-size: var(--text-sm);
 }
@@ -2253,10 +2304,6 @@ a.card-description {
   z-index: 1;
 }
 
-.card-collapsible > .card-body[hidden] {
-  display: none;
-}
-
 .card-section {
   display: grid;
   gap: var(--space-4);
@@ -2266,12 +2313,6 @@ a.card-description {
 .card-section + .card-section {
   padding-top: var(--space-5);
   border-top: 1px solid var(--border-subtle);
-}
-
-.section-caption,
-.stat-sub {
-  color: var(--ink-muted);
-  font-size: var(--text-sm);
 }
 
 .secret-copy-row,
@@ -2420,6 +2461,7 @@ a.card-description {
   border-top: 1px solid var(--border-subtle);
 }
 
+.card-collapsible > .card-body[hidden],
 .pat-resource-body[hidden] {
   display: none;
 }
@@ -2536,7 +2578,9 @@ a.card-description {
     padding-inline: var(--space-4);
   }
 
-  .btn-sm {
+  .btn-sm,
+  .copy-row .input,
+  .copy-row .btn {
     min-height: var(--touch-target);
   }
 
@@ -2558,11 +2602,6 @@ a.card-description {
 
   .copy-field > .field-help {
     grid-column: 1;
-  }
-
-  .copy-row .input,
-  .copy-row .btn {
-    min-height: var(--touch-target);
   }
 
   .copy-row .input {
@@ -2696,4 +2735,26 @@ a.card-description {
   .app-tile:hover {
     transform: none;
   }
+}
+
+.subsection-heading {
+  font-size: var(--text-body);
+  color: var(--ink-muted);
+  margin-bottom: var(--space-2);
+}
+
+.inset-heading {
+  font-size: var(--text-body);
+}
+
+.text-sm {
+  font-size: var(--text-sm);
+}
+
+.text-center {
+  text-align: center;
+}
+
+.kv-item-full {
+  grid-column: 1 / -1;
 }

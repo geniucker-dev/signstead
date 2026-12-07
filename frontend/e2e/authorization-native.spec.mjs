@@ -1,4 +1,4 @@
-import {claimProjectInvitation,checkedRequest,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
+import {inviteMember,claimProjectInvitation,checkedRequest,createWebsite,createResource,createMcpClient,projectAdminApi} from './console-ui.mjs';
 import {randomUUID} from 'node:crypto';
 import {chromium,expect,test} from '@playwright/test';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
@@ -58,7 +58,7 @@ async function verifyFirstFocus(page) {
     first_admin:{email:'authorization-admin@example.test',request_id:randomUUID()},
   });
   await claimProjectInvitation(page,first_admin_invite.url,password,{admin:true});
-  const invite=await checkedRequest(page,projectAdminApi+'/invite',{email:address});
+  const invite=await inviteMember(page,address);
   const member=await page.context().browser().newPage();
   await member.bringToFront();
   await claimProjectInvitation(member,invite.url,password);

@@ -1,4 +1,4 @@
-import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite} from './console-ui.mjs';
+import {inviteMember,apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi,createWebsite} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {admin,primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -38,7 +38,7 @@ async function enroll(page,name,email,displayName) {
 }
 
 async function accept(operator,target,recipient) {
-  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
+  const {url}=await inviteMember(operator,recipient);
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(password);
   await target.getByLabel('Confirm password',{exact:true}).fill(password);
@@ -107,9 +107,9 @@ test('project profiles preserve legacy identity and disclose only the requested 
     expect(legacy.profile).toMatchObject({display_name:null,username:null});
     expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id});
     const oldDefault='member-'+initial.id;
-    expect(await ok(member,projectApi+'/profile',update(legacy.profile,initial.id,{
+    expect((await api(member,projectApi+'/profile',update(legacy.profile,initial.id,{
       display_name:oldDefault,username:oldDefault,
-    }))).toEqual(legacy.profile);
+    }))).body.error).toBe('profile_username_reserved');
     const peerProfile=(await account(peer)).profile;
     expect((await api(peer,projectApi+'/profile',update(peerProfile,peerInitial.id,{
       display_name:'Peer',username:oldDefault.toUpperCase(),
@@ -179,9 +179,9 @@ test('project profiles preserve legacy identity and disclose only the requested 
     await save();
     expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id,name:oldDefault});
     const stored=await account(member);
-    expect(await ok(member,projectApi+'/profile',update(stored.profile,initial.id,{
+    expect((await api(member,projectApi+'/profile',update(stored.profile,initial.id,{
       display_name:oldDefault,username:oldDefault,
-    }))).toEqual(stored.profile);
+    }))).body.error).toBe('profile_username_reserved');
     await display.fill('');
     await save();
     expect(await claims(member,app,'openid profile')).toEqual({sub:initial.id});

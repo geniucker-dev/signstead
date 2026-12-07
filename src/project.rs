@@ -617,7 +617,7 @@ async fn account(
     .fetch_one(&mut *tx)
     .await?;
     let apps = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('id',id,'name',name,'kind',kind,'launch_url',launch_url,'login_uri',launch_url)
+        "SELECT jsonb_build_object('id',id,'name',name,'kind',kind,'launch_url',launch_url)
         FROM (
             SELECT a.id,a.name,a.launch_url,'website' AS kind FROM oauth_clients a
             WHERE a.project_id=$1 AND a.oidc_enabled AND a.enabled AND a.launch_url IS NOT NULL

@@ -182,7 +182,7 @@ export const ResourceCard = memo(function ResourceCard({
           </a>}
       {/* Defined Scopes */}
       <div>
-        <h3 style={{ fontSize: 'var(--text-body)', color: 'var(--ink-muted)', marginBottom: '0.5rem' }}>
+        <h3 className="subsection-heading">
           {t('definedScopes')}
         </h3>
         <ul className="scope-list">
@@ -228,7 +228,7 @@ export const ResourceCard = memo(function ResourceCard({
                 <option value="" disabled>{t('chooseAMemberOrGroup')}</option>
                 {unassignedGroups.length > 0 && <optgroup label={t('groups')}>
                   {unassignedGroups.map(group => <option key={group.id} value={'group:' + group.id}>
-                    {t('group2')} {group.name}
+                    {t('group')} {group.name}
                   </option>)}
                 </optgroup>}
                 {unassignedMembers.length > 0 && <optgroup label={t('members')}>
@@ -249,7 +249,7 @@ export const ResourceCard = memo(function ResourceCard({
                   <div className="item-row item-row-compact permission-source-row">
                     <div className="item-row-main">
                       <div className="item-row-title">
-                        <span><span className="permission-subject-kind">{t(entry.kind === 'member' ? 'member' : 'group2')}</span>{' '}{entry.label}</span>
+                        <span><span className="permission-subject-kind">{t(entry.kind === 'member' ? 'member' : 'group')}</span>{' '}{entry.label}</span>
                         {entry.disabled && <span className="tag tag-danger">{t('unavailableMemberDisabled')}</span>}
                       </div>
                       <div className="tag-list permission-scope-tags">{entry.scopes.map(scope => <code key={scope}>{scope}</code>)}</div>
@@ -290,7 +290,7 @@ export const ResourceCard = memo(function ResourceCard({
               {connections.map(connection => (
                 <li className="item-row item-row-compact" key={connection.id}>
                   <div className="item-row-main">
-                    <div className="item-row-title" style={{ fontSize: 'var(--text-sm)' }}>
+                    <div className="item-row-title text-sm">
                       <span>{connection.member}</span>
                       {connection.offline_until && (
                         <StatusBadge tone="info">

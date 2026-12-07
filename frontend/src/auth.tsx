@@ -185,7 +185,7 @@ function Auth() {
             <h1>{authHeading}</h1>
             {authorization?.status === 'login' && !failed && (
               <p className="card-description">
-                {projectName ? t('signInWithYourProjectAccountToContinueToApplication2', { project: projectName, application: authorization.client }) : t('signInWithYourProjectAccountToContinueToApplication', { application: authorization.client })}
+                {projectName ? t('signInWithNamedProjectAccountToContinue', { project: projectName, application: authorization.client }) : t('signInWithYourProjectAccountToContinueToApplication', { application: authorization.client })}
               </p>
             )}
           </div>
@@ -303,7 +303,7 @@ function Auth() {
               </Form>
 
               {!existingInviteMember && (
-                <p className="field-help" style={{ textAlign: 'center' }}>
+                <p className="field-help text-center">
                   {t('youWillSignInWithYourEmailAddressYouCan')}
                 </p>
               )}
@@ -489,7 +489,7 @@ function Auth() {
                       if (pending.canSubmit()) complete(authorization);
                     }}
                   >
-                    {t('continueToApplication2')}
+                    {t('continueToApplicationButton')}
                   </button>
                 </>
               )}

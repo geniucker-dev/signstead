@@ -1247,7 +1247,7 @@ async fn upgrade_and_application_protocol() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(context["application"], "Native website");
+    assert_eq!(context["client"], "Native website");
     assert_eq!(context["email"], MEMBER);
     assert_eq!(context["status"], "consent_required");
     assert_eq!(context["scopes"], json!(["openid", "email"]));

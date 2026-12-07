@@ -729,7 +729,6 @@ async fn authorization_context(
         "email": email,
         "client": website.name,
         "project": project.name,
-        "application": website.name,
         "scopes": request.scopes(),
         "review": review,
         "callback": request.redirect_uri,

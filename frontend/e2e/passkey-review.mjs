@@ -1,4 +1,4 @@
-import {apiRequest as json,checkedRequest,claimProjectInvitation,projectAdminApi,instanceNavigation} from './console-ui.mjs';
+import {inviteMember,apiRequest as json,checkedRequest,claimProjectInvitation,projectAdminApi,instanceNavigation} from './console-ui.mjs';
 import { expect } from '@playwright/test';
 import { admin, primary, secondary } from './network.mjs';
 
@@ -58,12 +58,10 @@ async function staleSecurity(browser,{origin,from,to}) {
     await stale.getByLabel('New passkey name').fill('Must not register on stale account');
     await stale.getByRole('button',{name:'Add passkey',exact:true}).click();
     await expect(stale.getByRole('alert')).toContainText('signed-in account changed');
+    await expect(stale.getByRole('dialog')).toHaveCount(0);
     await expect(securityAccount).toContainText(to[0]);
     await expect(securityAccount).not.toContainText(from[0]);
-    await expect(stale.getByRole('button',{name:'Add passkey',exact:true})).toBeDisabled();
     expect(await stale.evaluate(()=>window.registrationStarted)).toBe(0);
-    await stale.getByLabel('Current password',{exact:true}).fill(to[1]);
-    await stale.getByRole('button',{name:'Confirm password',exact:true}).click();
     await expect(stale.getByRole('button',{name:'Add passkey',exact:true})).toBeEnabled();
     await expect(stale.getByLabel('New passkey name')).toHaveValue('');
   } finally {
@@ -80,7 +78,7 @@ export async function exercisePasskeyReview({operator,projectAdmin,projectB,brow
     const userA=users.find(user=>user.email===email).id;
     const userB=(await checkedRequest(projectB,workspace)).members.find(user=>user.email===email).id;
     const other=users.find(user=>user.email==='group-only@example.test').id;
-    const added=await checkedRequest(projectAdmin,projectAdminApi+'/invite',{email:peerEmail,role:'admin'});
+    const added=await inviteMember(projectAdmin,peerEmail,{role:'admin'});
     await claimProjectInvitation(peer,added.url,peerPassword,{admin:true});
     const {current_account_id:id}=await checkedRequest(peer,workspace);
     const role=(role,expected_role)=>checkedRequest(projectAdmin,projectAdminApi+'/member/role',{id,role,expected_role});

@@ -24,8 +24,6 @@ pub(crate) struct Update {
     account_id: Uuid,
     revision: Uuid,
     display_name: String,
-    #[serde(default)]
-    explicit_profile_fields: bool,
     username: String,
 }
 
@@ -46,21 +44,13 @@ pub(crate) async fn update(
     if previous.revision != input.revision {
         return Err(Error::conflict("profile_changed"));
     }
-    let own_default = format!("member-{user}");
     let name = input.display_name.trim();
     if name.chars().count() > 100 || name.chars().any(char::is_control) {
         return Err(Error::bad("invalid_profile_name"));
     }
-    // Old forms submitted the synthetic label for an unset display name.
-    let name = (!name.is_empty()
-        && (input.explicit_profile_fields
-            || name != own_default
-            || previous.display_name.as_deref() == Some(name)))
-    .then_some(name);
+    let name = (!name.is_empty()).then_some(name);
     let username = input.username.trim().to_ascii_lowercase();
-    let username = (!username.is_empty()
-        && (input.explicit_profile_fields || username != own_default))
-        .then_some(username.as_str());
+    let username = (!username.is_empty()).then_some(username.as_str());
     let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     if let Some(username) = username
         && (!(3..=48).contains(&username.len())

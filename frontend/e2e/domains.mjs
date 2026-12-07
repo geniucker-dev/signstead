@@ -1,4 +1,4 @@
-import {chooseLanguage} from './console-ui.mjs';
+import {inviteMember,chooseLanguage} from './console-ui.mjs';
 import {apiRequest,checkedRequest,claimProjectInvitation,createDraft,loginProjectAdmin,openExternalCheck,projectAdminApi} from './console-ui.mjs';
 import { expect } from '@playwright/test';
 import {holdConsoleCall,observeCredential,simulatedFocus,simulatedVisibility} from './console-races.mjs';
@@ -329,7 +329,7 @@ export async function exerciseDomains({page,browser,other,expectedSecond,passwor
   const oldTokens=(await (await fixtureFetch(rp+'/fixture/tokens?issuer='+encodeURIComponent(external),{headers})).json());
   expect((await userinfo(external,oldTokens.access)).status).toBe(200);
   const oldCookie=(await member.context().cookies(external)).find(cookie=>cookie.name==='__Host-signstead-project');
-  const oldInvite=(await apiRequest(projectAdmin,projectAdminApi+'/invite',{email:'pending-external@example.test'})).body.url;
+  const oldInvite=(await inviteMember(projectAdmin,'pending-external@example.test')).url;
   const verifier=randomBytes(32).toString('base64url');
   const request=new URLSearchParams({
     client_id:client.client,redirect_uri:rp+'/auth/callback',response_type:'code',

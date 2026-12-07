@@ -155,9 +155,9 @@ export async function exercisePasskeys({operator,projectAdmin,browser,email,cons
     await portable.getByRole('button',{name:'Rename',exact:true}).click();
     await portable.getByLabel('Passkey name').fill('Primary spare');
     await portable.getByRole('button',{name:'Rename passkey'}).click();
-    await expect(page.getByText('Identity confirmed. Retry the change.')).toBeVisible();
-    await portable.getByRole('button',{name:'Rename passkey'}).click();
     const spare=page.getByRole('listitem').filter({has:page.getByText('Primary spare',{exact:true})});
+    await expect(spare).toBeVisible();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
     await spare.getByRole('button',{name:'Remove',exact:true}).click();
     await spare.getByLabel('Confirm removal').check();
     await spare.getByRole('button',{name:'Remove passkey'}).click();

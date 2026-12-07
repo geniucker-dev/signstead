@@ -1,4 +1,5 @@
-import {ensureCardExpanded,apiRequest,checkedRequest,projectAdminApi,projectNavigation} from './console-ui.mjs';
+import {randomUUID} from 'node:crypto';
+import {inviteMember,ensureCardExpanded,apiRequest,checkedRequest,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import { expect } from '@playwright/test';
 
 export async function exerciseGroupAccess({
@@ -112,11 +113,9 @@ export async function exerciseGroupAccess({
   await expect(app.getByRole('button',{name:'Remove group access'})).toHaveCount(2);
   await update('/grant',{client_id:client.client,user_id:ungrouped,allow:false});
 
-  const pending = (await apiRequest(page,projectAdminApi+'/invite',{
-    email:'group-pending@example.test',group_ids:[reviewers],
-  })).body.url;
+  const pending = (await inviteMember(page,'group-pending@example.test',{group_ids:[reviewers]})).url;
   expect((await apiRequest(page,projectAdminApi+'/invite',{
-    email:'wrong-group@example.test',group_ids:[secondReaders],
+    emails:['wrong-group@example.test'],request_id:randomUUID(),group_ids:[secondReaders],
   })).status).toBe(404);
 
   // Capture two live codes so one can be exchanged after removing sources,

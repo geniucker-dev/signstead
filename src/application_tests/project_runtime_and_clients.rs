@@ -593,21 +593,10 @@ async fn shared_client_keeps_resource_permissions_and_credentials_isolated() {
     assert_eq!(inspect(&b, &tokens_b).await["active"], true);
     assert_eq!(inspect(&a, &tokens_a).await["active"], true);
     let before = application_revision(&browser, &application).await;
-    let offline_path = "/api/project/admin/mcp/offline";
-    let policy = json!({"id":client_id,"resource_id":b["id"],"allowed":true});
-    status(
-        &browser
-            .json(Method::POST, offline_path, policy.clone(), "")
-            .await,
-        StatusCode::NO_CONTENT,
-    );
+    patch([grant(&a, true), grant(&b, true)].to_vec()).await;
     let after = application_revision(&browser, &application).await;
     assert_ne!(before, after);
-    status(
-        &browser.json(Method::POST, offline_path, policy, "").await,
-        StatusCode::NO_CONTENT,
-    );
-    assert_eq!(application_revision(&browser, &application).await, after);
+    patch([grant(&a, true), grant(&b, true)].to_vec()).await;
     let target = format!("{client_id}/{}", b["id"].as_str().unwrap());
     for endpoint in ["audit", "audit/export"] {
         for action in ["mcp.offline_allowed", "mcp.offline_disabled"] {

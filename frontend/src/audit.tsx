@@ -114,7 +114,7 @@ export function AuditPanel({ path }: { path: string }) {
   }
 
   return (
-    <div className="form-stack" style={{ gap: 'var(--space-6)' }}>
+    <div className="form-stack form-stack-lg">
       <section className="card">
         <div className="card-body">
           <Form
@@ -220,7 +220,7 @@ export function AuditPanel({ path }: { path: string }) {
           ) : (
             <ul className="item-list">
               {view.events.map(event => (
-                <li className="item-row" key={event.id} style={{ alignItems: 'flex-start' }}>
+                <li className="item-row item-row-top" key={event.id}>
                   <div className="item-row-main">
                     <div className="item-row-title">
                       <code>{event.action}</code>
@@ -260,7 +260,7 @@ export function AuditPanel({ path }: { path: string }) {
                             : <code>{event.scope_change.subject}</code>
                           </span>
                           <span>
-                            {t('scope2')}: <code>{event.scope_change.scope}</code>
+                            {t('scope')}: <code>{event.scope_change.scope}</code>
                           </span>
                         </>
                       )}

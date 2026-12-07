@@ -111,6 +111,27 @@ async fn issue_project_links(
     issuer: &Browser,
     recovery_target: Uuid,
 ) -> Vec<(&'static str, Value)> {
+    let endpoint = "/api/project/admin/invite";
+    for body in [
+        json!({"emails":["missing-request@example.org"]}),
+        json!({"request_id":Uuid::new_v4()}),
+    ] {
+        assert_eq!(
+            post_json(issuer, endpoint, body, StatusCode::BAD_REQUEST).await["error"],
+            "invalid_invite_batch"
+        );
+    }
+    status(
+        &issuer
+            .json(
+                Method::POST,
+                endpoint,
+                json!({"email":"legacy@example.org"}),
+                "",
+            )
+            .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
     let mut links = Vec::new();
     for (email, role) in [
         ("coadmin@example.org", "admin"),
@@ -118,12 +139,12 @@ async fn issue_project_links(
     ] {
         let invitation = post_json(
             issuer,
-            "/api/project/admin/invite",
-            json!({"email":email,"role":role}),
+            endpoint,
+            json!({"emails":[email],"request_id":Uuid::new_v4(),"duration_days":7,"role":role}),
             StatusCode::OK,
         )
         .await;
-        links.push((INVITE_PREVIEW, invitation));
+        links.push((INVITE_PREVIEW, invitation["links"][0].clone()));
     }
     let recovery = post_json(
         issuer,
@@ -615,7 +636,8 @@ pub(super) async fn handoff_and_authority(
 
     let invite = format!("{ADMIN}/invite");
     let target_email = PEER_EMAIL;
-    let member_payload = json!({"email":target_email,"role":"member"});
+    let member_payload =
+        || json!({"emails":[target_email],"request_id":Uuid::new_v4(),"role":"member"});
     let wrong_delivery = Browser {
         delivery_session: Some(Uuid::new_v4()),
         ..manager.clone()
@@ -626,23 +648,17 @@ pub(super) async fn handoff_and_authority(
     };
     for invalid in [&wrong_delivery, &missing_delivery] {
         assert_eq!(
-            post_json(
-                invalid,
-                &invite,
-                member_payload.clone(),
-                StatusCode::CONFLICT
-            )
-            .await["error"],
+            post_json(invalid, &invite, member_payload(), StatusCode::CONFLICT).await["error"],
             "security_session_changed"
         );
     }
-    let peer_invite = post_json(&manager, &invite, member_payload.clone(), StatusCode::OK).await;
+    let peer_invite = post_json(&manager, &invite, member_payload(), StatusCode::OK).await;
     let peer_signup = anonymous
         .json(
             Method::POST,
             "/api/project/invite/accept",
             json!({
-                "token":link_proof(&peer_invite),"password":ADMIN_PASSWORD,
+                "token":link_proof(&peer_invite["links"][0]),"password":ADMIN_PASSWORD,
             }),
             "",
         )
@@ -654,12 +670,12 @@ pub(super) async fn handoff_and_authority(
         StatusCode::FORBIDDEN,
     );
 
-    let replace = post_json(&manager, &invite, member_payload, StatusCode::OK).await;
+    let replace = post_json(&manager, &invite, member_payload(), StatusCode::OK).await;
     let emergency = post_json(
         instance,
         &endpoint,
         json!({
-            "email":target_email,"request_id":Uuid::new_v4(),"replace_invite_id":replace["id"],
+            "email":target_email,"request_id":Uuid::new_v4(),"replace_invite_id":replace["links"][0]["id"],
         }),
         StatusCode::OK,
     )
@@ -740,18 +756,12 @@ pub(super) async fn handoff_and_authority(
     status(&recovered, StatusCode::NO_CONTENT);
     status(&peer.get(&workspace, "").await, StatusCode::UNAUTHORIZED);
     let peer = project_session(&anonymous, recovered).await;
-    let ordinary = post_json(
-        &manager,
-        &invite,
-        json!({"email":target_email,"role":"member"}),
-        StatusCode::OK,
-    )
-    .await;
+    let ordinary = post_json(&manager, &invite, member_payload(), StatusCode::OK).await;
     let ordinary_accept = anonymous
         .json(
             Method::POST,
             "/api/project/invite/accept",
-            issue_password(&ordinary),
+            issue_password(&ordinary["links"][0]),
             "",
         )
         .await;

@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {expect} from '@playwright/test';
 
 export async function createDraft(page,name,host) {
@@ -121,6 +122,13 @@ export async function checkedRequest(page,path,body) {
   const result=await apiRequest(page,path,body);
   expect(result.status,path+' '+(result.body?.error??'')).toBeLessThan(300);
   return result.body;
+}
+
+export async function inviteMember(page, email, options = {}) {
+  const {links}=await checkedRequest(page,projectAdminApi+'/invite',{
+    emails:[email],request_id:randomUUID(),...options,
+  });
+  return links[0];
 }
 
 export async function ensureCardExpanded(card, name) {

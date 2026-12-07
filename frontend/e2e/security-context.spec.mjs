@@ -1,4 +1,4 @@
-import {apiRequest as api,checkedRequest as ok,createActiveProject,projectAdminApi} from './console-ui.mjs';
+import {inviteMember,apiRequest as api,checkedRequest as ok,createActiveProject} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {admin,primary,fixtureFetch} from './network.mjs';
 
@@ -34,7 +34,7 @@ async function enroll(page,name) {
 }
 
 async function accept(operator,target,recipient) {
-  const {url}=await ok(operator,projectAdminApi+'/invite',{email:recipient});
+  const {url}=await inviteMember(operator,recipient);
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(oldPassword);
   await target.getByLabel('Confirm password',{exact:true}).fill(oldPassword);
@@ -108,12 +108,18 @@ test('stale account security forms cannot modify a replacement session or its pa
     const before=timestamp();
     await confirm();
     await expect(alert).toBeVisible();
+    await expect(target.getByRole('dialog')).toHaveCount(0);
     expect(timestamp()).toBe(before);
     expect((await api(target,base+'/passkeys/register/start',old)).body.error).toBe('security_session_changed');
     expect((await api(target,base+'/passkeys/assert/start',{...old,reauthenticate:true})).body.error).toBe('security_session_changed');
+    sql(`UPDATE ${table} SET authenticated_at=clock_timestamp()-interval '11 minutes' WHERE id='${replacement.current_session_id}'`);
+    const replacementBefore=timestamp();
+    await target.getByRole('button',{name:'Rename',exact:true}).click();
+    await rename();
+    await expect(target.getByRole('dialog',{name:'Confirm your identity',exact:true})).toBeVisible();
     await confirm();
-    await expect(target.getByText('Identity confirmed. Retry the change.',{exact:true})).toBeVisible();
-    expect(timestamp()).not.toBe(before);
+    await expect(target.getByRole('dialog')).toHaveCount(0);
+    expect(timestamp()).not.toBe(replacementBefore);
     await setPresence(true);
 
     await target.reload();

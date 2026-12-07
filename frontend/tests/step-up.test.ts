@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { assertKey } from '../src/passkeys';
+import { confirmStepUpPassword } from '../src/reauth';
 import { api, ApiError, createStepUpReauth, init, ReauthCancelledError } from '../src/shared';
 
 const recentLogin = () => new ApiError(400, 'recent_login_required');
@@ -53,7 +54,7 @@ test.each(['password', 'passkey'])('%s completion consumes one generation and re
   expect(flow.calls).toEqual(['session-a', 'session-a']);
 });
 
-test('coalesces requests and ignores a stale completion after opening a new generation', async () => {
+test('coalesces requests and ignores stale settlement after opening a new generation', async () => {
   const flow = stepUp();
   const first = flow.requestReauth('session-a');
   expect(flow.requestReauth('session-a')).toBe(first);
@@ -62,6 +63,7 @@ test('coalesces requests and ignores a stale completion after opening a new gene
   expect(await first).toBe(false);
   const second = flow.requestReauth('session-a');
   flow.complete(stale);
+  flow.cancel(stale);
   expect(flow.state.open).toBe(true);
   flow.complete(flow.state.generation);
   expect(await second).toBe(true);
@@ -393,5 +395,47 @@ test.each([
     else Reflect.deleteProperty(globalThis, 'PublicKeyCredential');
     if (originalCredentials) Object.defineProperty(navigator, 'credentials', originalCredentials);
     else Reflect.deleteProperty(navigator, 'credentials');
+  }
+});
+
+test.each([
+  [409, 'security_session_changed'],
+  [401, 'authentication_required'],
+] as const)('ignores a late password rejection with status %i after cancellation', async (status, code) => {
+  const originalFetch = globalThis.fetch;
+  const sent = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = (async (path: string) => {
+    if (path.endsWith('/csrf')) return Response.json({ csrf: 'test-csrf' });
+    sent.resolve();
+    return response.promise;
+  }) as typeof fetch;
+  try {
+    const flow = stepUp();
+    const first = flow.requestReauth('session-a');
+    const stale = flow.state.generation;
+    const contextErrors: ApiError[] = [];
+    const confirmation = confirmStepUpPassword('/api/console', { password: 'test' },
+      () => flow.isActive(stale),
+      error => {
+        contextErrors.push(error);
+        flow.cancel(stale);
+        return true;
+      },
+      () => flow.complete(stale));
+    await sent.promise;
+    flow.cancel(stale);
+    expect(await first).toBe(false);
+    const second = flow.requestReauth('session-a');
+    const current = flow.state.generation;
+
+    response.resolve(Response.json({ error: code }, { status }));
+    await expect(confirmation).rejects.toBeInstanceOf(ReauthCancelledError);
+    expect(contextErrors).toEqual([]);
+    expect(flow.isActive(current)).toBe(true);
+    flow.complete(current);
+    expect(await second).toBe(true);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

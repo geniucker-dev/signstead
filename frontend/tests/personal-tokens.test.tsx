@@ -4,7 +4,7 @@ import * as i18n from '../src/i18n/context';
 import messages from '../src/i18n/messages/en';
 import {
   compactResourceUri, CreatePersonalTokenForm, defaultPersonalTokenScopes, groupPersonalTokensByResource,
-  MAX_PERSONAL_TOKENS_PER_RESOURCE, personalTokenMcpConfig, personalTokenResourceId,
+  MAX_PERSONAL_TOKENS_PER_RESOURCE, personalTokenMcpConfig,
   updateTokenDialog, type MemberPersonalToken, type PersonalTokenResource,
 } from '../src/personal_tokens';
 
@@ -22,14 +22,14 @@ const issued = {
   access_token_format: opaque.access_token_format, expires_at: '2026-12-11T00:00:00Z',
 };
 
-function render(resources: PersonalTokenResource[]) {
+function render(resource: PersonalTokenResource) {
   const translator = spyOn(i18n, 'useI18n').mockReturnValue({
     t: (key: keyof typeof messages, values: Record<string, string> = {}) =>
       messages[key].replace(/\{\{(\w+)\}\}/g, (match, name) => values[name] ?? match),
     formatError: String,
   } as unknown as ReturnType<typeof i18n.useI18n>);
   try {
-    return renderToStaticMarkup(<CreatePersonalTokenForm resources={resources} email={email}
+    return renderToStaticMarkup(<CreatePersonalTokenForm resource={resource} email={email}
       onClose={() => {}} createToken={async () => {}} />);
   } finally {
     translator.mockRestore();
@@ -37,9 +37,8 @@ function render(resources: PersonalTokenResource[]) {
 }
 
 test('one resource is selected automatically and its only scope starts checked', () => {
-  expect(personalTokenResourceId([opaque])).toBe(opaque.id);
   expect(defaultPersonalTokenScopes(opaque)).toEqual(['sample.read']);
-  const markup = render([opaque]);
+  const markup = render(opaque);
   expect(markup).toContain(opaque.uri);
   expect(markup).toContain(messages.targetApiResourceLabel);
   expect(markup).toContain('pat-target-card');
@@ -49,14 +48,9 @@ test('one resource is selected automatically and its only scope starts checked',
   expect(markup).toMatch(/aria-checked="true"[^>]*>7 days/);
 });
 
-test('multiple resources require a choice and multiple scopes default to none', () => {
-  expect(personalTokenResourceId([opaque, jwt])).toBe('');
-  expect(personalTokenResourceId([opaque, jwt], jwt.id)).toBe(jwt.id);
+test('multiple scopes default to none', () => {
   expect(defaultPersonalTokenScopes(jwt)).toEqual([]);
-  const unselected = render([opaque, jwt]);
-  expect(unselected).toContain('<select');
-  expect(unselected).not.toContain('type="checkbox"');
-  const selected = render([jwt]);
+  const selected = render(jwt);
   expect(selected).toContain('sample.read');
   expect(selected).toContain('sample.summary');
   expect(selected).not.toMatch(/<input[^>]*type="checkbox"[^>]*checked/);
@@ -64,20 +58,20 @@ test('multiple resources require a choice and multiple scopes default to none', 
 });
 
 test('opaque issuance omits signed-token disclosures', () => {
-  const markup = render([opaque]);
+  const markup = render(opaque);
   expect(markup).not.toContain('JWKS');
   expect(markup).not.toContain(email);
 });
 
 test('signed issuance discloses email and JWKS caching', () => {
-  const markup = render([jwt]);
+  const markup = render(jwt);
   expect(markup).toContain(email);
   expect(markup).toContain(jwt.name);
   expect(markup).toContain(messages.personalTokenJwtCacheNotice);
 });
 
 test('signed issuance with email disabled discloses JWKS caching only', () => {
-  const markup = render([{ ...jwt, jwt_include_email: false }]);
+  const markup = render({ ...jwt, jwt_include_email: false });
   expect(markup).toContain(messages.personalTokenJwtCacheNotice);
   expect(markup).not.toContain(email);
 });

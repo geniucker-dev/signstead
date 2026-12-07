@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
-import { Icon } from '../shared';
+import { Icon } from '../icons';
 import { useI18n } from './context';
 import { SUPPORTED_LOCALES, localeDetails, type LocalePreference } from './locales';
 

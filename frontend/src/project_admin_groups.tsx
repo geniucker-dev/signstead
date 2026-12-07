@@ -107,13 +107,7 @@ export function GroupsSection({ details, index, changeProject }: {
 
               <div className="card-body">
                 <div>
-                  <h3
-                    style={{
-                      fontSize: 'var(--text-body)',
-                      color: 'var(--ink-muted)',
-                      marginBottom: '0.5rem',
-                    }}
-                  >
+                  <h3 className="subsection-heading">
                     {t('groupMembers')}
                   </h3>
                   {!groupMembers.length ? (

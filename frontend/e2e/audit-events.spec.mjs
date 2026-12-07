@@ -1,4 +1,4 @@
-import {apiRequest,checkedRequest as ok,claimProjectInvitation,createActiveProject,createResource,createMcpClient,projectAdminApi,instanceProjects} from './console-ui.mjs';
+import {inviteMember,apiRequest,checkedRequest as ok,claimProjectInvitation,createActiveProject,createResource,createMcpClient,projectAdminApi,instanceProjects} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -17,8 +17,8 @@ function sql(statement) {
   return result.stdout.toString().trim();
 }
 
-async function accept(operator,target,path,recipient) {
-  const {url}=await ok(operator,path+'/invite',{email:recipient});
+async function accept(operator,target,recipient) {
+  const {url}=await inviteMember(operator,recipient);
   await target.goto(url);
   await target.getByLabel('New password',{exact:true}).fill(password);
   await target.getByLabel('Confirm password',{exact:true}).fill(password);
@@ -83,7 +83,7 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
   expect(JSON.stringify(released)).not.toContain(legacyDraftName);
 
   await ok(page,consoleApi+'/administrators/invite',{email:'audit-operator-peer@example.test'});
-  const role=await ok(projectAdmin,first+'/invite',{email:'audit-peer@example.test',role:'admin'});
+  const role=await inviteMember(projectAdmin,'audit-peer@example.test',{role:'admin'});
   const instance=await ok(page,consoleApi+'/audit?action=console.invite_created&result=succeeded');
   const instanceAudit=consoleApi+'/audit';
   const projectAudit=first+'/audit';
@@ -107,7 +107,7 @@ test('audit history, correlation, redacted exports, pagination and delegated acc
   const member=await browser.newPage();
   const peer=await browser.newPage({acceptDownloads:true});
   try {
-    const subject=await accept(projectAdmin,member,first,'audit-member@example.test');
+    const subject=await accept(projectAdmin,member,'audit-member@example.test');
     const resource=await createResource(projectAdmin,{name:'Audit local tool',uri:resourceURI,
       scopes:[{scope:'sample.read',description:'Read synthetic sample'},
         {scope:'sample.write',description:'Write synthetic sample'}]});

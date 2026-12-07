@@ -2,7 +2,7 @@ import {expect} from '@playwright/test';
 import {randomUUID} from 'node:crypto';
 import {
   apiRequest,checkedRequest,chooseLanguage,claimProjectInvitation,instanceNavigation,instanceProjects,
-  loginProjectAdmin,openInstanceProject,projectAdminApi,projectNavigation,
+  inviteMember,loginProjectAdmin,openInstanceProject,projectAdminApi,projectNavigation,
 } from './console-ui.mjs';
 import {admin,rp,secondary} from './network.mjs';
 
@@ -197,7 +197,7 @@ export async function exerciseDelegation({operator,browser,operatorEmail,console
     await loginProjectAdmin(member,secondary,memberEmail,projectPassword);
     await projectNavigation(member).getByRole('button',{name:'Members & invites',exact:true}).click();
     await expect(button(row(member,firstAdmin),'Disable member')).toBeEnabled();
-    const {url:coadminLink}=await checkedRequest(owner,projectAdminApi+'/invite',{email:extraAdmin,role:'admin'});
+    const {url:coadminLink}=await inviteMember(owner,extraAdmin,{role:'admin'});
     await claimProjectInvitation(peer,coadminLink,projectPassword,{admin:true});
     await projectNavigation(peer).getByRole('button',{name:'Members & invites',exact:true}).click();
     await changeRole(peer,memberEmail,'Change to member');

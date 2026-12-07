@@ -1,4 +1,4 @@
-import {apiRequest,checkedRequest as checked,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi,projectNavigation} from './console-ui.mjs';
+import {inviteMember,apiRequest,checkedRequest as checked,claimProjectInvitation,createActiveProject,createWebsite,createResource,createMcpClient,projectAdminApi,projectNavigation} from './console-ui.mjs';
 import {test,expect} from '@playwright/test';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {primary,secondary,rp,fixtureFetch} from './network.mjs';
@@ -105,7 +105,7 @@ test('batch invitations and member offboarding preserve account identity and iso
   const secondBob=await dialog.getByLabel('Invitation link',{exact:true}).inputValue();
   await dialog.getByRole('button',{name:'Done',exact:true}).click();
   expect((await apiRequest(page,a+'/invite/resend',{id:firstBobId,expected_status:'pending'})).body.error).toBe('invite_status_changed');
-  const {url:adminLink}=await checked(page,a+'/invite',{email:'invite-peer@example.test',role:'admin'});
+  const {url:adminLink}=await inviteMember(page,'invite-peer@example.test',{role:'admin'});
   const peer=await browser.newPage();
   try {
     await claimProjectInvitation(peer,adminLink,password,{admin:true});

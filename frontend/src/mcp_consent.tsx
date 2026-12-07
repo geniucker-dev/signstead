@@ -252,15 +252,7 @@ export default function McpConsent({ projectName, transaction, requestPath, prel
                   action={fields => decide(!fields.deny, !fields.deny && fields.offline === 'on')}
                 >
                   {request.offline && (
-                    <label
-                      className="check-row"
-                      style={{
-                        padding: '0.65rem 0.8rem',
-                        borderRadius: 'var(--radius-md)',
-                        border: '1px solid var(--border-subtle)',
-                        background: 'var(--bg-surface-subtle)',
-                      }}
-                    >
+                    <label className="check-row check-row-boxed">
                       <input name="offline" type="checkbox" />
                       <span>
                         {t('allowThisClientToUseTheListedPermissionsAfterI')}

@@ -331,7 +331,7 @@ function Console() {
     if (revision) await changeProject('/domain/reserve', { host, revision, operation });
   }
 
-  const stateLabel = (state: DomainProject['state']) => t(state === 'active' ? 'active2'
+  const stateLabel = (state: DomainProject['state']) => t(state === 'active' ? 'active'
     : state === 'draft' ? 'draft' : state === 'suspended' ? 'paused' : 'retired');
   const stateTone = (state: DomainProject['state']) => state === 'active' ? 'success' : state === 'retired' ? 'neutral' : 'warning';
 
@@ -576,7 +576,7 @@ function Console() {
                 change={changeProject} bindDraft={bindDraft} reserveDraft={reserveDraft}
                 integrations={[...details.summary.applications, ...details.summary.resources]}
                 preconfiguredHosts={listing.hosts}
-                record={details.domain_record} recordStatus="ready" refresh={refresh} /></Suspense>
+                record={details.domain_record} refresh={refresh} /></Suspense>
               <section className="card">
                 <div className="card-header">
                   <div className="card-header-copy"><h2>{t('adminEmergencyAccess')}</h2></div>
@@ -586,7 +586,7 @@ function Console() {
                 {(details.admins.length > 0 || details.pending_admin_invites.length > 0) && <ul className="item-list">
                   {details.admins.map(admin => <li className="item-row" key={admin.id}>
                     <div className="item-row-main"><div className="item-row-title">{admin.email}
-                      <StatusBadge tone={admin.disabled ? 'danger' : 'success'}>{t(admin.disabled ? 'disabled2' : 'active2')}</StatusBadge></div></div>
+                      <StatusBadge tone={admin.disabled ? 'danger' : 'success'}>{t(admin.disabled ? 'disabled' : 'active')}</StatusBadge></div></div>
                     {active && !admin.disabled && <button className="btn btn-secondary btn-sm" type="button" onClick={() => setHandoff(admin)}>
                       {t('emergencyPasswordRecovery')}</button>}
                   </li>)}
@@ -616,7 +616,7 @@ function Console() {
                           {t(kind === 'api' ? 'apiClientBadge' : application.client_type === 'native_public' ? 'nativeApplication' : 'webClientBadge')}
                         </span>)}
                       </div>
-                      <StatusBadge tone={application.enabled ? 'success' : 'neutral'}>{t(application.enabled ? 'enabled' : 'disabled2')}</StatusBadge>
+                      <StatusBadge tone={application.enabled ? 'success' : 'neutral'}>{t(application.enabled ? 'enabled' : 'disabled')}</StatusBadge>
                     </li>)}</ul>
                   </>}
                   {details.summary.resources.length > 0 && <>
@@ -626,7 +626,7 @@ function Console() {
                         <div className="item-row-title">{resource.name}</div>
                         <div className="item-row-meta mono">{resource.uri}</div>
                       </div>
-                      <StatusBadge tone={resource.enabled ? 'success' : 'neutral'}>{t(resource.enabled ? 'enabled' : 'disabled2')}</StatusBadge>
+                      <StatusBadge tone={resource.enabled ? 'success' : 'neutral'}>{t(resource.enabled ? 'enabled' : 'disabled')}</StatusBadge>
                     </li>)}</ul>
                   </>}
                 </div>
